@@ -6,6 +6,46 @@ use super::*;
 /// Place réservée à Pixel dans la barre d'état avant le texte : sa boîte (26 DIP) et l'espace
 pub const PIXEL_DECALAGE: f32 = 36.0;
 
+/// Marge entre le bord droit de la fenêtre et le pied (gestes ou état d'opération)
+pub const PIED_BORD: f32 = 20.0;
+/// Air entre le texte d'un panneau et les gestes du pied
+pub const PIED_AIR_GESTES: f32 = 30.0;
+/// Air entre le texte d'un panneau et l'état d'opération, qui n'a pas de cadre de touche pour le séparer
+pub const PIED_AIR_OPERATION: f32 = 40.0;
+/// Largeur gardée au compteur du panneau de droite avant d'afficher un geste :
+/// « 9 ÉLÉMENTS · 0 DOSSIER · LU EN 0,2 MS » mesure 216 DIP
+pub const RESUME_DROITE_MIN: f32 = 230.0;
+
+/// Largeur que le pied a le droit d'occuper. Sans panneau de droite, pas de limite. En double panneau il est dessiné sur la
+/// même ligne que le texte de ce panneau (`texte_droite` : départ de ce texte, coordonnées de la fenêtre) : il ne prend que
+/// ce qui reste une fois `reserve` gardée au texte, et ne franchit jamais la séparation des deux panneaux.
+pub fn place_du_pied(l: f32, texte_droite: Option<f32>, reserve: f32) -> f32 {
+    match texte_droite {
+        None => f32::INFINITY,
+        Some(x) => (l - PIED_BORD - x - reserve).max(0.0),
+    }
+}
+
+/// Gestes du pied qui tiennent dans `place` : rang du premier gardé et largeur de l'ensemble. Ils partent entiers, par la
+/// gauche (« RÉGLAGES », calé au bord, part en dernier).
+pub fn gestes_du_pied(largeurs: &[f32], ecart: f32, place: f32) -> (usize, f32) {
+    for premier in 0..largeurs.len() {
+        let l = largeurs[premier..].iter().sum::<f32>() + ecart * (largeurs.len() - premier - 1) as f32;
+        if l <= place {
+            return (premier, l);
+        }
+    }
+    (largeurs.len(), 0.0)
+}
+
+/// Ce qu'un panneau retire à droite de sa barre d'état pour que son texte ne passe pas sous le pied. `bord` est le bord droit
+/// du panneau en coordonnées de la FENÊTRE : le panneau de droite se dessine en coordonnées locales, décalées d'un demi-écran,
+/// et comparer sa largeur à celle de la fenêtre ne lui réservait rien (compteur écrit par-dessus les touches).
+pub fn reserve_sous_pied(l: f32, bord: f32, pied: f32, air: f32) -> f32 {
+    let occupe = if pied > 0.0 { PIED_BORD + pied + air } else { PIED_BORD };
+    (bord - (l - occupe)).max(0.0)
+}
+
 /// Bord gauche de la grille (coordonnées du panneau)
 pub fn grille_x0() -> f32 {
     largeur_volet() + MARGE_LISTE + 6.0
@@ -207,6 +247,60 @@ mod tests {
 
     fn largeur(r: &D2D_RECT_F) -> f32 {
         r.right - r.left
+    }
+
+    /// Double panneau (F6) : de la fenêtre étroite à la large, avec et sans aperçu, aucun texte de la barre d'état ne
+    /// recouvre le pied. Bogue du 17/12/2026 : le compteur de droite était écrit par-dessus « ↵ OUVRIR ».
+    #[test]
+    fn barre_d_etat_en_double_panneau_sans_chevauchement() {
+        let gestes = [95.0, 101.0, 113.0];
+        let volet = 240.0;
+        for apercu in [0.0f32, 320.0] {
+            let mut l = 700.0f32 + apercu;
+            while l <= 2600.0 {
+                let ll = l - apercu;
+                let moitie = (ll - volet) / 2.0;
+                let lp = volet + moitie;
+                let depart_droite = lp + MARGE_LISTE;
+                let pieds = [
+                    (gestes_du_pied(&gestes, 14.0, place_du_pied(l, Some(depart_droite), RESUME_DROITE_MIN + PIED_AIR_GESTES)).1, PIED_AIR_GESTES),
+                    (380.0f32.min(place_du_pied(l, Some(depart_droite), 0.0)), PIED_AIR_OPERATION),
+                ];
+                for (pied, air) in pieds {
+                    let debut_pied = l - PIED_BORD - pied;
+                    assert!(pied == 0.0 || debut_pied >= depart_droite - 0.01, "l = {l} : le pied franchit la séparation");
+                    for (depart, bord) in [(volet + MARGE_LISTE + PIXEL_DECALAGE, lp), (depart_droite, ll)] {
+                        let fin = bord - reserve_sous_pied(l, bord, pied, air);
+                        assert!(fin <= bord + 0.01, "l = {l} : le texte sort de son panneau");
+                        assert!(pied == 0.0 || fin.max(depart) <= debut_pied + 0.01, "l = {l}, aperçu {apercu} : texte jusqu'à {fin}, pied à {debut_pied}");
+                    }
+                }
+                // Dès qu'un geste est affiché, le compteur de droite garde de quoi s'écrire en entier
+                let (pied, air) = pieds[0];
+                if pied > 0.0 {
+                    let place = ll - reserve_sous_pied(l, ll, pied, air) - depart_droite;
+                    assert!(place >= RESUME_DROITE_MIN.min(ll - PIED_BORD - depart_droite) - 0.01, "l = {l} : {place} DIP pour le compteur");
+                }
+                l += 7.0;
+            }
+        }
+    }
+
+    #[test]
+    fn les_gestes_du_pied_partent_par_la_gauche() {
+        let g = [95.0, 101.0, 113.0];
+        assert_eq!(gestes_du_pied(&g, 14.0, f32::INFINITY), (0, 337.0));
+        assert_eq!(gestes_du_pied(&g, 14.0, 336.0), (1, 228.0));
+        assert_eq!(gestes_du_pied(&g, 14.0, 120.0), (2, 113.0));
+        assert_eq!(gestes_du_pied(&g, 14.0, 100.0), (3, 0.0));
+    }
+
+    /// Un seul panneau : la réserve reste celle d'avant (pied + 20 + 30), diminuée de ce que l'aperçu en porte
+    #[test]
+    fn barre_d_etat_en_panneau_seul_inchangee() {
+        assert_eq!(reserve_sous_pied(1200.0, 1200.0, 337.0, PIED_AIR_GESTES), 387.0);
+        assert_eq!(reserve_sous_pied(1200.0, 880.0, 337.0, PIED_AIR_GESTES), 67.0);
+        assert_eq!(reserve_sous_pied(1600.0, 1000.0, 337.0, PIED_AIR_GESTES), 0.0);
     }
 
     #[test]

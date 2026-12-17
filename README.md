@@ -1,6 +1,9 @@
 <p align="right"><b>English</b> · <a href="README.fr.md">Français</a></p>
 
-<img src="docs/readme/v3/titre-en.svg" alt="SpaceFiles. The file explorer Windows should have had." width="100%">
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/readme/v3/titre-tel-en.svg">
+  <img src="docs/readme/v3/titre-en.svg" alt="SpaceFiles. The file explorer Windows should have had." width="100%">
+</picture>
 
 <p align="center">
   <a href="https://github.com/nicoo-o/SpaceFiles/releases/latest/download/SpaceFiles-Setup.exe"><img src="docs/readme/v3/bouton-en.svg" alt="Download SpaceFiles for Windows 11, free" width="420"></a>
@@ -10,43 +13,61 @@
   <sub>Windows 11 · 4 MB · open source · no account · no ads · interface in French for now · <a href="https://github.com/nicoo-o/SpaceFiles/releases/latest">portable version</a></sub>
 </p>
 
-<img src="docs/readme/v3/film-en.webp" alt="SpaceFiles in action: photo quick look, search, dual pane, disk map" width="100%">
+<img src="docs/readme/v3/film.webp" alt="SpaceFiles in action: photo quick look, search, dual pane, disk map" width="100%">
 
 <br><br>
 
-<img src="docs/readme/v3/section-double-en.svg" alt="F6. Two folders, side by side." width="100%">
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/readme/v3/section-double-tel-en.svg">
+  <img src="docs/readme/v3/section-double-en.svg" alt="F6. Two folders, side by side." width="100%">
+</picture>
 
-<img src="docs/readme/v3/double-panneau-en.webp" alt="F6 opens a second pane, four photos go from one folder to the other with F5" width="100%">
-
-<br><br>
-
-<img src="docs/readme/v3/section-recherche-en.svg" alt="Ctrl+K. Type a few letters, it's found." width="100%">
-
-<img src="docs/readme/v3/recherche-en.webp" alt="Ctrl+K, type a folder name, Enter: the folder is open" width="100%">
+<img src="docs/readme/v3/double-panneau.webp" alt="F6 opens a second pane, four photos go from one folder to the other with F5" width="100%">
 
 <br><br>
 
-<img src="docs/readme/v3/section-apercu-en.svg" alt="Space. Look without opening." width="100%">
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/readme/v3/section-recherche-tel-en.svg">
+  <img src="docs/readme/v3/section-recherche-en.svg" alt="Ctrl+K. Type a few letters, it's found." width="100%">
+</picture>
 
-<img src="docs/readme/v3/apercu-en.webp" alt="Space shows a photo full size, the arrow keys move to the next one" width="100%">
+<img src="docs/readme/v3/recherche.webp" alt="Ctrl+K, type a folder name, Enter: the folder is open" width="100%">
+
+<br><br>
+
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/readme/v3/section-apercu-tel-en.svg">
+  <img src="docs/readme/v3/section-apercu-en.svg" alt="Space. Look without opening." width="100%">
+</picture>
+
+<img src="docs/readme/v3/apercu.webp" alt="Space shows a photo full size, the arrow keys move to the next one" width="100%">
 
 <p align="center">And when you need a terminal, it opens in the right folder already: <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>T</kbd></p>
 
-<img src="docs/readme/v3/terminal-en.webp" alt="Ctrl+Alt+T opens a terminal under the file list, in the current folder" width="100%">
+<img src="docs/readme/v3/terminal.webp" alt="Ctrl+Alt+T opens a terminal under the file list, in the current folder" width="100%">
 
 <br><br>
 
-<img src="docs/readme/v3/section-place-en.svg" alt="What is filling up my PC?" width="100%">
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/readme/v3/section-place-tel-en.svg">
+  <img src="docs/readme/v3/section-place-en.svg" alt="What is filling up my PC?" width="100%">
+</picture>
 
-<img src="docs/readme/v3/carte-du-disque-en.webp" alt="The disk map: go into Videos, then see file types and the biggest files" width="100%">
+<img src="docs/readme/v3/carte-du-disque.webp" alt="The disk map: go into Videos, then see file types and the biggest files" width="100%">
 
 <br><br>
 
-<img src="docs/readme/v3/grille-en.svg" alt="Also: Ctrl+Z, tabs, a 4 MB installer, dark or light theme, no ads, account or tracking, duplicate finder, batch rename." width="100%">
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/readme/v3/grille-tel-en.svg">
+  <img src="docs/readme/v3/grille-en.svg" alt="Also: Ctrl+Z, tabs, a 4 MB installer, dark or light theme, no ads, account or tracking, duplicate finder, batch rename." width="100%">
+</picture>
 
 <br><br>
 
-<img src="docs/readme/v3/etapes-en.svg" alt="Ready in 30 seconds: download, double-click, it's yours." width="100%">
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/readme/v3/etapes-tel-en.svg">
+  <img src="docs/readme/v3/etapes-en.svg" alt="Ready in 30 seconds: download, double-click, it's yours." width="100%">
+</picture>
 
 <p align="center">
   <a href="https://github.com/nicoo-o/SpaceFiles/releases/latest/download/SpaceFiles-Setup.exe"><img src="docs/readme/v3/bouton-en.svg" alt="Download SpaceFiles for Windows 11, free" width="420"></a>

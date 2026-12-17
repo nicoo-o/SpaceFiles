@@ -1330,6 +1330,10 @@ pub struct Rendu {
     pilules: Cell<[(f32, f32); 2]>,
     /// Largeur de la fenêtre à la dernière image : le pied la couvre en entier, les panneaux seulement en partie
     largeur_fenetre: Cell<f32>,
+    /// Place accordée aux gestes du pied (bornée en double panneau), puis ce que le pied de cette image occupe : (largeur, air
+    /// gardé à sa gauche). Calculés avant les panneaux, qui s'en servent pour ne pas écrire dessous.
+    place_gestes: Cell<f32>,
+    pied_dessine: Cell<(f32, f32)>,
     /// Lot 12D : la palette telle qu'elle était au dernier dessin, de quoi finir sa fermeture quand l'application l'a déjà fermée
     derniere_palette: RefCell<Option<Palette>>,
     /// Lot 15A : zones de clic de la palette au dernier dessin, et les premiers éléments du dossier montré par l'aperçu « Aller à »
@@ -1667,6 +1671,8 @@ impl Rendu {
                 fondu_volets: Cell::new((1.0, 1.0)),
                 pilules: Cell::new([(0.0, 0.0); 2]),
                 largeur_fenetre: Cell::new(0.0),
+                place_gestes: Cell::new(f32::INFINITY),
+                pied_dessine: Cell::new((0.0, 0.0)),
                 derniere_palette: RefCell::new(None),
                 zones_palette: RefCell::new(ZonesPalette::default()),
                 zones_historique: RefCell::new(ZonesHistorique::default()),
@@ -2207,20 +2213,23 @@ impl Rendu {
         etat.filter(|t| !t.is_empty())
     }
 
+    /// Rang du premier geste qui tient dans la place accordée, et largeur des gestes gardés
+    fn gestes_pied(&self) -> (usize, f32) {
+        let largeurs = Self::GROUPES_PIED.map(|(touche, libelle)| largeur_touche(touche) + Self::PIED_TOUCHE_LABEL + self.mesurer(libelle, &self.f.petit));
+        gestes_du_pied(&largeurs, Self::PIED_ECART, self.place_gestes.get())
+    }
+
     fn largeur_pied(&self) -> f32 {
-        let groupes: f32 = Self::GROUPES_PIED
-            .iter()
-            .map(|(touche, libelle)| largeur_touche(touche) + Self::PIED_TOUCHE_LABEL + self.mesurer(libelle, &self.f.petit))
-            .sum();
-        groupes + Self::PIED_ECART * (Self::GROUPES_PIED.len() - 1) as f32
+        self.gestes_pied().1
     }
 
     /// Pied de la maquette : les trois gestes dessinés en touches, pas la phrase « ENTRÉE OUVRIR · … ».
     /// Chaque geste est une seule touche (`CTRL+,` ne se coupe pas en deux cadres).
     unsafe fn pied(&self, c: &Cible2D, droite: f32, ys: f32, couleur: &D2D1_COLOR_F) {
-        let mut x = droite - self.largeur_pied();
+        let (premier, largeur) = self.gestes_pied();
+        let mut x = droite - largeur;
         let cy = ys + statut_h() / 2.0;
-        for (touche, libelle) in Self::GROUPES_PIED {
+        for (touche, libelle) in Self::GROUPES_PIED.into_iter().skip(premier) {
             x = self.touche_unique(c, touche, x, cy, true) + Self::PIED_TOUCHE_LABEL;
             let w = self.mesurer(libelle, &self.f.petit);
             self.couleur(c, couleur);
@@ -3508,6 +3517,14 @@ impl Rendu {
         let largeur_totale = l;
         self.largeur_fenetre.set(l);
         let ll = largeur_liste(l, vue.apercu_visible);
+        // Avant les panneaux : en double panneau le pied partage sa ligne avec le compteur de droite
+        let texte_droite = autre.is_some().then(|| largeur_panneau(ll, true) + MARGE_LISTE);
+        self.place_gestes.set(place_du_pied(l, texte_droite, RESUME_DROITE_MIN + PIED_AIR_GESTES));
+        let operation = Self::texte_operation(app);
+        self.pied_dessine.set(match &operation {
+            Some(t) => (self.largeur_aide(&segmenter_aide(t)).min(380.0).min(place_du_pied(l, texte_droite, 0.0)), PIED_AIR_OPERATION),
+            None => (self.largeur_pied(), PIED_AIR_GESTES),
+        });
         if crate::theme::largeur_apercu(l, vue.apercu_visible) > 0.5 {
             // L'aperçu s'arrête au-dessus du pied : celui-ci court sur toute la largeur de la fenêtre. Pendant son glissement le
             // contenu garde sa largeur finale, rogné par la colonne, et se fond en 250 ms (`.prev`)
@@ -3581,12 +3598,13 @@ impl Rendu {
         let ys = h - statut_h();
         self.couleur(c, &LIGNE);
         rt.FillRectangle(&rect(0.0, ys, largeur_totale, 1.0), &c.pinceau);
-        match Self::texte_operation(app) {
+        match operation {
             Some(t) => {
-                let zone = rect(largeur_totale - 400.0, ys, 400.0 - 20.0, statut_h());
+                let place = 380.0f32.min(place_du_pied(largeur_totale, texte_droite, 0.0));
+                let zone = rect(largeur_totale - PIED_BORD - place, ys, place, statut_h());
                 self.aide(c, &t, zone, Pose::Droite, &BLANC_FAIBLE);
             }
-            None => self.pied(c, largeur_totale - 20.0, ys, &BLANC_FAIBLE),
+            None => self.pied(c, largeur_totale - PIED_BORD, ys, &BLANC_FAIBLE),
         }
         // Lot 15B : tiroir Historique, sous les pastilles (la carte « Action annulée » reste lisible) et sous les fenêtres modales
         {
@@ -4634,16 +4652,11 @@ impl Rendu {
         let ys = h - statut_h();
         // À gauche : annonce récente (blanche, ou rouge si erreur), sinon le résumé du dossier.
         // À droite, le pied réserve sa place ; l'état d'opération le remplace s'il y en a un.
-        let texte_operation = Self::texte_operation(app);
-        // Double panneau : le panneau de gauche s'arrête au milieu de la fenêtre, le pied (touches à droite) n'est pas sous lui ;
-        // sans cette exception son résumé (« 8 ÉLÉMENTS · 1 DOSSIER · LU EN 0,1 MS ») était coupé en « 8 ÉLÉME… » (lot 17)
-        let place_droite = match &texte_operation {
-            _ if vue.double && premier => 0.0,
-            // Le pied court sur toute la fenêtre (aperçu compris) : seule sa part qui empiète sur ce panneau retire de la place.
-            // Avant, on retirait toute sa largeur et le message se coupait à 620 px avec 330 px libres (P2-04 de l'audit du 14/11)
-            Some(t) => (self.largeur_aide(&segmenter_aide(t)).min(380.0) + 20.0 + 40.0 - (self.largeur_fenetre.get() - l).max(0.0)).max(0.0),
-            None => (self.largeur_pied() + 20.0 + 30.0 - (self.largeur_fenetre.get() - l).max(0.0)).max(0.0),
-        };
+        // Le pied court sur toute la fenêtre (aperçu compris) : seule sa part qui empiète sur ce panneau retire de la place
+        // (P2-04 de l'audit du 14/11). Le panneau de droite est dessiné décalé d'un demi-écran : son bord se compte dans la fenêtre.
+        let bord = if vue.double && !premier { 2.0 * l - largeur_volet() } else { l };
+        let (pied, air) = self.pied_dessine.get();
+        let place_droite = reserve_sous_pied(self.largeur_fenetre.get(), bord, pied, air);
         let decalage = if premier { PIXEL_DECALAGE } else { 0.0 };
         let zone_gauche = rect(largeur_volet() + MARGE_LISTE + decalage, ys, (l - largeur_volet() - MARGE_LISTE - decalage - place_droite).max(0.0), statut_h());
         match app.annonce.as_ref().filter(|a| a.2.elapsed() < crate::app::DUREE_ANNONCE) {

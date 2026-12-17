@@ -2,7 +2,7 @@
 <style>text{font-family:'Segoe UI Variable Display','Segoe UI',system-ui,-apple-system,sans-serif}.m{font-family:ui-monospace,'Cascadia Mono',Consolas,monospace}.s{animation:s 3.6s ease-in-out infinite}@keyframes s{0%,45%{transform:translateX(0)}80%,100%{transform:translateX(760px)}}
 @media (prefers-reduced-motion:reduce){*{animation:none!important}}</style>
 <defs><clipPath id="c"><rect width="560" height="84" rx="42"/></clipPath>
-<linearGradient id="g"><stop offset="0" stop-color="#fff" stop-opacity="0"/><stop offset=".5" stop-color="#fff" stop-opacity=".55"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient></defs>
-<g clip-path="url(#c)"><rect width="560" height="84" fill="#ff8a3d"/><rect class="s" x="-180" y="0" width="150" height="84" fill="url(#g)"/></g>
-<text x="280" y="53" font-size="28" fill="#0b0b0b" text-anchor="middle" font-weight="700" letter-spacing="1">DOWNLOAD · IT'S FREE</text>
+<linearGradient id="g"><stop offset="0" stop-color="#fff" stop-opacity="0"/><stop offset=".5" stop-color="#000" stop-opacity=".10"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient></defs>
+<g clip-path="url(#c)"><rect width="560" height="84" fill="#fff"/><rect class="s" x="-180" y="0" width="150" height="84" fill="url(#g)"/></g>
+<text class="m" x="280" y="52" font-size="23" fill="#000" text-anchor="middle" font-weight="700" letter-spacing="2">DOWNLOAD · IT'S FREE<tspan fill="#e0242a"> ●</tspan></text>
 </svg>

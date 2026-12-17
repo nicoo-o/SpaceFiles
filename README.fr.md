@@ -1,6 +1,9 @@
 <p align="right"><a href="README.md">English</a> · <b>Français</b></p>
 
-<img src="docs/readme/v3/titre-fr.svg" alt="SpaceFiles. L'explorateur de fichiers que Windows aurait dû avoir." width="100%">
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/readme/v3/titre-tel-fr.svg">
+  <img src="docs/readme/v3/titre-fr.svg" alt="SpaceFiles. L'explorateur de fichiers que Windows aurait dû avoir." width="100%">
+</picture>
 
 <p align="center">
   <a href="https://github.com/nicoo-o/SpaceFiles/releases/latest/download/SpaceFiles-Setup.exe"><img src="docs/readme/v3/bouton-fr.svg" alt="Télécharger SpaceFiles pour Windows 11, gratuit" width="420"></a>
@@ -10,43 +13,61 @@
   <sub>Windows 11 · 4 Mo · open source · sans compte · sans pub · <a href="https://github.com/nicoo-o/SpaceFiles/releases/latest">version portable</a></sub>
 </p>
 
-<img src="docs/readme/v3/film-fr.webp" alt="SpaceFiles en action : aperçu d'une photo, recherche, double panneau, carte du disque" width="100%">
+<img src="docs/readme/v3/film.webp" alt="SpaceFiles en action : aperçu d'une photo, recherche, double panneau, carte du disque" width="100%">
 
 <br><br>
 
-<img src="docs/readme/v3/section-double-fr.svg" alt="F6. Deux dossiers côte à côte." width="100%">
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/readme/v3/section-double-tel-fr.svg">
+  <img src="docs/readme/v3/section-double-fr.svg" alt="F6. Deux dossiers côte à côte." width="100%">
+</picture>
 
-<img src="docs/readme/v3/double-panneau-fr.webp" alt="F6 ouvre un second panneau, quatre photos passent d'un dossier à l'autre avec F5" width="100%">
-
-<br><br>
-
-<img src="docs/readme/v3/section-recherche-fr.svg" alt="Ctrl+K. Tape quelques lettres, c'est trouvé." width="100%">
-
-<img src="docs/readme/v3/recherche-fr.webp" alt="Ctrl+K, on tape « vacances », Entrée : le dossier est ouvert" width="100%">
+<img src="docs/readme/v3/double-panneau.webp" alt="F6 ouvre un second panneau, quatre photos passent d'un dossier à l'autre avec F5" width="100%">
 
 <br><br>
 
-<img src="docs/readme/v3/section-apercu-fr.svg" alt="Espace. Regarde sans ouvrir." width="100%">
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/readme/v3/section-recherche-tel-fr.svg">
+  <img src="docs/readme/v3/section-recherche-fr.svg" alt="Ctrl+K. Tape quelques lettres, c'est trouvé." width="100%">
+</picture>
 
-<img src="docs/readme/v3/apercu-fr.webp" alt="Espace affiche une photo en grand, les flèches passent à la suivante" width="100%">
+<img src="docs/readme/v3/recherche.webp" alt="Ctrl+K, on tape « vacances », Entrée : le dossier est ouvert" width="100%">
+
+<br><br>
+
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/readme/v3/section-apercu-tel-fr.svg">
+  <img src="docs/readme/v3/section-apercu-fr.svg" alt="Espace. Regarde sans ouvrir." width="100%">
+</picture>
+
+<img src="docs/readme/v3/apercu.webp" alt="Espace affiche une photo en grand, les flèches passent à la suivante" width="100%">
 
 <p align="center">Et quand il te faut un terminal, il s'ouvre déjà dans le bon dossier : <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>T</kbd></p>
 
-<img src="docs/readme/v3/terminal-fr.webp" alt="Ctrl+Alt+T ouvre un terminal sous la liste des fichiers, dans le dossier affiché" width="100%">
+<img src="docs/readme/v3/terminal.webp" alt="Ctrl+Alt+T ouvre un terminal sous la liste des fichiers, dans le dossier affiché" width="100%">
 
 <br><br>
 
-<img src="docs/readme/v3/section-place-fr.svg" alt="Mais qu'est-ce qui remplit mon PC ?" width="100%">
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/readme/v3/section-place-tel-fr.svg">
+  <img src="docs/readme/v3/section-place-fr.svg" alt="Mais qu'est-ce qui remplit mon PC ?" width="100%">
+</picture>
 
-<img src="docs/readme/v3/carte-du-disque-fr.webp" alt="La carte du disque : on entre dans Vidéos, puis on voit les types de fichiers et les plus gros" width="100%">
+<img src="docs/readme/v3/carte-du-disque.webp" alt="La carte du disque : on entre dans Vidéos, puis on voit les types de fichiers et les plus gros" width="100%">
 
 <br><br>
 
-<img src="docs/readme/v3/grille-fr.svg" alt="Et aussi : Ctrl+Z, des onglets, un installeur de 4 Mo, thème sombre ou clair, ni pub ni compte ni pistage, recherche de doublons, renommage en lot." width="100%">
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/readme/v3/grille-tel-fr.svg">
+  <img src="docs/readme/v3/grille-fr.svg" alt="Et aussi : Ctrl+Z, des onglets, un installeur de 4 Mo, thème sombre ou clair, ni pub ni compte ni pistage, recherche de doublons, renommage en lot." width="100%">
+</picture>
 
 <br><br>
 
-<img src="docs/readme/v3/etapes-fr.svg" alt="Prêt en 30 secondes : télécharge, double-clique, c'est à toi." width="100%">
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/readme/v3/etapes-tel-fr.svg">
+  <img src="docs/readme/v3/etapes-fr.svg" alt="Prêt en 30 secondes : télécharge, double-clique, c'est à toi." width="100%">
+</picture>
 
 <p align="center">
   <a href="https://github.com/nicoo-o/SpaceFiles/releases/latest/download/SpaceFiles-Setup.exe"><img src="docs/readme/v3/bouton-fr.svg" alt="Télécharger SpaceFiles pour Windows 11, gratuit" width="420"></a>
