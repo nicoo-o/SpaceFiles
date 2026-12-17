@@ -80,6 +80,7 @@ const SIMPLES: &[Commande] = &[
     Commande::FermerOnglet,
     Commande::RouvrirOnglet,
     Commande::ToutChoisir,
+    Commande::SelectionMotif,
     Commande::Actualiser,
     Commande::Annuler,
     Commande::Refaire,
@@ -102,14 +103,42 @@ const SIMPLES: &[Commande] = &[
     Commande::Aide,
     Commande::Reglages,
     Commande::Espace,
+    // Les pages directes suivent la section : visible en Simple, ses pages le sont aussi (même rail, mêmes confirmations)
+    Commande::PageSante(crate::espace::PAGE_NETTOYAGE),
+    Commande::PageSante(crate::espace::PAGE_AUTOMATIQUE),
+    Commande::PageSante(crate::espace::PAGE_ANALYSE),
     Commande::ChercherReglage,
     Commande::BasculerProfil,
+    Commande::RevoirVisite,
     Commande::OuvrirDestination,
 ];
 
 /// Cette commande est-elle montrée (palette, menus) et exécutable (raccourci compris) dans ce profil ?
 pub fn commande_visible(p: Profil, c: Commande) -> bool {
     p == Profil::Expert || SIMPLES.contains(&c)
+}
+
+/// T11 : le terminal n'existe qu'en profil Expert (bouton « >_ », Ctrl+Alt+T, palette, `--terminal`, aucune session)
+pub fn terminal_permis(p: Profil) -> bool {
+    commande_visible(p, Commande::Terminal)
+}
+
+/// Ce que devient une demande de passage en Simple vis-à-vis du terminal
+#[derive(Debug, PartialEq, Eq)]
+pub enum PassageSimple {
+    /// Rien à fermer, ou accord déjà donné : on passe (le terminal éventuel est fermé)
+    Passer,
+    /// Un programme tourne dans le terminal : avertir et attendre la seconde demande
+    Avertir,
+}
+
+/// `occupe` : un programme tourne dans une session ; `prevenu` : l'avertissement vient d'être donné
+pub fn passage_en_simple(occupe: bool, prevenu: bool) -> PassageSimple {
+    if occupe && !prevenu {
+        PassageSimple::Avertir
+    } else {
+        PassageSimple::Passer
+    }
 }
 
 /// Entrée de menu qui n'est pas une commande de palette : en Simple, seulement l'ouverture avec un programme, la
@@ -155,6 +184,7 @@ mod tests {
             Commande::Regrouper(1),
             Commande::Historique,
             Commande::Doublons,
+            Commande::Orphelins,
             Commande::SauvegardeLancer,
             Commande::RenommerLot,
             Commande::Terminal,
@@ -165,6 +195,19 @@ mod tests {
         ] {
             assert!(!commande_visible(Profil::Simple, c), "{c:?} doit rester caché en Simple");
         }
+    }
+
+    #[test]
+    fn le_terminal_n_existe_qu_en_expert() {
+        assert!(terminal_permis(Profil::Expert));
+        assert!(!terminal_permis(Profil::Simple));
+    }
+
+    #[test]
+    fn passer_en_simple_avertit_une_fois_si_un_programme_tourne() {
+        assert_eq!(passage_en_simple(false, false), PassageSimple::Passer);
+        assert_eq!(passage_en_simple(true, false), PassageSimple::Avertir);
+        assert_eq!(passage_en_simple(true, true), PassageSimple::Passer);
     }
 
     #[test]

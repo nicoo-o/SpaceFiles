@@ -1,0 +1,93 @@
+␛[?9001h␛[?1004h␛[?25l␛[2J␛[m␛[H␛]0;AdministrateurÂ : C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe␇␛[?25h␛]133;D;0␛\␛]133;A␛\␛]9;9;C:\Users\utilisateur\Desktop\projet perso code\nothing-explorer␛\␛[31mï§ ␛[34mî¬/î¿/î¿/nothing-explorer ␛[33mon ï î main â¢ ␛[31mï ?9 ~4␛[33m\r\n
+13:51:20 ␛[32mâ¯ ␛]133;B␛\␛[m␛[?25l␛[93mecho ␛[37mun\r\n
+␛[?25h␛[mun\r\n
+␛]133;D;0␛\␛]133;A␛\␛]9;9;C:\Users\utilisateur\Desktop\projet perso code\nothing-explorer␛\␛[31m\r\n
+ï§ ␛[34mî¬/î¿/î¿/nothing-explorer ␛[33mon ï î main â¢ ␛[31mï ?9 ~4␛[33m\r\n
+13:51:21 ␛[32mâ¯ ␛]133;B␛\␛[m␛[?25l␛[93mcmd ␛[37m/c exit ␛[97m3\r\n
+␛[?25h␛[m␛]133;D;3␛\␛]133;A␛\␛]9;9;C:\Users\utilisateur\Desktop\projet perso code\nothing-explorer␛\␛[31m\r\n
+ï§ ␛[34mî¬/î¿/î¿/nothing-explorer ␛[33mon ï î main â¢ ␛[31mï ?9 ~4␛[33m\r\n
+13:51:23 ␛[32mâ¯ ␛]133;B␛\␛[m␛[?25l␛[93mGet-Item ␛[37mnexistepas\r\n
+␛[?25h␛[m␛[38;5;9mGet-Item : Impossible de trouver le chemin d'accÃ¨s Â«C:\Users\utilisateur\Desktop\projet perso ␛[m␛[38;5;9m\r\n
+code\nothing-explorer\nexistepasÂ», car il n'existe pas.\r\n
+Au caractÃ¨re Ligne:1 : 1\r\n
++ Get-Item nexistepas\r\n
++ ~~~~~~~~~~~~~~~~~~~\r\n
+    + CategoryInfo          : ObjectNotFound: (C:\Users\utilisateur\...orer\nexistepas:String) [Get-Item], ItemNotFoundExcep \r\n
+   tion\r\n
+    + FullyQualifiedErrorId : PathNotFound,Microsoft.PowerShell.Commands.GetItemCommand\r\n
+ \r\n
+␛[m␛]133;D;1␛\␛]133;A␛\␛]9;9;C:\Users\utilisateur\Desktop\projet perso code\nothing-explorer␛\␛[31m\r\n
+ï§ ␛[34mî¬/î¿/î¿/nothing-explorer ␛[33mon ï î main â¢ ␛[31mï ?9 ~4␛[33m\r\n
+13:51:24 ␛[32mâ¯ ␛]133;B␛\␛[m\r\n
+␛]133;D;3␛\␛]133;A␛\␛]9;9;C:\Users\utilisateur\Desktop\projet perso code\nothing-explorer␛\␛[31m\r\n
+ï§ ␛[34mî¬/î¿/î¿/nothing-explorer ␛[33mon ï î main â¢ ␛[31mï ?9 ~4␛[33m\r\n
+13:51:26 ␛[32mâ¯ ␛]133;B␛\␛[m␛[?25l␛[93mWrite-Output ␛[37mdeux trois␛[m\r\n
+deux\r\n
+trois\r\n
+␛[?25h␛]133;D;0␛\␛]133;A␛\␛]9;9;C:\Users\utilisateur\Desktop\projet perso code\nothing-explorer␛\␛[31m\r\n
+ï§ ␛[34mî¬/î¿/î¿/nothing-explorer ␛[33mon ï î main â¢ ␛[31mï ?9 ~4␛[33m\r\n
+13:51:27 ␛[32mâ¯ ␛]133;B␛\␛[m␛[?25l␛[93mcls\r\n
+␛[?25h␛[?25l␛[m␛[31m␛[H␛[K␛[33m\r\n
+␛[K␛[m\r\n
+␛[K\r\n
+␛[K␛[31m\r\n
+␛[K␛[33m\r\n
+␛[K␛[m\r\n
+␛[K␛[31m\r\n
+␛[K␛[33m\r\n
+␛[K␛[38;5;9m\r\n
+␛[K\r\n
+␛[K\r\n
+␛[K\r\n
+␛[K\r\n
+␛[K\r\n
+␛[K\r\n
+␛[K\r\n
+␛[K\r\n
+␛[K␛[m\r\n
+␛[K␛[31m\r\n
+␛[K␛[33m\r\n
+␛[K␛[m\r\n
+␛[K␛[31m\r\n
+␛[K␛[33m\r\n
+␛[K␛[m\r\n
+␛[K\r\n
+␛[K\r\n
+␛[K␛[31m\r\n
+␛[K␛[33m\r\n
+␛[K␛[m\r\n
+␛[K␛[H␛[?25h␛[?25l␛[3J␛[K\r\n
+␛[K\r\n
+␛[K\r\n
+␛[K\r\n
+␛[K\r\n
+␛[K\r\n
+␛[K\r\n
+␛[K\r\n
+␛[K\r\n
+␛[K\r\n
+␛[K\r\n
+␛[K\r\n
+␛[K\r\n
+␛[K\r\n
+␛[K\r\n
+␛[K\r\n
+␛[K\r\n
+␛[K\r\n
+␛[K\r\n
+␛[K\r\n
+␛[K\r\n
+␛[K\r\n
+␛[K\r\n
+␛[K\r\n
+␛[K\r\n
+␛[K\r\n
+␛[K\r\n
+␛[K\r\n
+␛[K\r\n
+␛[K␛[H␛[?25h␛]133;D;0␛\␛]133;A␛\␛]9;9;C:\Users\utilisateur\Desktop\projet perso code\nothing-explorer␛\␛[31mï§ ␛[34mî¬/î¿/î¿/nothing-explorer ␛[33mon ï î main â¢ ␛[31mï ?9 ~4␛[33m\r\n
+13:51:29 ␛[32mâ¯ ␛]133;B␛\␛[m␛[?25l␛[93mecho ␛[37mquatre␛[m\r\n
+quatre\r\n
+␛[?25h␛]133;D;0␛\␛]133;A␛\␛]9;9;C:\Users\utilisateur\Desktop\projet perso code\nothing-explorer␛\␛[31m\r\n
+ï§ ␛[34mî¬/î¿/î¿/nothing-explorer ␛[33mon ï î main â¢ ␛[31mï ?9 ~4␛[33m\r\n
+13:51:30 ␛[32mâ¯ ␛]133;B␛\␛[m␛[?9001l␛[?1004l

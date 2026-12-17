@@ -84,8 +84,13 @@ fn est_trompeur(c: char) -> bool {
     matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
 }
 
+/// Caractères qui réordonnent le texte affiché (`gpj.exe` montré `exe.jpg`)
+pub(crate) fn bidi(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
 /// `CON`, `NUL`, `COM1`… avec ou sans extension, espaces et points finaux compris : des périphériques pour Windows
-fn nom_reserve(composant: &str) -> bool {
+pub(crate) fn nom_reserve(composant: &str) -> bool {
     let radical = composant.split('.').next().unwrap_or("").trim_end_matches([' ', '.']).to_uppercase();
     match radical.as_str() {
         "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" => true,
@@ -136,7 +141,7 @@ pub fn valider_chemin(brut: &str) -> Result<String, Erreur> {
 
 /// Un argument de ligne de commande Windows : entre guillemets, les antislash finaux doublés (sinon `"C:\"` mange son
 /// guillemet fermant). `valider_chemin` a déjà écarté tout guillemet à l'intérieur.
-fn citer(arg: &str) -> String {
+pub(crate) fn citer(arg: &str) -> String {
     let fin = arg.len() - arg.trim_end_matches('\\').len();
     format!("\"{}{}\"", arg, "\\".repeat(fin))
 }

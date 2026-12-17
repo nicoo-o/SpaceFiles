@@ -88,13 +88,203 @@ pub enum Choix {
     /// « Renommer » : on renomme dans la ligne au lieu de laisser faire Windows
     Renommer,
     Fait,
+    /// Menu réduit (extension lente) : à l'appelant de supprimer la sélection (corbeille avec Annuler) ou de coller
+    Supprimer,
+    Coller,
 }
 
 const PREMIER: u32 = 1;
 const DERNIER: u32 = 0x7FFF;
 
-/// Affiche le menu Windows des éléments (ou du fond du dossier si `chemins` est vide) au point écran (x, y)
-pub unsafe fn menu(hwnd: HWND, chemins: &[String], dossier: Option<&str>, x: i32, y: i32, etendu: bool) -> Result<Choix> {
+// ───────────────────────── Extensions Shell lentes (QX4-a) ─────────────────────────
+//
+// `QueryContextMenu` charge dans le processus toutes les extensions de menu enregistrées (archivage, cloud, antivirus…) ; une qui
+// attend un disque ou le réseau figeait la fenêtre sans limite. Les objets COM d'une extension appartiennent à l'appartement qui les
+// crée : on ne peut ni construire le menu ailleurs puis l'afficher ici, ni abandonner un appel COM en cours. On fait donc **sonder**
+// la construction par un fil à part (appartement STA, sans fenêtre propriétaire) : le fil d'interface attend au plus `DELAI_SONDE`.
+// Si la sonde répond, les extensions sont chargées et tièdes : le vrai menu se construit ici, vite. Sinon (ou si une sonde précédente
+// n'a pas fini), un menu réduit, natif et sans extension, est montré à la place. Un fil de sonde bloqué à jamais n'est pas tué (impossible
+// sans risque) : il reste, un seul à la fois, et son drapeau interdit d'en empiler d'autres.
+//
+// Limites connues, non corrigées (N3 bis, revérification du 26/11/2026) : (a) la construction est faite **deux fois** quand tout répond
+// (une à blanc dans la sonde, une pour de bon ici). L'éviter exigerait d'afficher dans le fil d'interface un menu construit dans l'appartement
+// du fil de sonde : c'est précisément ce que la règle COM ci-dessus interdit, donc pas de correctif simple et sûr. Le second coup est « tiède »
+// (extensions déjà chargées) ; sa durée est désormais écrite au journal à chaque menu (`tracer_duree`, ZR-06), avec celle de `InvokeCommand`,
+// pour la mesurer sur le PC de l'auteur. (b) Au premier menu après un démarrage à froid, charger OneDrive/archiveurs/antivirus peut dépasser
+// 1,5 s : le menu réduit s'affiche alors alors que le complet aurait suivi. (c) Tant qu'une sonde abandonnée n'a pas fini, les menus suivants
+// sont réduits sans attente. À essayer à la main après un redémarrage. (d) Il n'existe pas de liste d'extensions écartées : une construction ou
+// une commande de plus d'une seconde est seulement journalisée (niveau AVERT, avec le verbe), rien n'est écarté automatiquement ; décider
+// d'écarter une extension demande de savoir laquelle est lente (`QueryContextMenu` ne le dit pas), donc de la mesurer d'abord.
+
+/// Écrit au journal la durée d'une étape du menu Windows qui tient le fil d'interface (ZR-06) : une ligne d'information, ou d'avertissement
+/// au-delà d'une seconde. Le journal est plafonné (`journal::MAX_OCTETS`), une ligne par menu ne le fait pas grossir sans limite.
+fn tracer_duree(quoi: &str, depuis: std::time::Instant) {
+    let ms = depuis.elapsed().as_millis();
+    let niveau = if ms > 1000 { crate::journal::Niveau::Avert } else { crate::journal::Niveau::Info };
+    crate::journal::ecrire(niveau, "coquille", &format!("menu Windows : {quoi} en {ms} ms"));
+}
+
+/// Au-delà, le menu Windows complet n'est pas attendu
+const DELAI_SONDE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Une sonde qui dure plus que cela est tenue pour perdue : la suivante part quand même
+const AGE_SONDE_PERIMEE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Départ de la sonde en cours, en millisecondes depuis le lancement du processus (voir `maintenant_ms`)
+static DEBUT_SONDE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Horloge monotone propre au module, en ms (une sonde jamais lancée vaut 0, donc « très ancienne » : ne gêne pas la première)
+fn maintenant_ms() -> u64 {
+    static ORIGINE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    ORIGINE.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// La sonde lancée à `depuis` (ms) est-elle trop vieille à `maintenant` (ms) pour qu'on l'attende encore ?
+fn sonde_perimee(depuis: u64, maintenant: u64) -> bool {
+    maintenant.saturating_sub(depuis) >= AGE_SONDE_PERIMEE.as_millis() as u64
+}
+
+/// Une sonde est en cours (ou bloquée) : pas d'autre tant qu'elle n'a pas fini
+static SONDE_EN_COURS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Lance `travail` dans un fil à part et attend son résultat au plus `delai`. `None` : trop lent, fil impossible à créer, ou
+/// une sonde précédente (`en_cours`) n'a pas fini (aucune attente alors). Le drapeau retombe quand le travail finit, même
+/// si personne n'attend plus son résultat.
+fn sonder<T: Send + 'static>(en_cours: &'static std::sync::atomic::AtomicBool, delai: std::time::Duration, travail: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    use std::sync::atomic::Ordering;
+    if en_cours.swap(true, Ordering::AcqRel) {
+        // Une sonde bloquée à jamais rendrait tous les menus réduits jusqu'au redémarrage (ZR-07) : passé `AGE_SONDE_PERIMEE`, on
+        // l'abandonne (son fil reste, on ne tue pas un appel COM) et on en lance une neuve. Au pire deux sondes se recouvrent.
+        let depuis = DEBUT_SONDE_MS.load(Ordering::Acquire);
+        if !sonde_perimee(depuis, maintenant_ms()) {
+            return None;
+        }
+    }
+    DEBUT_SONDE_MS.store(maintenant_ms(), Ordering::Release);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let lance = std::thread::Builder::new().name("sonde-menu".into()).spawn(move || {
+        let v = travail();
+        en_cours.store(false, Ordering::Release);
+        // Personne n'écoute plus si le délai est passé : l'envoi échoue, sans conséquence
+        let _ = tx.send(v);
+    });
+    if lance.is_err() {
+        en_cours.store(false, Ordering::Release);
+        return None;
+    }
+    rx.recv_timeout(delai).ok()
+}
+
+/// Construit le menu Windows pour rien (menu détruit aussitôt) : ce qui charge les extensions. Fil de sonde seulement.
+unsafe fn construire_a_blanc(chemins: &[String], dossier: Option<&str>, etendu: bool) {
+    // SAFETY (appartement) : COM propre à ce fil, libéré à sa fin ; les objets COM sont relâchés avant `CoUninitialize`
+    let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
+    {
+        let cm: Result<IContextMenu> = if chemins.is_empty() {
+            match dossier {
+                Some(d) => dossier_shell(d).and_then(|f| f.CreateViewObject(HWND::default())),
+                None => Err(E_INVALIDARG.into()),
+            }
+        } else {
+            objet_elements(HWND::default(), chemins)
+        };
+        if let (Ok(cm), Ok(hmenu)) = (cm, CreatePopupMenu()) {
+            let mut drapeaux = CMF_NORMAL | CMF_CANRENAME;
+            if etendu {
+                drapeaux |= CMF_EXTENDEDVERBS;
+            }
+            let _ = cm.QueryContextMenu(hmenu, 0, PREMIER, DERNIER, drapeaux);
+            let _ = DestroyMenu(hmenu);
+        }
+    }
+    if init {
+        CoUninitialize();
+    }
+}
+
+/// Les extensions de menu répondent-elles dans le délai ? Faux : montrer le menu réduit.
+fn extensions_repondent(chemins: &[String], dossier: Option<&str>, etendu: bool) -> bool {
+    let (c, d) = (chemins.to_vec(), dossier.map(str::to_string));
+    // SAFETY : voir `construire_a_blanc` ; les données sont des copies, le fil ne touche à aucun état de la fenêtre
+    let repond = sonder(&SONDE_EN_COURS, DELAI_SONDE, move || unsafe { construire_a_blanc(&c, d.as_deref(), etendu) }).is_some();
+    if !repond {
+        crate::journal::ecrire(crate::journal::Niveau::Avert, "coquille", "menu Windows : une extension de menu ne répond pas, menu réduit");
+    }
+    repond
+}
+
+/// Menu natif minimal, sans aucune extension Shell : OUVRIR, COPIER, SUPPRIMER, PROPRIETES (sur le fond d'un dossier : COLLER,
+/// PROPRIETES). Montré quand une extension de menu est trop lente (QX4-a).
+unsafe fn menu_reduit(hwnd: HWND, chemins: &[String], dossier: Option<&str>, x: i32, y: i32) -> Result<Choix> {
+    const OUVRIR: usize = 1;
+    const COPIER: usize = 2;
+    const SUPPRIMER: usize = 3;
+    const PROPRIETES: usize = 4;
+    const COLLER: usize = 5;
+    const RENOMMER: usize = 6;
+    let hmenu = CreatePopupMenu()?;
+    let ajouter = |id: usize, texte: &str, actif: bool| {
+        let w = wide(texte);
+        let _ = AppendMenuW(hmenu, if actif { MF_STRING } else { MF_STRING | MF_GRAYED }, id, PCWSTR(w.as_ptr()));
+    };
+    ajouter(0, "MENU RÉDUIT · EXTENSION WINDOWS LENTE", false);
+    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+    if chemins.is_empty() {
+        ajouter(COLLER, "COLLER", crate::operations::fichiers_a_coller());
+    } else {
+        ajouter(OUVRIR, "OUVRIR", true);
+        ajouter(COPIER, "COPIER", true);
+        ajouter(SUPPRIMER, "SUPPRIMER", true);
+        // Un seul élément : le renommage en place est celui de l'application (menus.rs), qui ne dépend d'aucune extension Shell (ZR-07)
+        if chemins.len() == 1 {
+            ajouter(RENOMMER, "RENOMMER", true);
+        }
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+    }
+    ajouter(PROPRIETES, "PROPRIÉTÉS", true);
+    // Boucle modale : un message qui reprendrait l'état de la fenêtre attend (voir `GardeModale`)
+    let garde = crate::fenetre::GardeModale::nouvelle(hwnd);
+    let id = TrackPopupMenuEx(hmenu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, x, y, hwnd, None).0 as usize;
+    drop(garde);
+    let _ = DestroyMenu(hmenu);
+    Ok(match id {
+        OUVRIR => {
+            // Au plus quelques éléments d'un coup : un lancement par élément, sur un fil à part (`systeme::lancer`)
+            for c in chemins.iter().take(8) {
+                crate::systeme::lancer(hwnd, c);
+            }
+            Choix::Fait
+        }
+        COPIER => {
+            crate::operations::copier_fichiers(hwnd, chemins, false);
+            Choix::Fait
+        }
+        SUPPRIMER => Choix::Supprimer,
+        RENOMMER => Choix::Renommer,
+        COLLER => Choix::Coller,
+        PROPRIETES => {
+            if let Some(c) = chemins.first().map(String::as_str).or(dossier) {
+                proprietes(hwnd, c);
+            }
+            Choix::Fait
+        }
+        _ => Choix::Rien,
+    })
+}
+
+/// Fenêtre Propriétés de Windows pour un chemin, sans passer par le menu contextuel (donc sans ses extensions)
+unsafe fn proprietes(hwnd: HWND, chemin: &str) {
+    let w = wide(chemin);
+    let _ = SHObjectProperties(hwnd, SHOP_FILEPATH, PCWSTR(w.as_ptr()), PCWSTR::null());
+}
+
+/// Affiche le menu Windows des éléments (ou du fond du dossier si `chemins` est vide) au point écran (x, y).
+/// `garder_suppression` : le verbe « delete » du système n'est pas lancé, l'application confirme et revérifie elle-même.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn menu(hwnd: HWND, chemins: &[String], dossier: Option<&str>, x: i32, y: i32, etendu: bool, garder_suppression: bool) -> Result<Choix> {
+    if !extensions_repondent(chemins, dossier, etendu) {
+        return menu_reduit(hwnd, chemins, dossier, x, y);
+    }
     let cm: IContextMenu = if chemins.is_empty() {
         let Some(d) = dossier else { return Ok(Choix::Rien) };
         dossier_shell(d)?.CreateViewObject(hwnd)?
@@ -106,7 +296,12 @@ pub unsafe fn menu(hwnd: HWND, chemins: &[String], dossier: Option<&str>, x: i32
     if etendu {
         drapeaux |= CMF_EXTENDEDVERBS;
     }
-    if let Err(e) = cm.QueryContextMenu(hmenu, 0, PREMIER, DERNIER, drapeaux) {
+    // Durée de la seconde construction, celle qui tient le fil d'interface : la sonde ne mesure que la première (ZR-06). Toujours écrite
+    // au journal (avertissement au-delà d'une seconde), pour savoir quelle situation (extension, démarrage à froid) mérite un correctif.
+    let debut = std::time::Instant::now();
+    let r = cm.QueryContextMenu(hmenu, 0, PREMIER, DERNIER, drapeaux);
+    tracer_duree("2e construction sur le fil d'interface", debut);
+    if let Err(e) = r {
         let _ = DestroyMenu(hmenu);
         return Err(e);
     }
@@ -120,8 +315,11 @@ pub unsafe fn menu(hwnd: HWND, chemins: &[String], dossier: Option<&str>, x: i32
     let mut choix = Choix::Rien;
     if id >= PREMIER {
         let decalage = id - PREMIER;
-        if verbe(&cm, decalage).eq_ignore_ascii_case("rename") {
+        let nom_verbe = verbe(&cm, decalage);
+        if nom_verbe.eq_ignore_ascii_case("rename") {
             choix = Choix::Renommer;
+        } else if garder_suppression && nom_verbe.eq_ignore_ascii_case("delete") {
+            choix = Choix::Supprimer;
         } else {
             let mut masque = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE;
             if GetKeyState(0x11) < 0 {
@@ -145,7 +343,11 @@ pub unsafe fn menu(hwnd: HWND, chemins: &[String], dossier: Option<&str>, x: i32
             };
             // Une commande du menu (Propriétés, Partager, Ouvrir avec…) ouvre souvent une boîte avec cette fenêtre pour parent
             let garde_commande = crate::fenetre::GardeModale::nouvelle(hwnd);
+            // La durée inclut la boîte que la commande ouvre éventuellement (attente de l'utilisateur) : elle sert à repérer un blocage, pas à
+            // chiffrer une extension ; le verbe dit de quelle commande il s'agit
+            let debut_commande = std::time::Instant::now();
             let r = cm.InvokeCommand(&info as *const _ as *const CMINVOKECOMMANDINFO);
+            tracer_duree(&format!("commande « {nom_verbe} » (InvokeCommand)"), debut_commande);
             drop(garde_commande);
             choix = Choix::Fait;
             if let Err(e) = r {
@@ -163,6 +365,17 @@ pub unsafe fn menu(hwnd: HWND, chemins: &[String], dossier: Option<&str>, x: i32
 
 /// Lance une commande du menu Windows par son verbe (« properties », « Windows.ModernShare »…) sans afficher le menu
 pub unsafe fn invoquer(hwnd: HWND, chemins: &[String], verbe_a: &str) -> Result<()> {
+    // Même garde que le menu (QX4-a) : le gestionnaire du verbe se charge avec les extensions, parfois lentes
+    if !extensions_repondent(chemins, None, false) {
+        // Propriétés n'a pas besoin des extensions de menu : la fenêtre s'ouvre quand même
+        if verbe_a == "properties" {
+            if let Some(c) = chemins.first() {
+                proprietes(hwnd, c);
+                return Ok(());
+            }
+        }
+        return Err(windows::core::Error::new(ERROR_TIMEOUT.to_hresult(), "extension de menu Windows trop lente"));
+    }
     let cm: IContextMenu = objet_elements(hwnd, chemins)?;
     // Certains gestionnaires ne connaissent leurs verbes qu'après QueryContextMenu
     let hmenu = CreatePopupMenu()?;
@@ -254,7 +467,7 @@ unsafe fn verbe(cm: &IContextMenu, decalage: u32) -> String {
 pub unsafe fn glisser(hwnd: HWND, chemins: &[String]) -> Result<DROPEFFECT> {
     let donnees: IDataObject = objet_elements(hwnd, chemins)?;
     // Boucle modale jusqu'au dépôt (voir `GardeModale`)
-    // Les deux appelants (procedure.rs, WM_MOUSEMOVE et WM_LBUTTONDOWN) ne se servent plus de leur `&mut Fenetre` après cet appel :
+    // Les deux appelants (`messages/souris.rs`, `bras_mousemove`, et `messages/clics.rs`, `bras_lbuttondown`) ne se servent plus de leur `&mut Fenetre` après cet appel :
     // le dessin et les minuteries continuent pendant le glisser (voir `sort_en_glisse`)
     let _garde = crate::fenetre::GardeModale::nouvelle_glisser(hwnd);
     SHDoDragDrop(hwnd, &donnees, None, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK)
@@ -425,24 +638,31 @@ impl Depot {
         let p = POINT { x: pt.x, y: pt.y };
         let permis = *effet;
         let dest = (self.rappels.destination)(self.hwnd(), p);
-        let mut e = self.etat.borrow_mut();
-        let resultat = match (&dest, e.fichiers.clone()) {
+        // L'emprunt ne dure que le temps de copier l'état : DragEnter/DragOver/DragLeave du dossier Shell visé peuvent pomper des messages,
+        // et OLE rappeler notre propre DragOver ; un `borrow_mut` encore tenu y paniquerait, donc abandon (`panic = abort`, QUI5-a).
+        // Le dépôt Shell actuel est sorti de l'état pendant les appels COM, puis remis.
+        let (fichiers, donnees, shell_actuel) = {
+            let mut e = self.etat.borrow_mut();
+            (e.fichiers.clone(), e.donnees.clone(), e.shell.take())
+        };
+        let mut shell = shell_actuel;
+        let resultat = match (&dest, fichiers) {
             (None, _) => DROPEFFECT_NONE,
             (Some(d), Some(f)) => effet_fichiers(&f, d, touches, permis),
             (Some(d), None) => {
                 // Le dossier visé a changé : on quitte l'ancien dépôt Shell et on entre dans le nouveau
-                if e.shell.as_ref().is_none_or(|(c, _)| !meme_chemin(c, d)) {
-                    if let Some((_, ancien)) = e.shell.take() {
+                if shell.as_ref().is_none_or(|(c, _)| !meme_chemin(c, d)) {
+                    if let Some((_, ancien)) = shell.take() {
                         let _ = ancien.DragLeave();
                     }
-                    if let (Ok(cible), Some(donnees)) = (dossier_shell(d).and_then(|s| s.CreateViewObject::<_, IDropTarget>(self.hwnd())), &e.donnees) {
+                    if let (Ok(cible), Some(donnees)) = (dossier_shell(d).and_then(|s| s.CreateViewObject::<_, IDropTarget>(self.hwnd())), &donnees) {
                         let mut ef = permis;
                         if cible.DragEnter(donnees, touches, *pt, &mut ef).is_ok() {
-                            e.shell = Some((d.clone(), cible));
+                            shell = Some((d.clone(), cible));
                         }
                     }
                 }
-                match &e.shell {
+                match &shell {
                     Some((_, cible)) => {
                         let mut ef = permis;
                         if cible.DragOver(touches, *pt, &mut ef).is_ok() {
@@ -455,19 +675,22 @@ impl Depot {
                 }
             }
         };
-        e.effet = resultat;
+        {
+            let mut e = self.etat.borrow_mut();
+            e.shell = shell;
+            e.effet = resultat;
+        }
         *effet = resultat;
-        drop(e);
         (self.rappels.survol)(self.hwnd(), if resultat == DROPEFFECT_NONE { None } else { Some(p) });
     }
 
     unsafe fn terminer(&self) {
-        let mut e = self.etat.borrow_mut();
-        if let Some((_, cible)) = e.shell.take() {
+        // DragLeave du Shell hors de l'emprunt : une ré-entrée y trouverait l'état déjà pris (QUI5-a)
+        let shell = self.etat.borrow_mut().shell.take();
+        if let Some((_, cible)) = shell {
             let _ = cible.DragLeave();
         }
-        *e = EnCours::default();
-        drop(e);
+        *self.etat.borrow_mut() = EnCours::default();
         (self.rappels.survol)(self.hwnd(), None);
     }
 }
@@ -583,6 +806,48 @@ pub fn menus_theme(clair: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    /// Une sonde bloquée à jamais finit par être abandonnée, sans quoi les menus restent réduits jusqu'au redémarrage (ZR-07)
+    #[test]
+    fn une_sonde_bloquee_est_perimee_apres_deux_minutes() {
+        assert!(!sonde_perimee(1_000, 1_000 + 119_999));
+        assert!(sonde_perimee(1_000, 1_000 + 120_000));
+        assert!(!sonde_perimee(5_000, 1_000), "horloge en arrière : jamais périmée");
+    }
+
+    /// Une extension lente n'est pas attendue au-delà du délai ; une sonde encore en cours bloque les suivantes sans attente ;
+    /// le drapeau retombe quand le travail finit, même après l'abandon
+    #[test]
+    fn sonde_rend_la_main_au_delai_et_ne_s_empile_pas() {
+        static EN_COURS: AtomicBool = AtomicBool::new(false);
+        let debut = std::time::Instant::now();
+        let lent = sonder(&EN_COURS, Duration::from_millis(60), || {
+            std::thread::sleep(Duration::from_millis(400));
+            7
+        });
+        assert_eq!(lent, None);
+        assert!(debut.elapsed() < Duration::from_millis(300), "l'attente est bornée par le délai");
+        // Sonde précédente toujours en cours : refus immédiat
+        let t = std::time::Instant::now();
+        assert_eq!(sonder(&EN_COURS, Duration::from_secs(5), || 1), None);
+        assert!(t.elapsed() < Duration::from_millis(100));
+        // Quand le travail abandonné a fini, une nouvelle sonde est possible
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(!EN_COURS.load(Ordering::Acquire));
+        assert_eq!(sonder(&EN_COURS, Duration::from_secs(5), || 42), Some(42));
+        assert!(!EN_COURS.load(Ordering::Acquire));
+    }
+
+    /// La sonde du vrai menu construit le menu d'un dossier réel puis rend la main (aucune fenêtre affichée)
+    #[test]
+    fn sonde_du_menu_windows_repond_pour_un_dossier_temporaire() {
+        static EN_COURS: AtomicBool = AtomicBool::new(false);
+        let d = std::env::temp_dir().to_string_lossy().into_owned();
+        let r = sonder(&EN_COURS, Duration::from_secs(20), move || unsafe { construire_a_blanc(&[], Some(&d), false) });
+        assert!(r.is_some());
+    }
 
     /// Un vrai `.lnk` est écrit par l'API shell, sans écraser un raccourci du même nom (« (2) »), et les chemins créés sont rendus
     #[test]

@@ -129,6 +129,8 @@ pub enum CommandeEl {
     Renommer,
     NouveauDossier,
     Corbeille,
+    /// QS10-a : Maj+Suppr. Passe par la carte « SUPPRIMER DÉFINITIVEMENT » de la palette, jamais directement
+    SupprimerDefinitivement,
     CopierPressePapiers,
     CouperPressePapiers,
     CopierChemin,
@@ -140,7 +142,6 @@ pub enum CommandeEl {
 pub struct DefCommande {
     pub commande: CommandeEl,
     pub libelle: &'static str,
-    pub raccourci: &'static str,
     pub param: Param,
     pub mots: &'static str,
     pub icone: Icone,
@@ -148,21 +149,22 @@ pub struct DefCommande {
 
 /// Table des commandes d'élément, dans l'ordre de l'étape 2 (les plus courantes d'abord)
 pub const TABLE: &[DefCommande] = &[
-    DefCommande { commande: CommandeEl::Ouvrir, libelle: "OUVRIR", raccourci: "ENTRÉE", param: Param::Aucun, mots: "open lancer", icone: Icone::Fichier },
-    DefCommande { commande: CommandeEl::CopierVers, libelle: "COPIER VERS…", raccourci: "", param: Param::Destination, mots: "copy dupliquer destination", icone: Icone::Dossier },
-    DefCommande { commande: CommandeEl::DeplacerVers, libelle: "DÉPLACER VERS…", raccourci: "", param: Param::Destination, mots: "move couper deplacer destination", icone: Icone::Dossier },
-    DefCommande { commande: CommandeEl::Renommer, libelle: "RENOMMER…", raccourci: "F2", param: Param::Nom, mots: "rename nom", icone: Icone::Texte },
-    DefCommande { commande: CommandeEl::Corbeille, libelle: "METTRE À LA CORBEILLE", raccourci: "SUPPR", param: Param::Confirmation, mots: "supprimer effacer delete corbeille", icone: Icone::Fichier },
-    DefCommande { commande: CommandeEl::CompresserVers, libelle: "COMPRESSER VERS… (ZIP)", raccourci: "", param: Param::Destination, mots: "archive zipper zip destination", icone: Icone::Archive },
-    DefCommande { commande: CommandeEl::RaccourciVers, libelle: "RACCOURCI VERS…", raccourci: "", param: Param::Destination, mots: "raccourci lien lnk shortcut alias destination", icone: Icone::Raccourci },
-    DefCommande { commande: CommandeEl::NouveauDossier, libelle: "NOUVEAU DOSSIER DEDANS…", raccourci: "", param: Param::Nom, mots: "creer dossier dedans", icone: Icone::Dossier },
-    DefCommande { commande: CommandeEl::OuvrirOnglet, libelle: "OUVRIR DANS UN NOUVEL ONGLET", raccourci: "CLIC MILIEU", param: Param::Aucun, mots: "tab onglet", icone: Icone::Dossier },
-    DefCommande { commande: CommandeEl::CopierChemin, libelle: "COPIER LE CHEMIN", raccourci: "CTRL+MAJ+C", param: Param::Aucun, mots: "path adresse", icone: Icone::Texte },
-    DefCommande { commande: CommandeEl::CopierPressePapiers, libelle: "COPIER (PRESSE-PAPIERS)", raccourci: "CTRL+C", param: Param::Aucun, mots: "copy presse papiers coller ensuite", icone: Icone::Fichier },
-    DefCommande { commande: CommandeEl::CouperPressePapiers, libelle: "COUPER (PRESSE-PAPIERS)", raccourci: "CTRL+X", param: Param::Aucun, mots: "cut presse papiers coller ensuite", icone: Icone::Fichier },
-    DefCommande { commande: CommandeEl::AjouterGroupe, libelle: "AJOUTER À UN GROUPE…", raccourci: "CTRL+G", param: Param::Aucun, mots: "groupe tag etiquette collection", icone: Icone::Dossier },
-    DefCommande { commande: CommandeEl::Partager, libelle: "PARTAGER", raccourci: "", param: Param::Aucun, mots: "share envoyer", icone: Icone::Nuage },
-    DefCommande { commande: CommandeEl::Proprietes, libelle: "PROPRIÉTÉS", raccourci: "ALT+ENTREE", param: Param::Aucun, mots: "infos details properties", icone: Icone::Reglages },
+    DefCommande { commande: CommandeEl::Ouvrir, libelle: "OUVRIR", param: Param::Aucun, mots: "open lancer", icone: Icone::Fichier },
+    DefCommande { commande: CommandeEl::CopierVers, libelle: "COPIER VERS…", param: Param::Destination, mots: "copy dupliquer destination", icone: Icone::Dossier },
+    DefCommande { commande: CommandeEl::DeplacerVers, libelle: "DÉPLACER VERS…", param: Param::Destination, mots: "move couper deplacer destination", icone: Icone::Dossier },
+    DefCommande { commande: CommandeEl::Renommer, libelle: "RENOMMER…", param: Param::Nom, mots: "rename nom", icone: Icone::Texte },
+    DefCommande { commande: CommandeEl::Corbeille, libelle: "METTRE À LA CORBEILLE", param: Param::Confirmation, mots: "supprimer effacer delete corbeille", icone: Icone::Fichier },
+    DefCommande { commande: CommandeEl::CompresserVers, libelle: "COMPRESSER VERS… (ZIP)", param: Param::Destination, mots: "archive zipper zip destination", icone: Icone::Archive },
+    DefCommande { commande: CommandeEl::RaccourciVers, libelle: "RACCOURCI VERS…", param: Param::Destination, mots: "raccourci lien lnk shortcut alias destination", icone: Icone::Raccourci },
+    DefCommande { commande: CommandeEl::NouveauDossier, libelle: "NOUVEAU DOSSIER DEDANS…", param: Param::Nom, mots: "creer dossier dedans", icone: Icone::Dossier },
+    DefCommande { commande: CommandeEl::OuvrirOnglet, libelle: "OUVRIR DANS UN NOUVEL ONGLET", param: Param::Aucun, mots: "tab onglet", icone: Icone::Dossier },
+    DefCommande { commande: CommandeEl::CopierChemin, libelle: "COPIER LE CHEMIN", param: Param::Aucun, mots: "path adresse", icone: Icone::Texte },
+    DefCommande { commande: CommandeEl::CopierPressePapiers, libelle: "COPIER (PRESSE-PAPIERS)", param: Param::Aucun, mots: "copy presse papiers coller ensuite", icone: Icone::Fichier },
+    DefCommande { commande: CommandeEl::CouperPressePapiers, libelle: "COUPER (PRESSE-PAPIERS)", param: Param::Aucun, mots: "cut presse papiers coller ensuite", icone: Icone::Fichier },
+    DefCommande { commande: CommandeEl::AjouterGroupe, libelle: "AJOUTER À UN GROUPE…", param: Param::Aucun, mots: "groupe tag etiquette collection", icone: Icone::Dossier },
+    DefCommande { commande: CommandeEl::Partager, libelle: "PARTAGER", param: Param::Aucun, mots: "share envoyer", icone: Icone::Nuage },
+    DefCommande { commande: CommandeEl::Proprietes, libelle: "PROPRIÉTÉS", param: Param::Aucun, mots: "infos details properties", icone: Icone::Reglages },
+    DefCommande { commande: CommandeEl::SupprimerDefinitivement, libelle: "SUPPRIMER DÉFINITIVEMENT", param: Param::Confirmation, mots: "supprimer effacer delete definitivement irreversible", icone: Icone::Fichier },
 ];
 
 pub fn def(c: CommandeEl) -> &'static DefCommande {
@@ -184,7 +186,7 @@ pub fn indisponible(c: CommandeEl, s: &Sujet) -> Option<&'static str> {
     match c {
         Ouvrir | OuvrirOnglet | Renommer | NouveauDossier if plusieurs => Some("UN SEUL ÉLÉMENT"),
         OuvrirOnglet | NouveauDossier if s.genre == GenreSujet::Fichier => Some("UN DOSSIER SEULEMENT"),
-        Renommer | DeplacerVers | Corbeille | CouperPressePapiers if s.ouvert => Some("DOSSIER OUVERT : OUVREZ SON PARENT"),
+        Renommer | DeplacerVers | Corbeille | SupprimerDefinitivement | CouperPressePapiers if s.ouvert => Some("DOSSIER OUVERT : OUVREZ SON PARENT"),
         // Le zip se fait depuis un seul dossier source (les noms y sont relatifs) : des éléments de dossiers différents ne tiennent pas
         CompresserVers if plusieurs && !s.meme_parent() => Some("ÉLÉMENTS DE DOSSIERS DIFFÉRENTS"),
         _ => None,
@@ -285,8 +287,20 @@ pub fn phrase_effet(c: CommandeEl, s: &Sujet, dossier: &str) -> String {
         CommandeEl::CompresserVers => if pluriel { format!("{nom} seront compressés en .zip{ou}") } else { format!("{nom} sera compressé en .zip{ou}") },
         CommandeEl::RaccourciVers => if pluriel { format!("Un raccourci vers chacun de {nom} sera créé{ou}") } else { format!("Un raccourci vers {nom} sera créé{ou}") },
         CommandeEl::Corbeille => phrase_corbeille(s, s.chemins.iter().any(|c| !disque_fixe(c))),
+        CommandeEl::SupprimerDefinitivement => texte_suppression_definitive(s),
         _ => String::new(),
     }
+}
+
+/// QS10-a : texte de la carte de confirmation de Maj+Suppr : le nombre d'éléments et les trois premiers noms, puis ce qui
+/// change par rapport à la corbeille. Pure : la fenêtre n'a qu'à l'afficher.
+pub fn texte_suppression_definitive(s: &Sujet) -> String {
+    let noms = s.noms();
+    let n = noms.len();
+    let trois = noms.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+    let reste = if n > 3 { format!(" et {} autre{}", n - 3, if n - 3 > 1 { "s" } else { "" }) } else { String::new() };
+    let titre = if n > 1 { format!("SUPPRIMER DÉFINITIVEMENT {n} ÉLÉMENTS") } else { "SUPPRIMER DÉFINITIVEMENT 1 ÉLÉMENT".to_string() };
+    format!("{titre} : {trois}{reste}. Rien n'ira à la corbeille : Annuler sera impossible.")
 }
 
 /// Phrase d'effet de la corbeille. `definitif` : un des éléments n'est pas sur un disque fixe (réseau, amovible), où Windows supprime
@@ -512,10 +526,10 @@ pub fn lire_dossier(chemin: &str) -> Lecture {
         }
         tous.push((nom, if m.is_dir() { String::new() } else { crate::systeme::taille(m.len()) }, m.is_dir()));
     }
-    tous.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+    crate::tri::trier_par(&mut tous, |a, b| b.2.cmp(&a.2).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
     tous.truncate(6);
     l.apercu = tous;
-    l.sous_dossiers.sort_by_key(|n| n.to_lowercase());
+    crate::tri::trier_par_cle(&mut l.sous_dossiers, |n| n.to_lowercase());
     l.sous_dossiers.truncate(500);
     let (mut libre, mut total) = (0u64, 0u64);
     // SAFETY: `HSTRING` terminée par 0 qui vit pendant l'appel ; les deux sorties sont des variables locales
@@ -611,6 +625,23 @@ mod tests {
     }
 
     #[test]
+    fn la_carte_de_suppression_definitive_nomme_le_nombre_et_trois_noms() {
+        let un = Sujet::un(r"C:\a\rapport.pdf".into(), false, Icone::Pdf);
+        assert_eq!(texte_suppression_definitive(&un), "SUPPRIMER DÉFINITIVEMENT 1 ÉLÉMENT : rapport.pdf. Rien n'ira à la corbeille : Annuler sera impossible.");
+        let trois = Sujet::plusieurs(vec![r"C:\a\x".into(), r"C:\a\y".into(), r"C:\a\z".into()]);
+        assert_eq!(texte_suppression_definitive(&trois), "SUPPRIMER DÉFINITIVEMENT 3 ÉLÉMENTS : x, y, z. Rien n'ira à la corbeille : Annuler sera impossible.");
+        let cinq = Sujet::plusieurs((1..=5).map(|i| format!(r"C:\a\f{i}")).collect());
+        let t = texte_suppression_definitive(&cinq);
+        assert!(t.starts_with("SUPPRIMER DÉFINITIVEMENT 5 ÉLÉMENTS : f1, f2, f3 et 2 autres."), "{t}");
+        assert!(!t.contains("f4"), "seuls les trois premiers noms sont cités");
+        let quatre = Sujet::plusieurs((1..=4).map(|i| format!(r"C:\a\f{i}")).collect());
+        assert!(texte_suppression_definitive(&quatre).contains("f1, f2, f3 et 1 autre."));
+        assert_eq!(def(CommandeEl::SupprimerDefinitivement).libelle, "SUPPRIMER DÉFINITIVEMENT");
+        assert_eq!(def(CommandeEl::SupprimerDefinitivement).param, Param::Confirmation);
+        assert!(indisponible(CommandeEl::SupprimerDefinitivement, &Sujet::dossier_ouvert(r"C:\a".into())).is_some());
+    }
+
+    #[test]
     fn chaque_commande_dit_ce_qu_elle_demande() {
         assert_eq!(def(CommandeEl::CopierVers).param, Param::Destination);
         assert_eq!(def(CommandeEl::DeplacerVers).param, Param::Destination);
@@ -620,7 +651,7 @@ mod tests {
         assert_eq!(def(CommandeEl::NouveauDossier).param, Param::Nom);
         assert_eq!(def(CommandeEl::Corbeille).param, Param::Confirmation);
         assert_eq!(def(CommandeEl::Ouvrir).param, Param::Aucun);
-        assert_eq!(def(CommandeEl::Renommer).raccourci, "F2");
+        assert_eq!(crate::palette::raccourci_element(CommandeEl::Renommer), "F2");
         assert_eq!(Param::Destination.annonce(), "DESTINATION ›");
         assert_eq!(libelle_court(CommandeEl::CopierVers), "Copier vers");
         assert_eq!(libelle_court(CommandeEl::CompresserVers), "Compresser vers");
@@ -724,7 +755,7 @@ mod tests {
         assert_eq!(phrase_effet(CommandeEl::CompresserVers, &p, r"C:\Docs"), "3 éléments seront compressés en .zip dans Docs");
         assert_eq!(phrase_effet(CommandeEl::CompresserVers, &fichier(r"C:\a\b.txt"), ""), "b.txt sera compressé en .zip");
         assert_eq!(phrase_effet(CommandeEl::RaccourciVers, &fichier(r"C:\a\b.txt"), r"C:\Bureau"), "Un raccourci vers b.txt sera créé dans Bureau");
-        assert_eq!(def(CommandeEl::Ouvrir).raccourci, "ENTRÉE");
+        assert_eq!(crate::palette::raccourci_element(CommandeEl::Ouvrir), "ENTRÉE");
     }
 
     #[test]

@@ -85,7 +85,7 @@ fn lire_en_fond(chemin: String, k: String) {
                     .collect()
             })
             .unwrap_or_default();
-        v.sort_by_key(|(n, _)| n.to_lowercase());
+        crate::tri::trier_par_cle(&mut v, |(n, _)| n.to_lowercase());
         let p = Box::into_raw(Box::new((k, v)));
         // SAFETY : la boîte appartient à ce fil jusqu'à l'envoi ; reprise ici si le message n'est pas parti
         if unsafe { PostMessageW(HWND(hwnd as *mut _), WM_ARBRE, WPARAM(0), LPARAM(p as isize)) }.is_err() {

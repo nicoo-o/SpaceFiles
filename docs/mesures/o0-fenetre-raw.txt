@@ -1,0 +1,32 @@
+cr‚ation du dossier de 1000 ‚l‚ments...
+dossier C:\Users\utilisateur\AppData\Local\Temp\ne-bench-dossiers\d1000 : 1000 ‚l‚ments
+cr‚ation du dossier de 10000 ‚l‚ments...
+dossier C:\Users\utilisateur\AppData\Local\Temp\ne-bench-dossiers\d10000 : 10000 ‚l‚ments
+cr‚ation du dossier de 100000 ‚l‚ments...
+dossier C:\Users\utilisateur\AppData\Local\Temp\ne-bench-dossiers\d100000 : 100000 ‚l‚ments
+== M‚moire (repos 30 s aprŠs le lancement, 3 essais par taille)
+N=1000 essai 1 : priv‚ 144,95 Mo, WS 71,66 Mo, 27 fils, 557 handles
+N=1000 essai 2 : priv‚ 156,06 Mo, WS 68,19 Mo, 27 fils, 553 handles
+N=1000 essai 3 : priv‚ 158,23 Mo, WS 68,12 Mo, 27 fils, 553 handles
+N=1000 : priv‚ n=3 m‚diane=156,06 Mo p95=158,23 Mo min=144,95 Mo max=158,23 Mo ; WS n=3 m‚diane=68,19 Mo p95=71,66 Mo min=68,12 Mo max=71,66 Mo
+N=10000 essai 1 : priv‚ 139,42 Mo, WS 73,93 Mo, 27 fils, 553 handles
+N=10000 essai 2 : priv‚ 152,24 Mo, WS 74,13 Mo, 27 fils, 553 handles
+N=10000 essai 3 : priv‚ 151,69 Mo, WS 74,23 Mo, 27 fils, 553 handles
+N=10000 : priv‚ n=3 m‚diane=151,69 Mo p95=152,24 Mo min=139,42 Mo max=152,24 Mo ; WS n=3 m‚diane=74,13 Mo p95=74,23 Mo min=73,93 Mo max=74,23 Mo
+N=100000 essai 1 : priv‚ 188,44 Mo, WS 129,61 Mo, 27 fils, 553 handles
+N=100000 essai 2 : priv‚ 199,74 Mo, WS 128,35 Mo, 27 fils, 553 handles
+N=100000 essai 3 : priv‚ 180,02 Mo, WS 129,14 Mo, 27 fils, 553 handles
+N=100000 : priv‚ n=3 m‚diane=188,44 Mo p95=199,74 Mo min=180,02 Mo max=199,74 Mo ; WS n=3 m‚diane=129,14 Mo p95=129,61 Mo min=128,35 Mo max=129,61 Mo
+== D‚filement (pas = N/50 DIP par image)
+N=1000 liste : 2026-12-01 15:53:12 INFO defilement MESURE vue=liste entrees=1000 pas=20 dip/image lecture=1.3 ms images=1974 duree=5.00 s fps=395.1 dessiner(ms) mediane=1.989 p95=3.949 max=12.155 ; intervalle(ms) mediane=2.120 p95=4.174 max=12.365 ; intervalles>16.7ms=0 >33.4ms=0 sur 1973
+   aprŠs le d‚filement : priv‚ 143,50 Mo, WS 68,52 Mo
+N=1000 grille : 2026-12-01 15:53:21 INFO defilement MESURE vue=grille entrees=1000 pas=20 dip/image lecture=1.0 ms images=1294 duree=3.89 s fps=332.3 dessiner(ms) mediane=2.483 p95=6.098 max=9.602 ; intervalle(ms) mediane=2.686 p95=6.558 max=10.553 ; intervalles>16.7ms=0 >33.4ms=0 sur 1293
+   aprŠs le d‚filement : priv‚ 119,88 Mo, WS 81,95 Mo
+N=10000 liste : 2026-12-01 15:53:31 INFO defilement MESURE vue=liste entrees=10000 pas=200 dip/image lecture=11.9 ms images=1999 duree=5.28 s fps=378.7 dessiner(ms) mediane=2.134 p95=3.929 max=11.270 ; intervalle(ms) mediane=2.274 p95=4.152 max=11.490 ; intervalles>16.7ms=0 >33.4ms=0 sur 1998
+   aprŠs le d‚filement : priv‚ 155,42 Mo, WS 74,90 Mo
+N=10000 grille : 2026-12-01 15:53:40 INFO defilement MESURE vue=grille entrees=10000 pas=200 dip/image lecture=8.9 ms images=1316 duree=4.01 s fps=328.0 dessiner(ms) mediane=2.533 p95=4.442 max=9.544 ; intervalle(ms) mediane=2.746 p95=4.725 max=9.925 ; intervalles>16.7ms=0 >33.4ms=0 sur 1315
+   aprŠs le d‚filement : priv‚ 142,39 Mo, WS 88,64 Mo
+N=100000 liste : 2026-12-01 15:53:51 INFO defilement MESURE vue=liste entrees=100000 pas=2000 dip/image lecture=88.2 ms images=2001 duree=6.74 s fps=297.0 dessiner(ms) mediane=2.804 p95=4.981 max=12.618 ; intervalle(ms) mediane=2.975 p95=5.215 max=12.858 ; intervalles>16.7ms=0 >33.4ms=0 sur 2000
+   aprŠs le d‚filement : priv‚ 199,48 Mo, WS 129,15 Mo
+N=100000 grille : 2026-12-01 15:54:01 INFO defilement MESURE vue=grille entrees=100000 pas=2000 dip/image lecture=92.7 ms images=1318 duree=4.86 s fps=271.0 dessiner(ms) mediane=3.142 p95=5.386 max=10.813 ; intervalle(ms) mediane=3.381 p95=5.763 max=20.034 ; intervalles>16.7ms=1 >33.4ms=0 sur 1317
+   aprŠs le d‚filement : priv‚ 175,58 Mo, WS 143,80 Mo

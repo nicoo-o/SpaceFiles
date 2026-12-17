@@ -16,6 +16,7 @@ fn sans_session(colonnes: usize, lignes: usize) -> Panneau {
         substitut: None,
         dossier: "C:\\essai".to_string(),
         dossier_connu: "C:\\essai".to_string(),
+        confirmation: None,
         annonces_vues: 0,
         invite_prete: false,
         frappe: false,
@@ -23,6 +24,10 @@ fn sans_session(colonnes: usize, lignes: usize) -> Panneau {
         shell: Shell::Cmd,
         derniere_case_souris: None,
         ligne: Default::default(),
+        aide_attendue: None,
+        notifier: Arc::new(|| {}),
+        blocs: Default::default(),
+        a_poser: None,
     }
 }
 
@@ -205,6 +210,92 @@ fn la_ligne_absolue_ne_depend_pas_du_defilement_de_la_ligne_affichee() {
     p.defiler(3);
     assert_eq!(p.ligne_absolue(0), bas - 3);
     assert_eq!(p.ligne_absolue(3), bas);
+}
+
+// ---------------------------------------------------------------- liens T9
+
+#[test]
+fn lien_sous_case_chemin_existant_absolu_et_relatif() {
+    let dossier = std::env::temp_dir().join(format!("spacefiles_lien_{}", std::process::id()));
+    std::fs::create_dir_all(&dossier).unwrap();
+    std::fs::create_dir_all(dossier.join("sous")).unwrap();
+    std::fs::write(dossier.join("sous").join("note.txt"), "x").unwrap();
+    let abs = dossier.join("sous").join("note.txt").to_string_lossy().to_string();
+    let mut p = sans_session(120, 5);
+    // Un relatif sans séparateur n'est pas reconnu (trop de faux positifs : `note.txt` seul)
+    p.vt.ecrire(format!("erreur dans {abs}:12 voila\r\nvoir sous\\note.txt ou sous/absent.txt").as_bytes());
+    // Chemin absolu, curseur sur son milieu
+    let col = "erreur dans ".chars().count() + 5;
+    let (c, ligne) = p.lien_sous_case(0, col).expect("lien absolu");
+    assert_eq!(c.to_lowercase(), abs.to_lowercase());
+    assert_eq!(ligne, Some(12));
+    // Hors du chemin : rien
+    assert!(p.lien_sous_case(0, 2).is_none());
+    // Relatif : résolu sur le dossier connu du terminal
+    p.dossier_connu = dossier.to_string_lossy().to_string();
+    assert_eq!(p.lien_sous_case(1, 8).map(|(c, _)| c.to_lowercase()), Some(abs.to_lowercase()));
+    // Un fichier qui n'existe pas n'est pas un lien
+    assert!(p.lien_sous_case(1, 25).is_none());
+    let _ = std::fs::remove_dir_all(&dossier);
+}
+
+// ---------------------------------------------------------------- listes cliquables (T16)
+
+#[test]
+fn lien_sous_case_ligne_de_dir_ouvre_le_nom_liste() {
+    let dossier = std::env::temp_dir().join(format!("spacefiles_t16_{}", std::process::id()));
+    std::fs::create_dir_all(dossier.join("Dos sier")).unwrap();
+    std::fs::write(dossier.join("2024 rapport.txt"), "x").unwrap();
+    let mut p = sans_session(120, 8);
+    p.dossier_connu = dossier.to_string_lossy().to_string();
+    // Lignes copiées d'un vrai `dir` (FR) ; la deuxième nomme un fichier absent
+    p.vt.ecrire(b"22-11-26  19:15             1.502 2024 rapport.txt\r\n");
+    p.vt.ecrire(b"22-11-26  19:15                 3 absent.txt\r\n");
+    p.vt.ecrire(b"22-11-26  19:15    <DIR>          Dos sier\r\n");
+    let debut_nom = 36;
+    let att = |nom: &str| dossier.join(nom).to_string_lossy().to_lowercase();
+    // Sur le nom : le fichier (un nom qui commence par des chiffres et contient une espace reste entier)
+    let (c, ligne) = p.lien_sous_case(0, debut_nom + 5).expect("fichier listé");
+    assert_eq!(c.to_lowercase(), att("2024 rapport.txt"));
+    assert_eq!(ligne, None);
+    // Sur la date ou la taille : du texte simple
+    assert!(p.lien_sous_case(0, 3).is_none());
+    assert!(p.lien_sous_case(0, 25).is_none());
+    // Un fichier qui n'existe pas n'est pas un lien
+    assert!(p.lien_sous_case(1, debut_nom + 2).is_none());
+    // Un dossier
+    let (c, _) = p.lien_sous_case(2, debut_nom + 2).expect("dossier listé");
+    assert_eq!(c.to_lowercase(), att("Dos sier"));
+    let _ = std::fs::remove_dir_all(&dossier);
+}
+
+#[test]
+fn lien_sous_case_liste_recursive_prend_le_dossier_de_l_en_tete() {
+    let racine = std::env::temp_dir().join(format!("spacefiles_t16r_{}", std::process::id()));
+    std::fs::create_dir_all(racine.join("sous")).unwrap();
+    std::fs::write(racine.join("sous").join("b.txt"), "x").unwrap();
+    let mut p = sans_session(120, 8);
+    // Le dossier du shell n'a pas b.txt : seul l'en-tête du groupe dit où il est
+    p.dossier_connu = std::env::temp_dir().to_string_lossy().to_string();
+    let en_tete = format!(" Répertoire de {}\r\n", racine.join("sous").to_string_lossy());
+    p.vt.ecrire(en_tete.as_bytes());
+    p.vt.ecrire(b"\r\n22-11-26  19:15                 3 b.txt\r\n");
+    let (c, _) = p.lien_sous_case(2, 38).expect("b.txt");
+    assert_eq!(c.to_lowercase(), racine.join("sous").join("b.txt").to_string_lossy().to_lowercase());
+    let _ = std::fs::remove_dir_all(&racine);
+}
+
+#[test]
+fn lien_sous_case_ligne_de_get_childitem() {
+    let dossier = std::env::temp_dir().join(format!("spacefiles_t16p_{}", std::process::id()));
+    std::fs::create_dir_all(&dossier).unwrap();
+    std::fs::write(dossier.join("a b.txt"), "x").unwrap();
+    let mut p = sans_session(120, 8);
+    p.dossier_connu = dossier.to_string_lossy().to_string();
+    p.vt.ecrire(b"-a----          22-11-26     19:15              3 a b.txt\r\n");
+    let (c, _) = p.lien_sous_case(0, 50).expect("fichier PowerShell");
+    assert_eq!(c.to_lowercase(), dossier.join("a b.txt").to_string_lossy().to_lowercase());
+    let _ = std::fs::remove_dir_all(&dossier);
 }
 
 // ---------------------------------------------------------------- sélection
@@ -625,6 +716,42 @@ fn powershell_reel_la_ligne_de_saisie_prend_la_frappe_et_propose_la_suggestion()
     assert!(p.terminal().texte_ecran().contains("bon"), "la commande a été exécutée :\n{}", p.terminal().texte_ecran());
 }
 
+/// T13 : une commande posée avant la première invite attend le shell ; une fois posée, rien ne part avant Entrée (D-T9). Le
+/// chemin cité par `relais` (espaces et accents) lance vraiment le programme
+#[test]
+fn powershell_reel_commande_posee_attend_l_invite_et_lance_un_chemin_avec_espaces_et_accents() {
+    use crate::terminal::historique::Historique;
+    use std::time::Duration;
+    let _seul = crate::terminal::session::VERROU_HANDLES.lock().unwrap_or_else(|e| e.into_inner());
+    let dossier = std::env::temp_dir().join(format!("sf t13 Été {}", std::process::id()));
+    std::fs::create_dir_all(&dossier).expect("dossier d'essai");
+    let programme = dossier.join("outil t13.bat");
+    std::fs::write(&programme, "@echo relais-%1-ok\r\n").expect("programme d'essai");
+    let ligne = crate::terminal::relais::preparer(crate::terminal::relais::MODELE_PROGRAMME, &[programme.to_string_lossy().into_owned()]).expect("ligne");
+    let h = Historique::default();
+    let mut p = Panneau::ouvrir(Shell::PowerShell, r"C:\Windows", 110, 30, Arc::new(|| {}));
+    assert!(p.erreur().is_none(), "le shell démarre : {:?}", p.erreur());
+    // Le shell vient de naître : pas d'invite, la ligne attend
+    assert!(!p.poser_quand_prete(&ligne, &h));
+    assert_eq!(p.a_poser(), Some(ligne.as_str()));
+    assert!(!p.poser_en_attente(&h), "pas encore d'invite");
+    assert!(attendre(&mut p, Duration::from_secs(40), |p| p.saisie_prete()), "première invite :\n{}", p.terminal().texte_ecran());
+    assert!(p.poser_en_attente(&h), "l'invite est là : la ligne est posée");
+    assert_eq!(p.a_poser(), None);
+    assert_eq!(p.texte_ligne(), ligne);
+    assert!(!p.terminal().texte_ecran().contains("relais-"), "rien n'est lancé avant Entrée");
+    // L'auteur tape un argument puis Entrée
+    for c in "abc".encode_utf16() {
+        assert!(p.caractere_ligne(c, &h).is_empty());
+    }
+    assert_eq!(p.touche_ligne(0x0D, nu(), &h), Some(Some(format!("{ligne}abc"))));
+    let vu = attendre(&mut p, Duration::from_secs(20), |p| p.terminal().texte_ecran().contains("relais-abc-ok"));
+    let ecran = p.terminal().texte_ecran();
+    drop(p);
+    let _ = std::fs::remove_dir_all(&dossier);
+    assert!(vu, "le programme cité a tourné :\n{ecran}");
+}
+
 /// Tape `texte` dans la ligne de saisie du panneau, puis Entrée, et attend le retour de l'invite
 fn taper_et_valider(p: &mut Panneau, h: &crate::terminal::historique::Historique, texte: &str) {
     for c in texte.encode_utf16() {
@@ -712,4 +839,284 @@ fn powershell_reel_tab_complete_un_fichier_et_la_ligne_s_execute() {
     assert!(p.terminal().texte_ecran().contains("contenu-t7-deux"), "le fichier complété a été lu :\n{}", p.terminal().texte_ecran());
     drop(p);
     let _ = std::fs::remove_dir_all(&dossier);
+}
+
+/// T9 avec le vrai PowerShell : des fichiers au nom piégé (espace, accent, `$`, apostrophe) insérés par `inserer_chemins`
+/// sont tous lus par `Get-Content` : la citation tient face au vrai analyseur
+#[test]
+fn powershell_reel_chemins_inseres_avec_espaces_accents_et_dollar() {
+    use crate::terminal::historique::Historique;
+    use std::time::Duration;
+    let _seul = crate::terminal::session::VERROU_HANDLES.lock().unwrap_or_else(|e| e.into_inner());
+    let dossier = std::env::temp_dir().join(format!("spacefiles_t9 réel_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dossier);
+    std::fs::create_dir_all(&dossier).unwrap();
+    let noms = [("a b é.txt", "contenu-t9-un"), ("c$d.txt", "contenu-t9-deux"), ("l'été.txt", "contenu-t9-trois"), ("simple.txt", "contenu-t9-quatre")];
+    let chemins: Vec<String> = noms
+        .iter()
+        .map(|(n, c)| {
+            std::fs::write(dossier.join(n), c).unwrap();
+            dossier.join(n).to_string_lossy().into_owned()
+        })
+        .collect();
+    let mut p = Panneau::ouvrir(Shell::PowerShell, &dossier.to_string_lossy(), 140, 40, Arc::new(|| {}));
+    assert!(p.erreur().is_none(), "le shell démarre : {:?}", p.erreur());
+    assert!(attendre(&mut p, Duration::from_secs(40), |p| p.saisie_prete()), "première invite :\n{}", p.terminal().texte_ecran());
+    let h = Historique::default();
+    for c in "Write-Output".encode_utf16() {
+        p.caractere_ligne(c, &h);
+    }
+    assert!(p.inserer_chemins(&chemins, &h));
+    let ligne = p.ligne.saisie().texte();
+    assert!(ligne.starts_with("Write-Output "), "une espace sépare la commande des chemins : {ligne:?}");
+    assert!(ligne.ends_with(' '), "espace finale pour la suite : {ligne:?}");
+    // `Write-Output` rend chaque argument tel que PowerShell l'a compris ; `Get-Content` le lit ensuite par son chemin exact
+    for c in "| % { Get-Content -LiteralPath $_ }".encode_utf16() {
+        p.caractere_ligne(c, &h);
+    }
+    assert!(p.touche_ligne(0x0D, nu(), &h).is_some());
+    assert!(attendre(&mut p, Duration::from_secs(20), |p| p.saisie_prete()), "invite :\n{}", p.terminal().texte_ecran());
+    let ecran = p.terminal().texte_ecran();
+    for (_, contenu) in noms {
+        assert!(ecran.contains(contenu), "{contenu} lu :\n{ecran}");
+    }
+    assert!(!p.inserer_chemins(&[], &h), "aucun chemin : rien d'inséré");
+    drop(p);
+    let _ = std::fs::remove_dir_all(&dossier);
+}
+
+// ---------------------------------------------------------------- blocs de commandes (T12)
+
+/// Une invite cmd marquée comme celle de SpaceFiles (`A` avant, `B` après), puis les blocs l'observent comme `pomper`
+fn invite_marquee(p: &mut Panneau, t: std::time::Instant) {
+    p.vt.ecrire(b"\x1b]133;A\x1b\\C:\\>\x1b]133;B\x1b\\");
+    p.blocs.observer(&p.vt, t);
+}
+
+/// La commande `cmd` part, écrit `sortie` lignes, finit sur `code` ; l'invite suivante arrive 400 ms plus tard
+fn commande_marquee(p: &mut Panneau, cmd: &str, sortie: usize, code: i32, t: std::time::Instant) {
+    p.blocs.commande_envoyee(Some(cmd), t);
+    p.vt.ecrire(format!("{cmd}\r\n").as_bytes());
+    for i in 0..sortie {
+        p.vt.ecrire(format!("sortie {i}\r\n").as_bytes());
+    }
+    p.vt.ecrire(format!("\x1b]133;D;{code}\x1b\\").as_bytes());
+    invite_marquee(p, t + std::time::Duration::from_millis(400));
+}
+
+fn texte_rangee(p: &Panneau, i: usize) -> String {
+    p.ligne_visible(i).map(|l| l.iter().map(|c| c.c).collect::<String>().trim_end().to_string()).unwrap_or_default()
+}
+
+/// Deux commandes : `dir` (6 lignes, code 0) puis `faux` (1 ligne, code 2), et l'invite qui attend. Lignes absolues :
+/// 0 = `C:\>dir`, 1 à 6 = sortie, 7 = `C:\>faux`, 8 = sortie, 9 = invite. 5 rangées : 5 lignes d'historique.
+fn deux_blocs() -> Panneau {
+    let mut p = sans_session(30, 5);
+    let t = std::time::Instant::now();
+    invite_marquee(&mut p, t);
+    commande_marquee(&mut p, "dir", 6, 0, t);
+    commande_marquee(&mut p, "faux", 1, 2, t + std::time::Duration::from_secs(1));
+    p
+}
+
+#[test]
+fn replier_un_bloc_cache_sa_sortie_et_remonte_l_invite() {
+    let mut p = deux_blocs();
+    assert_eq!(p.blocs.liste().len(), 3, "deux blocs fermés et celui de l'invite");
+    assert_eq!(p.decalage_max(), 5);
+    assert_eq!(p.rangee_du_curseur(), Some(4));
+    // Le premier bloc choisi est le dernier lancé, le second choix remonte au premier : la vue défile jusqu'à lui
+    assert!(p.choisir_bloc(true));
+    assert_eq!(p.blocs.choisi(), Some(7));
+    assert!(p.choisir_bloc(true));
+    assert_eq!(p.blocs.choisi(), Some(0));
+    assert_eq!(p.decalage(), 5, "la ligne de la commande est montrée en haut");
+    assert_eq!(texte_rangee(&p, 0), r"C:\>dir");
+    // Choisir sélectionne tout le bloc : Ctrl+C le copie
+    let copie = p.texte_selection().expect("le bloc choisi est sélectionné");
+    assert!(copie.starts_with(r"C:\>dir") && copie.contains("sortie 5") && !copie.contains("faux"), "{copie:?}");
+    // Replié, les 6 lignes de sortie disparaissent : tout tient à l'écran, la vue revient en bas
+    assert!(p.basculer_repli_bloc());
+    assert_eq!(p.decalage_max(), 0);
+    assert_eq!(p.decalage(), 0);
+    let rangees: Vec<String> = (0..4).map(|i| texte_rangee(&p, i)).collect();
+    assert_eq!(rangees, [r"C:\>dir", r"C:\>faux", "sortie 0", r"C:\>"]);
+    assert_eq!(p.rangee_du_curseur(), Some(3), "le curseur suit la ligne de l'invite");
+    // Décor : badge du bloc replié sur sa commande, filet et badge en erreur sur le second
+    let (filet, badge) = p.decor_rangee(0);
+    assert!(!filet, "pas de filet au-dessus du premier bloc");
+    let (texte, erreur) = badge.expect("badge du bloc replié");
+    assert!(texte.starts_with("▸ 6 LIGNES · OK · "), "{texte}");
+    assert!(!erreur);
+    let (filet, badge) = p.decor_rangee(1);
+    assert!(filet);
+    let (texte, erreur) = badge.expect("badge du bloc en erreur");
+    assert!(texte.starts_with("ERR 2 · "), "{texte}");
+    assert!(erreur);
+    // Déplier rend la vue d'avant
+    assert!(p.basculer_repli_bloc());
+    assert_eq!(p.decalage_max(), 5);
+    assert_eq!(p.decalage(), 5, "le bloc déplié reste montré depuis sa commande");
+    assert_eq!(p.rangee_du_curseur(), None, "l'invite est hors de la vue");
+    assert!(p.defiler_clavier(Defil::Fin));
+    assert_eq!(p.rangee_du_curseur(), Some(4));
+}
+
+#[test]
+fn descendre_sous_le_dernier_bloc_rend_la_saisie() {
+    let mut p = deux_blocs();
+    assert!(!p.choisir_bloc(false), "sans choix, descendre ne fait rien");
+    assert!(p.choisir_bloc(true));
+    assert!(p.choisir_bloc(true));
+    assert!(p.choisir_bloc(false));
+    assert_eq!(p.blocs.choisi(), Some(7));
+    assert!(p.choisir_bloc(false), "quitter le choix change l'affichage");
+    assert_eq!(p.blocs.choisi(), None);
+    assert!(!p.a_selection(), "la sélection du bloc est effacée");
+    assert_eq!(p.decalage(), 0, "retour en bas, sur la saisie");
+}
+
+#[test]
+fn sans_bloc_lance_rien_ne_se_replie() {
+    let mut p = sans_session(30, 5);
+    remplir(&mut p, 12);
+    assert!(!p.choisir_bloc(true));
+    assert!(!p.basculer_repli_bloc());
+    assert_eq!(p.decor_rangee(0), (false, None));
+}
+
+// ---------------------------------------------------------------- erreurs expliquées (T15)
+
+/// Une commande qui échoue avec `message` en sortie (code 1), puis l'invite
+fn commande_en_echec(p: &mut Panneau, cmd: &str, message: &str, code: i32, t: std::time::Instant) {
+    p.blocs.commande_envoyee(Some(cmd), t);
+    p.vt.ecrire(format!("{cmd}\r\n{message}\r\n\x1b]133;D;{code}\x1b\\").as_bytes());
+    invite_marquee(p, t + std::time::Duration::from_millis(400));
+}
+
+#[test]
+fn f1_sur_ligne_vide_explique_la_derniere_erreur() {
+    let mut p = sans_session(60, 8);
+    let t = std::time::Instant::now();
+    invite_marquee(&mut p, t);
+    commande_en_echec(&mut p, "type nope.txt", "Le fichier spécifié est introuvable.", 1, t);
+    let sortie = p.sortie_derniere_erreur().expect("sortie du dernier bloc en échec");
+    assert_eq!(sortie.trim(), "Le fichier spécifié est introuvable.");
+    let erreur = p.sortie_derniere_erreur().and_then(|s| crate::terminal::erreurs::reconnaitre(&s));
+    assert!(p.ligne.f1(erreur).is_none(), "la table maison ne lance aucun processus");
+    let bulle = p.aide_lignes().expect("bulle ouverte");
+    assert!(bulle.contains("INTROUVABLE"), "{bulle}");
+}
+
+#[test]
+fn f1_sur_ligne_vide_apres_une_reussite_garde_le_message_habituel() {
+    let mut p = sans_session(60, 8);
+    let t = std::time::Instant::now();
+    invite_marquee(&mut p, t);
+    // Même texte, mais code 0 : la commande a réussi, rien à expliquer
+    commande_en_echec(&mut p, "echo", "Le fichier spécifié est introuvable.", 0, t);
+    assert_eq!(p.sortie_derniere_erreur(), None);
+    let erreur = p.sortie_derniere_erreur().and_then(|s| crate::terminal::erreurs::reconnaitre(&s));
+    assert!(p.ligne.f1(erreur).is_none());
+    let bulle = p.aide_lignes().expect("bulle ouverte");
+    assert!(bulle.contains("Rien à expliquer"), "{bulle}");
+}
+
+#[test]
+fn f1_sur_ligne_vide_avec_erreur_non_reconnue_garde_le_message_habituel() {
+    let mut p = sans_session(60, 8);
+    let t = std::time::Instant::now();
+    invite_marquee(&mut p, t);
+    commande_en_echec(&mut p, "prog", "boum inconnu", 3, t);
+    let erreur = p.sortie_derniere_erreur().and_then(|s| crate::terminal::erreurs::reconnaitre(&s));
+    assert!(p.ligne.f1(erreur).is_none());
+    let bulle = p.aide_lignes().expect("bulle ouverte");
+    assert!(bulle.contains("Rien à expliquer"), "{bulle}");
+}
+
+// ---------------------------------------------------------------- aperçu avant suppression (T17)
+
+fn dossier_d_essai_t17(nom: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("sf17p_{}_{nom}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    for f in ["a.tmp", "b.tmp", "garde.txt"] {
+        std::fs::write(d.join(f), b"x").unwrap();
+    }
+    d
+}
+
+const ENTREE: u32 = 0x0D;
+const ECHAP: u32 = 0x1B;
+
+#[test]
+fn del_joker_attend_un_second_entree_et_ne_part_pas_avant() {
+    let d = dossier_d_essai_t17("deux_entrees");
+    let mut p = sans_session(80, 8);
+    p.dossier_connu = d.to_string_lossy().to_string();
+    p.essai_poser("del *.tmp");
+    // Premier Entrée : rien ne part, la ligne reste, la bulle liste les fichiers
+    assert_eq!(p.essai_touche(ENTREE), Some(None));
+    assert_eq!(p.ligne.saisie().texte(), "del *.tmp");
+    let bulle = p.aide_lignes().expect("bulle d'aperçu");
+    assert!(bulle.contains("2 fichier(s)") && bulle.contains("a.tmp") && bulle.contains("b.tmp"), "{bulle}");
+    assert!(!bulle.contains("garde.txt"), "{bulle}");
+    // Second Entrée sur la même ligne : elle part
+    assert_eq!(p.essai_touche(ENTREE), Some(Some("del *.tmp".to_string())));
+    assert!(!p.aide_ouverte());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn echap_annule_l_apercu_et_un_nouvel_entree_le_reaffiche() {
+    let d = dossier_d_essai_t17("echap");
+    let mut p = sans_session(80, 8);
+    p.dossier_connu = d.to_string_lossy().to_string();
+    p.essai_poser("del *.tmp");
+    assert_eq!(p.essai_touche(ENTREE), Some(None));
+    assert_eq!(p.essai_touche(ECHAP), Some(None), "Échap ferme la bulle");
+    assert!(!p.aide_ouverte());
+    assert_eq!(p.ligne.saisie().texte(), "del *.tmp", "la ligne reste, rien n'est parti");
+    // Entrée après l'annulation : l'aperçu revient, la ligne ne part pas
+    assert_eq!(p.essai_touche(ENTREE), Some(None));
+    assert!(p.aide_ouverte());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn modifier_la_ligne_apres_l_apercu_retire_la_confirmation() {
+    let d = dossier_d_essai_t17("modif");
+    let mut p = sans_session(80, 8);
+    p.dossier_connu = d.to_string_lossy().to_string();
+    p.essai_poser("del *.tmp");
+    assert_eq!(p.essai_touche(ENTREE), Some(None));
+    assert_eq!(p.essai_caractere('x'), Some(None));
+    assert_eq!(p.ligne.saisie().texte(), "del *.tmpx");
+    // `*.tmpx` ne correspond à rien : elle part sans aperçu (rien à perdre)
+    assert_eq!(p.essai_touche(ENTREE), Some(Some("del *.tmpx".to_string())));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn une_ligne_ordinaire_ou_un_seul_fichier_part_au_premier_entree() {
+    let d = dossier_d_essai_t17("ordinaire");
+    let mut p = sans_session(80, 8);
+    p.dossier_connu = d.to_string_lossy().to_string();
+    p.essai_poser("del a.tmp");
+    assert_eq!(p.essai_touche(ENTREE), Some(Some("del a.tmp".to_string())));
+    p.essai_poser("echo bonjour");
+    assert_eq!(p.essai_touche(ENTREE), Some(Some("echo bonjour".to_string())));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn suppression_trop_complexe_le_dit_et_demande_confirmation() {
+    let mut p = sans_session(80, 8);
+    p.dossier_connu = std::env::temp_dir().to_string_lossy().to_string();
+    let ligne = "Remove-Item $env:TEMP\\x -Recurse";
+    p.essai_poser(ligne);
+    assert_eq!(p.essai_touche(ENTREE), Some(None));
+    let bulle = p.aide_lignes().expect("bulle");
+    assert!(bulle.contains("aperçu impossible"), "{bulle}");
+    assert_eq!(p.essai_touche(ENTREE), Some(Some(ligne.to_string())));
 }

@@ -1,10 +1,16 @@
 // Mesure du défilement (mode essai seulement) : `SPACEFILES_MESURE_DEFILEMENT=n[,grille]` avec `SPACEFILES_SANS_REGISTRE=1`.
 // Une fois le dossier lu, la liste descend de haut en bas de n DIP par image, une image après l'autre (chaque image en
 // demande une autre), puis le journal reçoit le nombre d'images, les temps de `Rendu::dessiner` et les intervalles entre
-// deux images (le temps perçu : il contient l'attente de la synchro verticale). Aucune entrée souris ni clavier.
+// deux images (le temps perçu : sur un écran composé par DWM il contient l'attente de la synchro verticale ; sur le bureau à
+// part du banc `tools/bench/fenetre.ps1`, que DWM ne compose pas, il n'y en a pas, et l'intervalle est le coût complet d'une
+// image). Aucune entrée souris ni clavier.
+// O3 : la ligne donne aussi la décomposition de l'image (`Rendu::phases` : préparation, corps de la vue, reste du dessin,
+// `EndDraw`) et le temps hors dessin (intervalle moins le dessin de l'image précédente : fin du WM_PAINT, boucle de messages),
+// ainsi que le temps passé sur le fil d'interface à recevoir la lecture du dossier (`App::recevoir` : tri, filtres, sélection).
 // Hors mode essai, `demandee()` renvoie None une fois pour toutes : aucun coût.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use windows::Win32::Foundation::HWND;
@@ -34,6 +40,16 @@ fn lire(valeur: Option<&str>) -> Option<Demande> {
         None => Some(Demande { pas, grille: false }),
         Some("grille") => Some(Demande { pas, grille: true }),
         Some(_) => None,
+    }
+}
+
+/// Temps de la dernière réception d'une lecture de dossier sur le fil d'interface, en microsecondes (mode essai seulement)
+static RECEPTION_US: AtomicU64 = AtomicU64::new(0);
+
+/// Note le temps de `App::recevoir` commencé à `debut` ; rien hors mode essai
+pub fn noter_reception(debut: Instant) {
+    if demandee().is_some() {
+        RECEPTION_US.store(debut.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 }
 
@@ -70,6 +86,8 @@ struct Etat {
     dernier_debut: Option<Instant>,
     dessins: Vec<f64>,
     intervalles: Vec<f64>,
+    /// Une série par phase de `Rendu::phases`, puis le temps hors dessin
+    phases: [Vec<f64>; 5],
     fini: bool,
 }
 
@@ -99,7 +117,7 @@ pub fn avant_image(app: &mut App, demande: Demande) -> bool {
 }
 
 /// À appeler juste après le dessin d'une image chronométrée : enregistre, avance la liste, demande l'image suivante.
-pub fn apres_image(hwnd: HWND, app: &mut App, demande: Demande) {
+pub fn apres_image(hwnd: HWND, app: &mut App, demande: Demande, phases: [f64; 4]) {
     ETAT.with(|e| {
         let mut e = e.borrow_mut();
         let Some(debut) = e.debut_image.take() else { return };
@@ -107,8 +125,16 @@ pub fn apres_image(hwnd: HWND, app: &mut App, demande: Demande) {
         e.vues += 1;
         if e.vues > CHAUFFE {
             e.dessins.push(fin.duration_since(debut).as_secs_f64() * 1000.0);
+            for (k, v) in phases.into_iter().enumerate() {
+                e.phases[k].push(v);
+            }
             if let Some(avant) = e.dernier_debut {
-                e.intervalles.push(debut.duration_since(avant).as_secs_f64() * 1000.0);
+                let intervalle = debut.duration_since(avant).as_secs_f64() * 1000.0;
+                e.intervalles.push(intervalle);
+                // Le dessin de l'image précédente est l'avant-dernier noté : le reste de l'intervalle est hors dessin
+                if let Some(&precedent) = e.dessins.len().checked_sub(2).and_then(|k| e.dessins.get(k)) {
+                    e.phases[4].push((intervalle - precedent).max(0.0));
+                }
             }
             e.dernier_debut = Some(debut);
             e.debut_mesure.get_or_insert(debut);
@@ -121,23 +147,34 @@ pub fn apres_image(hwnd: HWND, app: &mut App, demande: Demande) {
                 let (dm, dp, dx) = resume(&e.dessins).unwrap_or_default();
                 let (im, ip, ix) = resume(&e.intervalles).unwrap_or_default();
                 let lents = |limite: f64| e.intervalles.iter().filter(|&&t| t > limite).count();
+                let phase = |k: usize| {
+                    let (m, p, x) = resume(&e.phases[k]).unwrap_or_default();
+                    format!("{m:.3}/{p:.3}/{x:.3}")
+                };
                 crate::journal::ecrire(
                     crate::journal::Niveau::Info,
                     "defilement",
                     &format!(
-                        "MESURE vue={} entrees={} pas={} dip/image lecture={:.1} ms images={} duree={:.2} s fps={:.1} \
+                        "MESURE vue={} entrees={} pas={} dip/image lecture={:.1} ms reception={:.2} ms images={} duree={:.2} s fps={:.1} \
                          dessiner(ms) mediane={dm:.3} p95={dp:.3} max={dx:.3} ; intervalle(ms) mediane={im:.3} p95={ip:.3} max={ix:.3} ; \
-                         intervalles>16.7ms={} >33.4ms={} sur {}",
+                         intervalles>16.7ms={} >33.4ms={} sur {} ; phases(ms mediane/p95/max) preparation={} vue={} reste={} enddraw={} \
+                         hors_dessin={}",
                         if demande.grille { "grille" } else { "liste" },
                         app.entrees.len(),
                         demande.pas,
                         app.duree_ms,
+                        RECEPTION_US.load(Ordering::Relaxed) as f64 / 1000.0,
                         e.dessins.len(),
                         total,
                         e.dessins.len() as f64 / total.max(1e-9),
                         lents(16.7),
                         lents(33.4),
-                        e.intervalles.len()
+                        e.intervalles.len(),
+                        phase(0),
+                        phase(1),
+                        phase(2),
+                        phase(3),
+                        phase(4)
                     ),
                 );
                 return;

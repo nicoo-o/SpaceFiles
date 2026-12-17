@@ -37,6 +37,8 @@ pub enum Emplacement {
     Sftp { hote: String, chemin: String },
     /// Fichiers identiques sous ce dossier (doublons.rs), en sections par lot
     Doublons(String),
+    /// Fichiers vides, dossiers vides et raccourcis cassés sous ce dossier (orphelins.rs)
+    Orphelins(String),
     /// Page ESPACE (espace/) : où est passé l'espace disque, lu dans l'index enregistré
     Espace,
 }
@@ -45,6 +47,15 @@ pub enum Emplacement {
 static RECHERCHE: AtomicU64 = AtomicU64::new(0);
 /// Au-delà, on arrête : la liste reste utilisable
 const MAX_RESULTATS: usize = 20_000;
+
+/// `\\?\Volume{GUID}` ou `\\?\Volume{GUID}\` : la racine d'un volume sans lettre (rien après l'accolade fermante)
+pub(crate) fn est_racine_volume(c: &str) -> bool {
+    let Some(reste) = c.strip_prefix("\\\\?\\Volume{") else { return false };
+    match reste.split_once('}') {
+        Some((guid, apres)) => !guid.is_empty() && !guid.contains('\\') && (apres.is_empty() || apres == "\\"),
+        None => false,
+    }
+}
 
 impl Emplacement {
     /// Fonction expérimentale que demande cet emplacement (serveur SFTP, adresse WebDAV), s'il y en a une
@@ -80,6 +91,11 @@ impl Emplacement {
         while c.len() > 3 && c.ends_with('\\') {
             c.pop();
         }
+        // N2 : la racine `\\?\Volume{GUID}\` perd son statut de dossier sans son `\` final (`is_dir` et `exists` répondent faux)
+        if est_racine_volume(&c) {
+            c.push('\\');
+            return Emplacement::Dossier(c);
+        }
         if c.len() == 2 && c.ends_with(':') {
             c.push('\\');
         }
@@ -103,7 +119,7 @@ impl Emplacement {
             Emplacement::Espace => Some(Emplacement::CePC),
             Emplacement::Globale { .. } => Some(Emplacement::CePC),
             Emplacement::Groupe(_) | Emplacement::Recents | Emplacement::Corbeille | Emplacement::Panneau => None,
-            Emplacement::Doublons(r) => Some(Emplacement::dossier(r)),
+            Emplacement::Doublons(r) | Emplacement::Orphelins(r) => Some(Emplacement::dossier(r)),
             Emplacement::Sftp { hote, chemin } => {
                 (chemin != "/").then(|| Emplacement::Sftp { hote: hote.clone(), chemin: crate::sftp::normaliser(chemin.rsplit_once('/').map_or("/", |x| x.0)) })
             }
@@ -115,7 +131,8 @@ impl Emplacement {
             Emplacement::Serveur(_) => Some(Emplacement::CePC),
             Emplacement::Recherche { racine, .. } => Some(Emplacement::dossier(racine)),
             Emplacement::Dossier(c) => {
-                if c.len() <= 3 {
+                // N3 : la racine d'un volume sans lettre est à CE PC (sinon `\\?` devenait un faux serveur « ? »)
+                if c.len() <= 3 || est_racine_volume(c) {
                     return Some(Emplacement::CePC);
                 }
                 let i = c.rfind('\\')?;
@@ -128,7 +145,7 @@ impl Emplacement {
     /// Nom du dernier élément du chemin (pour resélectionner un dossier en remontant)
     pub fn nom(&self) -> Option<&str> {
         match self {
-            Emplacement::Dossier(c) if c.len() > 3 => c.rsplit('\\').next(),
+            Emplacement::Dossier(c) if c.len() > 3 && !est_racine_volume(c) => c.rsplit('\\').next(),
             // En sortant d'une archive, c'est elle qui est resélectionnée
             Emplacement::Archive { fichier, interne } if interne.is_empty() => fichier.rsplit('\\').next(),
             Emplacement::Archive { interne, .. } => interne.rsplit('/').next(),
@@ -142,7 +159,7 @@ impl Emplacement {
         match self {
             Emplacement::CePC => "CE PC".into(),
             Emplacement::Reglages => "RÉGLAGES".into(),
-            Emplacement::Espace => "ESPACE DISQUE".into(),
+            Emplacement::Espace => crate::espace::NOM_CAPITALES.into(),
             Emplacement::Serveur(h) => nom_hote(h),
             Emplacement::Recherche { motif, .. } => format!("« {} »", motif.to_uppercase()),
             Emplacement::Globale { motif } => format!("PC « {} »", motif.to_uppercase()),
@@ -151,6 +168,7 @@ impl Emplacement {
             Emplacement::Corbeille => "CORBEILLE".into(),
             Emplacement::Panneau => "PANNEAU DE CONFIGURATION".into(),
             Emplacement::Doublons(r) => format!("DOUBLONS · {}", nom_affiche(r).to_uppercase()),
+            Emplacement::Orphelins(r) => format!("ORPHELINS · {}", nom_affiche(r).to_uppercase()),
             Emplacement::Sftp { hote, .. } => self.nom().map(str::to_uppercase).unwrap_or_else(|| hote.to_uppercase()),
             Emplacement::Archive { .. } => self.nom().unwrap_or("ARCHIVE").to_uppercase(),
             Emplacement::Dossier(c) => match crate::systeme::nom_dossier_connu(c) {
@@ -182,12 +200,13 @@ impl Emplacement {
             Emplacement::Recherche { racine, .. } => Some(racine),
             Emplacement::Serveur(h) => return vec![(nom_hote(h), self.clone())],
             Emplacement::Reglages => return vec![("RÉGLAGES".into(), Emplacement::Reglages)],
-            Emplacement::Espace => return vec![("ESPACE DISQUE".into(), Emplacement::Espace)],
+            Emplacement::Espace => return vec![(crate::espace::NOM_CAPITALES.into(), Emplacement::Espace)],
             Emplacement::Groupe(n) => return vec![("GROUPES".into(), self.clone()), (n.clone(), self.clone())],
             Emplacement::Recents => return vec![("RÉCENTS".into(), self.clone())],
             Emplacement::Corbeille => return vec![("CORBEILLE".into(), self.clone())],
             Emplacement::Panneau => return vec![("PANNEAU DE CONFIGURATION".into(), self.clone())],
             Emplacement::Doublons(r) => return vec![(nom_affiche(r).to_uppercase(), Emplacement::dossier(r)), ("DOUBLONS".into(), self.clone())],
+            Emplacement::Orphelins(r) => return vec![(nom_affiche(r).to_uppercase(), Emplacement::dossier(r)), ("ORPHELINS".into(), self.clone())],
             Emplacement::Sftp { hote, chemin } => {
                 let mut v = vec![(hote.to_uppercase(), Emplacement::Sftp { hote: hote.clone(), chemin: "/".into() })];
                 let mut cumul = String::new();
@@ -266,7 +285,9 @@ pub fn joindre(dossier: &str, nom: &str) -> String {
 pub enum Genre {
     Dossier,
     Fichier,
-    Disque { racine: String, libre: u64, total: u64 },
+    /// `fs` : « NTFS », « exFAT », « FAT32 », « ReFS »… (vide si illisible) ; `indispo` : l'espace n'a pas pu être lu (lecteur
+    /// réseau déconnecté, lecteur vide)
+    Disque { racine: String, libre: u64, total: u64, fs: String, indispo: bool },
 }
 
 /// Fichier d'un dossier synchronisé (OneDrive, Google Drive en mode dossier, Dropbox…)
@@ -355,6 +376,21 @@ fn etat_nuage(attr: u32, tag: u32) -> Nuage {
     }
 }
 
+/// État cloud d'un fichier d'après ses attributs seuls (sans l'étiquette de point d'analyse, que seul le listage d'un dossier
+/// lit : « Sur ce PC » n'est pas reconnu ici, « En ligne seulement » et « Toujours sur ce PC » le sont). Point d'entrée unique
+/// des vues transversales (Résultats, Récents, Groupes, Corbeille, Conflit) : leurs `Entree` venaient de `entree_fichier`
+/// avec `Nuage::Aucun`, ce qui rendait inopérantes les gardes « en ligne » (aperçu, signature, vignettes) — QFS6-b.
+pub fn nuage_de_attributs(attr: u32) -> Nuage {
+    etat_nuage(attr, 0)
+}
+
+/// Comme `nuage_de_attributs`, en lisant les attributs du chemin (sans suivre un lien, sans lire le contenu : cela ne
+/// déclenche aucun téléchargement). Chemin illisible : `Aucun`.
+pub fn nuage_du_chemin(chemin: &str) -> Nuage {
+    use std::os::windows::fs::MetadataExt;
+    std::fs::symlink_metadata(chemin).map_or(Nuage::Aucun, |m| nuage_de_attributs(m.file_attributes()))
+}
+
 #[derive(Clone, Debug)]
 pub struct Entree {
     pub nom: String,
@@ -388,7 +424,7 @@ pub struct Meta {
     pub auteur: String,
     /// Domaine d'où vient le fichier (flux Zone.Identifier), ou « INTERNET » ; vide sinon (V7)
     pub origine: String,
-    /// Signataire d'un exécutable, « NON SIGNE » ou « INVALIDE » ; vide pour les autres fichiers (V7)
+    /// Signataire d'un exécutable, « NON SIGNÉ » ou « INVALIDE » ; vide pour les autres fichiers (V7)
     pub signature: String,
 }
 
@@ -453,7 +489,7 @@ impl Regroupement {
             Regroupement::Taille => "TAILLE",
             Regroupement::Nom => "NOM (LETTRE)",
             Regroupement::Groupe => "GROUPE",
-            Regroupement::Origine => "ORIGINE (INTERNET, NON SIGNE)",
+            Regroupement::Origine => "ORIGINE (INTERNET, NON SIGNÉ)",
             Regroupement::Doublon => "DOUBLONS",
         }
     }
@@ -488,7 +524,7 @@ fn section_origine(e: &Entree) -> (u32, String) {
     match e.meta.as_deref() {
         None => (4, "ANALYSE EN COURS".into()),
         Some(m) if !m.origine.is_empty() => (0, "VENU D'INTERNET".into()),
-        Some(m) if matches!(m.signature.as_str(), "NON SIGNE" | "SIGNATURE INVALIDE" | "NON VERIFIE") => (1, "PROGRAMMES A VERIFIER".into()),
+        Some(m) if matches!(m.signature.as_str(), "NON SIGNÉ" | "SIGNATURE INVALIDE" | "NON VÉRIFIÉ") => (1, "PROGRAMMES À VÉRIFIER".into()),
         Some(_) => (2, "LE RESTE".into()),
     }
 }
@@ -514,7 +550,7 @@ pub fn section(e: &Entree, mode: Regroupement, chemin: &str) -> (u32, String) {
                 t if t < KO * KO => (3, "PETITS · MOINS DE 1 MO".into()),
                 t if t < 128 * KO * KO => (4, "MOYENS · MOINS DE 128 MO".into()),
                 t if t < KO * KO * KO => (5, "GRANDS · MOINS DE 1 GO".into()),
-                _ => (6, "ENORMES · PLUS DE 1 GO".into()),
+                _ => (6, "ÉNORMES · PLUS DE 1 GO".into()),
             }
         }
         Regroupement::Nom => {
@@ -533,8 +569,13 @@ pub fn section(e: &Entree, mode: Regroupement, chemin: &str) -> (u32, String) {
                 (0, "0-9".into())
             } else if c.is_ascii_uppercase() {
                 (1 + c as u32, c.to_string())
+            } else if c.is_alphabetic() {
+                // Grec, cyrillique, CJK… : une section par lettre initiale plutôt que tout dans « # » (QFN8-k) ; après Z, par
+                // point de code
+                (1_000 + c as u32, c.to_string())
             } else {
-                (200, "#".into())
+                // Ni chiffre ni lettre (symboles, noms sans caractère alphanumérique) : toujours en dernier
+                (u32::MAX, "#".into())
             }
         }
         Regroupement::Origine => section_origine(e),
@@ -587,6 +628,7 @@ pub fn lire(emp: &Emplacement, caches: bool) -> Result<Vec<Entree>, String> {
         Emplacement::Corbeille => Ok(crate::corbeille::lire()),
         Emplacement::Panneau => crate::panneau::lire(),
         Emplacement::Doublons(r) => crate::doublons::chercher(r),
+        Emplacement::Orphelins(r) => crate::orphelins::chercher(r, None),
         Emplacement::Sftp { hote, chemin } => crate::sftp::lire(hote, chemin),
     }
 }
@@ -638,9 +680,10 @@ fn decoder_url(s: &str) -> String {
     let mut v = Vec::with_capacity(o.len());
     let mut i = 0;
     while i < o.len() {
+        let hex = if o[i] == b'%' { s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok()) } else { None };
         match o[i] {
-            b'%' if s.get(i + 1..i + 3).is_some_and(|h| u8::from_str_radix(h, 16).is_ok()) => {
-                v.push(u8::from_str_radix(&s[i + 1..i + 3], 16).unwrap());
+            b'%' if hex.is_some() => {
+                v.push(hex.unwrap_or(b'%'));
                 i += 3;
             }
             b'+' => {
@@ -686,6 +729,8 @@ pub fn emplacement_depuis_url(url: &str) -> Option<(Emplacement, Option<String>)
         }
         "search" => Some((Emplacement::Globale { motif: champ("q")? }, None)),
         "group" => Some((Emplacement::Groupe(champ("name")?), None)),
+        // Cible de l'alerte `disk.low` (E16) : ouvre la page ESPACE, qui ne lance aucune analyse ni suppression d'elle-même
+        "espace" => Some((Emplacement::Espace, None)),
         _ => None,
     }
 }
@@ -779,8 +824,8 @@ pub fn entree_dossier(nom: &str, parent: &str) -> Entree {
 
 // ── Filtre tapé dans un dossier (lot 14) : `parseQ` / `matchQ` de la maquette ──
 
-/// Une lettre sans accent ni majuscule. Toujours une lettre pour une lettre : les positions d'un nom normalisé sont celles du nom
-/// (le surlignage en dépend).
+/// Une lettre sans accent ni majuscule, lettre pour lettre. Ne suffit pas seule pour comparer ou surligner : les ligatures (`œ`) et
+/// les marques combinantes changent le nombre de lettres ; le surlignage passe par `plier_avec_origine`, qui garde les positions.
 fn normaliser_car(c: char) -> char {
     let m = c.to_lowercase().next().unwrap_or(c);
     match m {
@@ -796,9 +841,42 @@ fn normaliser_car(c: char) -> char {
     }
 }
 
-/// Texte sans accent ni casse (`nz` de la maquette)
+/// Marque combinante (accent séparé du `e` dans un nom en NFD : Mac, ZIP, NAS) : sans effet sur la recherche (S3-10)
+pub(crate) fn est_marque_combinante(c: char) -> bool {
+    ('\u{0300}'..='\u{036F}').contains(&c)
+}
+
+/// Ajoute à `sortie` la forme pliée de `c` : ligatures et lettres barrées en lettres simples (`œ` → `oe`), marques combinantes
+/// supprimées, le reste comme `normaliser_car`. Contrairement à lui, une lettre peut donner zéro ou deux lettres.
+fn plier_car(c: char, sortie: &mut Vec<char>) {
+    if est_marque_combinante(c) {
+        return;
+    }
+    match c.to_lowercase().next().unwrap_or(c) {
+        'œ' => sortie.extend(['o', 'e']),
+        'æ' => sortie.extend(['a', 'e']),
+        'ß' => sortie.extend(['s', 's']),
+        'ø' => sortie.push('o'),
+        'ł' => sortie.push('l'),
+        'đ' => sortie.push('d'),
+        _ => sortie.push(normaliser_car(c)),
+    }
+}
+
+/// Texte plié et, pour chaque lettre pliée, l'indice de la lettre du nom d'où elle vient (le surlignage s'y reporte)
+pub(crate) fn plier_avec_origine(s: &str) -> (Vec<char>, Vec<usize>) {
+    let (mut z, mut origine) = (Vec::new(), Vec::new());
+    for (i, c) in s.chars().enumerate() {
+        let avant = z.len();
+        plier_car(c, &mut z);
+        origine.extend(std::iter::repeat(i).take(z.len() - avant));
+    }
+    (z, origine)
+}
+
+/// Texte sans accent ni casse (`nz` de la maquette), ligatures dépliées et marques combinantes retirées
 pub fn normaliser(s: &str) -> String {
-    s.chars().map(normaliser_car).collect()
+    plier_avec_origine(s).0.into_iter().collect()
 }
 
 /// Une condition du filtre autre qu'un mot du nom
@@ -816,6 +894,9 @@ pub enum Critere {
     Jours(u64),
     /// `etiquette:2` : porte l'étiquette N (1 à 3 carrés). Elle dépend du chemin complet, que `accepte` n'a pas : voir `Filtre::etiquette`.
     Etiquette(u8),
+    /// `depuis:AAAA-MM-JJ` et `avant:AAAA-MM-JJ` (N2), en FILETIME
+    Depuis(u64),
+    Avant(u64),
 }
 
 /// Filtre analysé : des mots (sans accent ni casse) qui doivent tous être dans le nom, et des critères
@@ -864,6 +945,10 @@ pub fn analyser_filtre(texte: &str) -> Filtre {
             octets_du_filtre(v).map(Critere::TailleMin)
         } else if let Some(v) = bas.strip_prefix("taille<") {
             octets_du_filtre(v).map(Critere::TailleMax)
+        } else if let Some(v) = bas.strip_prefix("depuis:") {
+            crate::langage::filetime_du_jeton(v).map(Critere::Depuis)
+        } else if let Some(v) = bas.strip_prefix("avant:") {
+            crate::langage::filetime_du_jeton(v).map(Critere::Avant)
         } else if let Some(v) = bas.strip_prefix("etiquette:") {
             v.parse::<u8>().ok().filter(|n| (1..=crate::etiquettes::MAX).contains(n)).map(Critere::Etiquette)
         } else if let Some(v) = bas.strip_prefix("modif:") {
@@ -913,6 +998,8 @@ impl Filtre {
             Critere::Jours(j) => e.modif >= maintenant.saturating_sub(j * 864_000_000_000),
             // Décidé à part, avec le chemin complet
             Critere::Etiquette(_) => true,
+            Critere::Depuis(d) => e.modif >= *d,
+            Critere::Avant(a) => e.modif < *a,
         })
     }
 }
@@ -925,8 +1012,9 @@ pub fn plages_correspondance(nom: &str, filtre: &str) -> Vec<(usize, usize)> {
     if mots.is_empty() {
         return Vec::new();
     }
-    let z: Vec<char> = nom.chars().map(normaliser_car).collect();
-    let mut marque = vec![false; z.len()];
+    let (z, origine) = plier_avec_origine(nom);
+    let nom_car: Vec<char> = nom.chars().collect();
+    let mut marque = vec![false; nom_car.len()];
     for m in &mots {
         let t: Vec<char> = m.chars().collect();
         if t.is_empty() || t.len() > z.len() {
@@ -935,11 +1023,17 @@ pub fn plages_correspondance(nom: &str, filtre: &str) -> Vec<(usize, usize)> {
         let mut i = 0;
         while i + t.len() <= z.len() {
             if z[i..i + t.len()] == t[..] {
-                marque[i..i + t.len()].iter_mut().for_each(|x| *x = true);
+                origine[i..i + t.len()].iter().for_each(|&o| marque[o] = true);
                 i += t.len();
             } else {
                 i += 1;
             }
+        }
+    }
+    // L'accent séparé suit sa lettre : il est souligné avec elle (sinon la plage se couperait au milieu d'un `é` en NFD)
+    for i in 1..marque.len() {
+        if marque[i - 1] && est_marque_combinante(nom_car[i]) {
+            marque[i] = true;
         }
     }
     let mut plages = Vec::new();
@@ -964,8 +1058,11 @@ pub fn plages_correspondance(nom: &str, filtre: &str) -> Vec<(usize, usize)> {
 fn rechercher(racine: &str, motif: &str, caches: bool) -> Vec<Entree> {
     let numero = RECHERCHE.fetch_add(1, AtomicOrdering::SeqCst) + 1;
     let filtre = analyser_filtre(motif);
+    // N2 : une phrase comprise (`langage.rs`) ajoute les éléments que ses filtres retiennent à ceux que leur nom retient, qui
+    // passent devant. Pas dans le filtre en direct, où l'on tape des noms
+    let phrase = crate::langage::comprendre(motif).map(|t| analyser_filtre(&t));
     let maintenant = crate::systeme::maintenant();
-    let mut resultats = Vec::new();
+    let (mut resultats, mut par_filtres) = (Vec::new(), Vec::new());
     let mut a_lire = std::collections::VecDeque::from([racine.to_string()]);
     while let Some(dossier) = a_lire.pop_front() {
         // Une recherche plus récente a commencé : celle-ci ne sert plus
@@ -980,14 +1077,25 @@ fn rechercher(racine: &str, motif: &str, caches: bool) -> Vec<Entree> {
             if filtre.accepte(&e, maintenant) && filtre.etiquette().is_none_or(|n| crate::etiquettes::de(&joindre(&dossier, &e.nom)) == Some(n)) {
                 e.parent = Some(parent.clone());
                 resultats.push(e);
+            } else if par_filtres.len() < MAX_RESULTATS && phrase.as_ref().is_some_and(|p| p.accepte(&e, maintenant)) {
+                e.parent = Some(parent.clone());
+                par_filtres.push(e);
             }
         });
     }
+    par_filtres.truncate(MAX_RESULTATS.saturating_sub(resultats.len()));
+    resultats.append(&mut par_filtres);
     resultats
 }
 
 /// Lit le contenu d'un dossier, élément par élément
 fn parcourir(chemin: &str, caches: bool, mut recevoir: impl FnMut(Entree)) -> Result<(), String> {
+    // Nom de dossier finissant par un espace ou un point : sans préfixe `\\?\`, Win32 listerait le voisin sans ce caractère (S3-03)
+    let chemin = crate::operations::chemin_sur(chemin);
+    // Dès 248 caractères le dossier (plus `\*`) dépasse MAX_PATH : le manifeste n'y suffit pas sans LongPathsEnabled=1,
+    // le préfixe `\\?\` (UNC compris) marche toujours. `avec_prefixe_long` ne touche pas un chemin déjà préfixé.
+    let chemin = if chemin.chars().count() >= 248 { crate::operations::avec_prefixe_long(&chemin) } else { chemin };
+    let chemin = chemin.as_str();
     let motif = if chemin.ends_with('\\') { format!("{chemin}*") } else { format!("{chemin}\\*") };
     let motif_w = wide(&motif);
     unsafe {
@@ -1049,47 +1157,221 @@ fn parcourir(chemin: &str, caches: bool, mut recevoir: impl FnMut(Entree)) -> Re
     Ok(())
 }
 
-fn lire_disques() -> Vec<Entree> {
-    let mut v = Vec::new();
+/// Un volume vu par `FindFirstVolumeW` : déjà dans la liste (il a une lettre), monté dans un dossier, ou sans aucun chemin
+#[derive(Debug, PartialEq, Eq)]
+enum Montage {
+    /// Un de ses chemins est une lettre (`X:\`) : `GetLogicalDriveStringsW` l'a déjà donné
+    DejaListe,
+    /// Monté dans un dossier NTFS : ce dossier est sa racine
+    Dossier(String),
+    /// Ni lettre ni dossier (partition sans lettre, VHDX monté sans lettre)
+    SansChemin,
+}
+
+/// Racine d'une lettre de lecteur : `X:\`
+fn est_racine_lettre(chemin: &str) -> bool {
+    let b = chemin.as_bytes();
+    b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
+}
+
+/// Où montrer un volume dans CE PC, d'après ses chemins (sans doublon avec les lettres déjà listées)
+fn montage_du_volume(chemins: &[String]) -> Montage {
+    if chemins.iter().any(|c| est_racine_lettre(c)) {
+        return Montage::DejaListe;
+    }
+    match chemins.iter().find(|c| !c.is_empty()) {
+        Some(c) => Montage::Dossier(c.clone()),
+        None => Montage::SansChemin,
+    }
+}
+
+/// Les partitions système (EFI, récupération) n'ont pas de chemin et font moins de 2 Go : on ne les montre pas dans CE PC
+const PETIT_VOLUME_SANS_CHEMIN: u64 = 2 << 30;
+
+/// Un volume sans chemin est montré seulement s'il est lisible et assez gros pour ne pas être une partition système
+fn volume_sans_chemin_a_montrer(lisible: bool, total: u64) -> bool {
+    lisible && total >= PETIT_VOLUME_SANS_CHEMIN
+}
+
+/// Pendant sa vie, ce fil n'affiche plus la boîte système « Insérez un disque dans le lecteur X: » (`SEM_FAILCRITICALERRORS`) quand on
+/// sonde un lecteur amovible vide ou un lecteur réseau absent : l'appel échoue simplement. L'ancien mode du fil est rétabli à la
+/// fin (le mode est propre au fil : on ne touche à aucun autre).
+struct SansBoiteDisque(u32);
+
+// `SetThreadErrorMode` (kernel32) déclarée ici : son module du crate `windows` demande une fonctionnalité de plus (taille de
+// l'exe), alors que la fonction existe depuis Windows 7 dans kernel32, déjà liée.
+#[link(name = "kernel32")]
+extern "system" {
+    fn SetThreadErrorMode(nouveau: u32, ancien: *mut u32) -> i32;
+    fn SetErrorMode(mode: u32) -> u32;
+    fn GetErrorMode() -> u32;
+}
+
+/// ZR-03 : même garde au niveau du processus, posée une fois au début de `main()`. `SansBoiteDisque` ne protège que le fil de lecture ;
+/// or le fil d'interface sonde aussi des chemins quelconques (`is_dir` au démarrage sur un onglet sauvé, lecteur de cartes vide ou
+/// réseau absent) et ouvrirait la boîte modale « Insérez un disque ». Les processus lancés ensuite héritent de ce mode (ils n'affichent
+/// pas non plus cette boîte), ce qui est voulu.
+pub fn sans_boite_disque_pour_le_processus() {
+    const SEM_FAILCRITICALERRORS: u32 = 1;
+    // SAFETY : appels sans pointeur qui ne lisent ni n'écrivent que le mode d'erreur du processus ; on garde les autres drapeaux déjà posés.
     unsafe {
-        let mut buf = [0u16; 512];
-        let n = GetLogicalDriveStringsW(Some(&mut buf)) as usize;
-        for racine in buf[..n.min(buf.len())].split(|&c| c == 0).filter(|s| !s.is_empty()) {
-            let racine_s = String::from_utf16_lossy(racine);
-            let racine_w = wide(&racine_s);
-            let p = PCWSTR(racine_w.as_ptr());
-            let mut etiquette = [0u16; 128];
-            let _ = GetVolumeInformationW(p, Some(&mut etiquette), None, None, None, None);
-            let len = etiquette.iter().position(|&c| c == 0).unwrap_or(0);
-            let mut etiquette = String::from_utf16_lossy(&etiquette[..len]);
-            if etiquette.is_empty() {
-                etiquette = match GetDriveTypeW(p) {
-                    2 => "AMOVIBLE".into(),
-                    4 => "RESEAU".into(),
-                    5 => "CD".into(),
-                    _ => "DISQUE LOCAL".into(),
-                };
-            }
-            let (mut libre, mut total) = (0u64, 0u64);
-            let _ = GetDiskFreeSpaceExW(p, Some(&mut libre), Some(&mut total), None);
-            let lettre = racine_s.trim_end_matches('\\').to_string();
-            let nom = format!("{} ({lettre})", etiquette.to_uppercase());
-            v.push(Entree {
-                nom_w: wide(&nom),
-                nom,
-                genre: Genre::Disque { racine: racine_s, libre, total },
-                taille: total,
-                modif: 0,
-                ajout: 0,
-                ext: String::new(),
-                cache: false,
-                parent: None,
-                lien: false,
-                nuage: Nuage::Aucun,
-                meta: None,
-            });
+        let actuel = GetErrorMode();
+        SetErrorMode(actuel | SEM_FAILCRITICALERRORS);
+    }
+}
+
+/// Le mode d'erreur du processus porte-t-il `SEM_FAILCRITICALERRORS` ?
+#[cfg(test)]
+pub fn processus_sans_boite_disque() -> bool {
+    // SAFETY : lecture seule du mode d'erreur du processus, sans pointeur.
+    unsafe { GetErrorMode() & 1 == 1 }
+}
+
+impl SansBoiteDisque {
+    fn nouveau() -> Self {
+        const SEM_FAILCRITICALERRORS: u32 = 1;
+        let mut ancien = 0u32;
+        // SAFETY : `ancien` est une sortie locale valide pour un u32 ; l'appel ne touche que l'état du fil courant. Un échec laisse
+        // le mode inchangé, et `Drop` rétablit alors 0 (le mode par défaut du fil : sans danger).
+        unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS, &mut ancien) };
+        SansBoiteDisque(ancien)
+    }
+}
+
+impl Drop for SansBoiteDisque {
+    fn drop(&mut self) {
+        // SAFETY : rétablit la valeur lue à la création, sur le même fil (la garde vit dans une fonction, elle ne change pas de fil) ;
+        // le pointeur de l'ancien mode est facultatif (nul).
+        unsafe { SetThreadErrorMode(self.0, std::ptr::null_mut()) };
+    }
+}
+
+/// Étiquette, système de fichiers (« NTFS », « exFAT », « FAT32 », « ReFS ») et réussite de la lecture d'une racine
+fn lire_volume(racine: &[u16]) -> (String, String, bool) {
+    let _sans_boite = SansBoiteDisque::nouveau();
+    let mut etiquette = [0u16; 128];
+    let mut fs = [0u16; 32];
+    // SAFETY : `racine` se termine par 0 ; les tampons sont à nous et leur taille est celle passée à l'appel
+    let ok = unsafe { GetVolumeInformationW(PCWSTR(racine.as_ptr()), Some(&mut etiquette), None, None, None, Some(&mut fs)).is_ok() };
+    let texte = |t: &[u16]| String::from_utf16_lossy(&t[..t.iter().position(|&c| c == 0).unwrap_or(t.len())]);
+    (texte(&etiquette), texte(&fs), ok)
+}
+
+/// Système de fichiers du volume qui contient ce chemin (dossier de destination : racine, partage ou dossier de montage)
+pub fn nom_systeme_fichiers(chemin: &str) -> Option<String> {
+    let w = wide(chemin);
+    let mut racine = [0u16; 1024];
+    // SAFETY : `w` se termine par 0 ; `racine` est un tampon à nous dont la taille est passée à l'appel
+    unsafe { GetVolumePathNameW(PCWSTR(w.as_ptr()), &mut racine).ok()? };
+    let n = racine.iter().position(|&c| c == 0)?;
+    let mut r = racine[..n].to_vec();
+    r.push(0);
+    let (_, fs, ok) = lire_volume(&r);
+    (ok && !fs.is_empty()).then_some(fs)
+}
+
+/// Entrée de CE PC pour une racine (lettre, dossier de montage ou `\\?\Volume{…}\`) ; `affiche` : ce qui suit l'étiquette
+fn entree_disque(racine_s: String, affiche: &str) -> Entree {
+    let _sans_boite = SansBoiteDisque::nouveau();
+    let racine_w = wide(&racine_s);
+    let (mut etiquette, fs, _) = lire_volume(&racine_w);
+    if etiquette.is_empty() {
+        // SAFETY : `racine_w` se termine par 0
+        etiquette = match unsafe { GetDriveTypeW(PCWSTR(racine_w.as_ptr())) } {
+            2 => "AMOVIBLE".into(),
+            4 => "RÉSEAU".into(),
+            5 => "CD".into(),
+            _ => "DISQUE LOCAL".into(),
+        };
+    }
+    let (mut libre, mut total) = (0u64, 0u64);
+    // Échec (lecteur réseau déconnecté, lecteur de CD vide) : « indisponible » plutôt que 0 octet (QFS4-a)
+    // SAFETY : `racine_w` se termine par 0 ; les deux sorties sont des variables locales
+    let indispo = unsafe { GetDiskFreeSpaceExW(PCWSTR(racine_w.as_ptr()), Some(&mut libre), Some(&mut total), None).is_err() };
+    let nom = format!("{} ({affiche})", etiquette.to_uppercase());
+    Entree {
+        nom_w: wide(&nom),
+        nom,
+        genre: Genre::Disque { racine: racine_s, libre, total, fs, indispo },
+        taille: total,
+        modif: 0,
+        ajout: 0,
+        ext: String::new(),
+        cache: false,
+        parent: None,
+        lien: false,
+        nuage: Nuage::Aucun,
+        meta: None,
+    }
+}
+
+/// Volumes sans lettre ou montés dans un dossier (QFS5-a) : `FindFirstVolumeW` puis les chemins de chaque volume
+fn volumes_sans_lettre() -> Vec<Entree> {
+    let mut v = Vec::new();
+    let mut nom = [0u16; 261];
+    // SAFETY : `nom` est un tampon à nous ; la poignée est fermée par `FindVolumeClose` avant de sortir
+    let Ok(h) = (unsafe { FindFirstVolumeW(&mut nom) }) else { return v };
+    loop {
+        let n = nom.iter().position(|&c| c == 0).unwrap_or(0);
+        let guid = String::from_utf16_lossy(&nom[..n]);
+        if let Some(e) = entree_volume(&guid) {
+            v.push(e);
+        }
+        nom.fill(0);
+        // SAFETY : `h` vient de `FindFirstVolumeW` et n'est pas encore fermée
+        if unsafe { FindNextVolumeW(h, &mut nom) }.is_err() {
+            break;
         }
     }
+    // SAFETY : `h` n'est plus utilisée après
+    let _ = unsafe { FindVolumeClose(h) };
+    v
+}
+
+/// Chemins de montage d'un volume (`\\?\Volume{…}\`) : lettres et dossiers
+pub(crate) fn chemins_du_volume(guid_w: &[u16]) -> Vec<String> {
+    let mut buf = vec![0u16; 1024];
+    let mut n = 0u32;
+    // SAFETY : `guid_w` se termine par 0 ; `buf` est un tampon à nous, `n` reçoit la taille nécessaire si elle ne suffit pas
+    let mut r = unsafe { GetVolumePathNamesForVolumeNameW(PCWSTR(guid_w.as_ptr()), Some(&mut buf), &mut n) };
+    if r.is_err() && n as usize > buf.len() && n < 1 << 20 {
+        buf = vec![0u16; n as usize];
+        // SAFETY : même invariant, avec le tampon agrandi
+        r = unsafe { GetVolumePathNamesForVolumeNameW(PCWSTR(guid_w.as_ptr()), Some(&mut buf), &mut n) };
+    }
+    if r.is_err() {
+        return Vec::new();
+    }
+    buf.split(|&c| c == 0).filter(|s| !s.is_empty()).map(String::from_utf16_lossy).collect()
+}
+
+fn entree_volume(guid: &str) -> Option<Entree> {
+    let guid_w = wide(guid);
+    match montage_du_volume(&chemins_du_volume(&guid_w)) {
+        Montage::DejaListe => None,
+        Montage::Dossier(c) => {
+            let affiche = c.trim_end_matches('\\').to_string();
+            Some(entree_disque(c, &affiche))
+        }
+        Montage::SansChemin => {
+            let e = entree_disque(guid.to_string(), "SANS LETTRE");
+            let Genre::Disque { total, indispo, .. } = &e.genre else { return None };
+            volume_sans_chemin_a_montrer(!*indispo, *total).then_some(e)
+        }
+    }
+}
+
+fn lire_disques() -> Vec<Entree> {
+    let mut v = Vec::new();
+    let mut buf = [0u16; 512];
+    // SAFETY : le tampon est à nous et sa taille est celle passée à l'appel
+    let n = unsafe { GetLogicalDriveStringsW(Some(&mut buf)) } as usize;
+    for racine in buf[..n.min(buf.len())].split(|&c| c == 0).filter(|s| !s.is_empty()) {
+        let racine_s = String::from_utf16_lossy(racine);
+        let lettre = racine_s.trim_end_matches('\\').to_string();
+        v.push(entree_disque(racine_s, &lettre));
+    }
+    v.extend(volumes_sans_lettre());
     v
 }
 
@@ -1100,10 +1382,12 @@ fn cmp_noms(a: &Entree, b: &Entree) -> Ordering {
 /// Compare une valeur des propriétés ; les éléments sans valeur vont à la fin quel que soit le sens
 fn cmp_meta(a: &Entree, b: &Entree, croissant: bool, f: impl Fn(&Meta) -> u64) -> Ordering {
     let (x, y) = (a.meta.as_deref().map(&f).unwrap_or(0), b.meta.as_deref().map(&f).unwrap_or(0));
+    // Résultat final (non inversé par `trier`) : sans valeur, à la fin dans les deux sens
     match (x == 0, y == 0) {
-        (true, false) => if croissant { Ordering::Greater } else { Ordering::Less },
-        (false, true) => if croissant { Ordering::Less } else { Ordering::Greater },
-        _ => x.cmp(&y).then_with(|| cmp_noms(a, b)),
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        // Seule la valeur suit le sens ; le départage par nom reste croissant (QFN8-j)
+        _ => if croissant { x.cmp(&y) } else { y.cmp(&x) }.then_with(|| cmp_noms(a, b)),
     }
 }
 
@@ -1114,8 +1398,9 @@ fn cmp_texte(a: &Entree, b: &Entree, croissant: bool, f: impl Fn(&Meta) -> &str)
         (true, false) => if croissant { Ordering::Greater } else { Ordering::Less },
         (false, true) => if croissant { Ordering::Less } else { Ordering::Greater },
         _ => {
-            let o = x.to_lowercase().cmp(&y.to_lowercase()).then_with(|| cmp_noms(a, b));
-            if croissant { o } else { o.reverse() }
+            let o = x.to_lowercase().cmp(&y.to_lowercase());
+            // Le départage par nom reste croissant dans les deux sens (QFN8-j)
+            (if croissant { o } else { o.reverse() }).then_with(|| cmp_noms(a, b))
         }
     }
 }
@@ -1128,25 +1413,167 @@ pub fn trier(v: &mut [Entree], col: Colonne, croissant: bool, melange: bool) {
         if conteneurs != Ordering::Equal && !melange {
             return conteneurs;
         }
-        let o = match col {
-            Colonne::Nom => cmp_noms(a, b),
-            Colonne::Date => a.date_colonne().cmp(&b.date_colonne()).then_with(|| cmp_noms(a, b)),
-            Colonne::Type => a.ext.cmp(&b.ext).then_with(|| cmp_noms(a, b)),
-            Colonne::Taille => a.taille.cmp(&b.taille).then_with(|| cmp_noms(a, b)),
+        // Seule la colonne principale suit le sens ; le départage par nom reste croissant, comme dans l'Explorateur
+        // (inverser tout renversait aussi l'ordre des noms égaux en taille, date ou type : QFN8-j)
+        let sens = |o: Ordering| if croissant { o } else { o.reverse() };
+        match col {
+            Colonne::Nom => sens(cmp_noms(a, b)),
+            Colonne::Date => sens(a.date_colonne().cmp(&b.date_colonne())).then_with(|| cmp_noms(a, b)),
+            Colonne::Type => sens(a.ext.cmp(&b.ext)).then_with(|| cmp_noms(a, b)),
+            Colonne::Taille => sens(a.taille.cmp(&b.taille)).then_with(|| cmp_noms(a, b)),
             // Sans valeur : à la fin dans les deux sens
             Colonne::Dimensions => cmp_meta(a, b, croissant, |m| m.largeur as u64 * m.hauteur as u64),
             Colonne::Duree => cmp_meta(a, b, croissant, |m| m.duree),
-            Colonne::Auteur => return cmp_texte(a, b, croissant, |m| &m.auteur),
-            Colonne::Origine => return cmp_texte(a, b, croissant, |m| &m.origine),
-            Colonne::Signature => return cmp_texte(a, b, croissant, |m| &m.signature),
-        };
-        if croissant { o } else { o.reverse() }
+            Colonne::Auteur => cmp_texte(a, b, croissant, |m| &m.auteur),
+            Colonne::Origine => cmp_texte(a, b, croissant, |m| &m.origine),
+            Colonne::Signature => cmp_texte(a, b, croissant, |m| &m.signature),
+        }
     });
 }
 
 #[cfg(test)]
 mod tests {
+    /// S9-01 : un `%` mal formé (`%zz`, `%4`, `%` final, `%é`) reste tel quel, sans plantage ; `%41` et `+` se décodent
+    #[test]
+    fn decoder_url_garde_les_pourcents_mal_formes() {
+        assert_eq!(super::decoder_url("a%41+b"), "aA b");
+        assert_eq!(super::decoder_url("%zz"), "%zz");
+        assert_eq!(super::decoder_url("%4"), "%4");
+        assert_eq!(super::decoder_url("fin%"), "fin%");
+        assert_eq!(super::decoder_url("%é"), "%é");
+    }
+
+    /// S3-03 : lister `piege ` (espace final) donne le contenu de `piege `, pas celui du voisin `piege`
+    #[test]
+    fn parcourir_un_dossier_a_espace_final_liste_le_bon_dossier() {
+        let base = std::env::temp_dir().join(format!("ne-s303-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let racine = base.to_string_lossy().to_string();
+        // Seul le préfixe `\\?\` permet de créer et de nommer le dossier à espace final
+        let avec = crate::operations::avec_prefixe_long(&format!("{racine}\\piege "));
+        let sans = format!("{racine}\\piege");
+        std::fs::create_dir_all(&avec).unwrap();
+        std::fs::create_dir_all(&sans).unwrap();
+        std::fs::write(format!("{avec}\\dans-avec.txt"), b"a").unwrap();
+        std::fs::write(format!("{sans}\\dans-sans.txt"), b"s").unwrap();
+
+        let mut noms = Vec::new();
+        let r = super::parcourir(&format!("{racine}\\piege "), true, |e| noms.push(e.nom.clone()));
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(noms, ["dans-avec.txt"]);
+
+        let mut noms = Vec::new();
+        assert!(super::parcourir(&sans, true, |e| noms.push(e.nom.clone())).is_ok());
+        assert_eq!(noms, ["dans-sans.txt"]);
+        // Nettoyage par le même chemin préfixé
+        let _ = std::fs::remove_dir_all(&avec);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn zr03_le_processus_n_ouvre_plus_la_boite_insere_un_disque() {
+        super::sans_boite_disque_pour_le_processus();
+        assert!(super::processus_sans_boite_disque());
+    }
+
     use super::*;
+
+    const VOL: &str = "\\\\?\\Volume{12345678-1234-1234-1234-123456789abc}";
+
+    #[test]
+    fn la_racine_d_un_volume_sans_lettre_garde_son_antislash_final() {
+        let racine = format!("{VOL}\\");
+        for saisie in [racine.clone(), VOL.to_string(), format!("{VOL}\\\\")] {
+            assert_eq!(Emplacement::dossier_avec(&saisie, false), Emplacement::Dossier(racine.clone()), "saisie {saisie:?}");
+        }
+        // un sous-dossier, lui, ne garde pas de `\` final
+        assert_eq!(Emplacement::dossier_avec(&format!("{racine}Windows\\"), false), Emplacement::Dossier(format!("{racine}Windows")));
+    }
+
+    #[test]
+    fn le_parent_de_la_racine_d_un_volume_sans_lettre_est_ce_pc() {
+        let racine = Emplacement::dossier_avec(VOL, false);
+        assert_eq!(racine.parent(), Some(Emplacement::CePC));
+        assert_eq!(racine.nom(), None);
+        // le parent d'un sous-dossier est la racine, avec son `\` final
+        let sous = Emplacement::dossier_avec(&format!("{VOL}\\Windows"), false);
+        assert_eq!(sous.parent(), Some(racine));
+        assert_eq!(sous.nom(), Some("Windows"));
+        // jamais un faux serveur « ? »
+        assert!(!matches!(Emplacement::dossier_avec(VOL, false).parent(), Some(Emplacement::Serveur(_))));
+    }
+
+    #[test]
+    fn est_racine_volume_ne_reconnait_que_la_racine() {
+        assert!(est_racine_volume(VOL));
+        assert!(est_racine_volume(&format!("{VOL}\\")));
+        assert!(!est_racine_volume(&format!("{VOL}\\Windows")));
+        assert!(!est_racine_volume("C:\\"));
+        assert!(!est_racine_volume("\\\\?\\Volume{}"));
+        assert!(!est_racine_volume("\\\\?\\Volume{abc"));
+    }
+
+    /// Octets de tas d'une entrée de liste : la structure, plus la capacité de ses tampons (noms, extension)
+    fn octets_entree(e: &Entree) -> usize {
+        std::mem::size_of::<Entree>() + e.nom.capacity() + e.nom_w.capacity() * 2 + e.ext.capacity()
+    }
+
+    /// R53 (mémoire de la fenêtre : 82,13 Mo à 10 000 éléments pour un budget de 80 Mo). Le coût fixe (~76 Mo) n'est pas ici, mais la part
+    /// qui grandit avec la liste l'est : une entrée qui grossit (un champ, une chaîne en double) fait monter les 10 000 éléments du budget.
+    /// Déterministe : une taille de structure et des capacités, aucun chronomètre ni lecture de la mémoire du processus.
+    #[test]
+    fn r53_dix_mille_entrees_restent_sous_le_budget_de_liste() {
+        // Taille de la structure mesurée à 200 octets (26/11/2026) : elle ne doit pas grossir sans décision
+        assert!(std::mem::size_of::<Entree>() <= 200, "Entree pèse {} octets : chaque champ ajouté coûte 10 000 fois sa taille", std::mem::size_of::<Entree>());
+        let total: usize = (0..10_000u64).map(|i| octets_entree(&entree_fichier(&format!("Rapport-trimestriel-{i:05}.pdf"), i * 1024, i, false))).sum();
+        // Mesuré : 3 280 000 octets (328 par entrée) avec ces noms de 29 caractères. Budget de la liste : 3,5 Mo pour 10 000 éléments, sur les 80 Mo
+        // du processus entier
+        eprintln!("R53 : Entree = {} octets, 10 000 entrées = {total} octets", std::mem::size_of::<Entree>());
+        assert!(total <= 3_670_016, "10 000 entrées pèsent {total} octets (budget 3 670 016 octets)");
+    }
+
+    /// R53 : une entrée n'emporte pas les propriétés lues en arrière-plan (`meta`) ni le dossier parent tant qu'on ne les a pas demandés
+    /// (une liste ordinaire n'en a pas besoin), et ses tampons n'ont pas de capacité en trop.
+    #[test]
+    fn r53_une_entree_neuve_ne_porte_ni_meta_ni_parent_ni_capacite_inutile() {
+        let e = entree_fichier("photo.jpg", 10, 1, false);
+        assert!(e.meta.is_none() && e.parent.is_none());
+        assert_eq!(e.nom.capacity(), e.nom.len(), "le nom ne garde pas de capacité inutilisée");
+        assert!(e.nom_w.capacity() <= e.nom_w.len() + 1, "le nom UTF-16 ne garde pas de capacité inutilisée");
+        assert_eq!(e.ext, "JPG");
+    }
+
+    #[test]
+    fn volume_avec_lettre_deja_liste_sinon_dossier_ou_sans_chemin() {
+        let v = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(montage_du_volume(&v(&["D:\\"])), Montage::DejaListe);
+        // Lettre et dossier : la lettre a déjà été listée, pas de doublon
+        assert_eq!(montage_du_volume(&v(&["C:\\mnt\\data\\", "E:\\"])), Montage::DejaListe);
+        assert_eq!(montage_du_volume(&v(&["C:\\mnt\\data\\"])), Montage::Dossier("C:\\mnt\\data\\".into()));
+        assert_eq!(montage_du_volume(&v(&[])), Montage::SansChemin);
+        assert!(!est_racine_lettre("C:\\mnt\\"));
+        assert!(est_racine_lettre("z:\\"));
+    }
+
+    #[test]
+    fn volume_sans_chemin_trop_petit_ou_illisible_est_cache() {
+        assert!(!volume_sans_chemin_a_montrer(true, 260 << 20), "partition EFI");
+        assert!(!volume_sans_chemin_a_montrer(true, 1 << 30), "partition de récupération");
+        assert!(!volume_sans_chemin_a_montrer(false, 500 << 30));
+        assert!(volume_sans_chemin_a_montrer(true, 100 << 30));
+    }
+
+    #[test]
+    fn disques_lus_sans_doublon_de_racine() {
+        let d = lire_disques();
+        assert!(!d.is_empty());
+        let mut racines: Vec<String> = d.iter().filter_map(|e| if let Genre::Disque { racine, .. } = &e.genre { Some(racine.to_lowercase()) } else { None }).collect();
+        let n = racines.len();
+        racines.sort();
+        racines.dedup();
+        assert_eq!(racines.len(), n);
+    }
 
     #[test]
     fn casse_phrase_ne_touche_que_les_noms_systeme_en_capitales() {
@@ -1208,6 +1635,35 @@ mod tests {
 
     fn passe(filtre: &str, e: &Entree) -> bool {
         analyser_filtre(filtre).accepte(e, crate::systeme::filetime(2026, 11, 8, 12, 0))
+    }
+
+    /// N2 : la recherche en sous-dossiers comprend la phrase ; le filtre en direct reste littéral
+    #[test]
+    fn phrase_en_langage_simple() {
+        let d = std::env::temp_dir().join(format!("sf-phrase-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("petit.pdf"), b"x").unwrap();
+        std::fs::write(d.join("notes.txt"), b"x").unwrap();
+        let noms: Vec<String> = rechercher(d.to_str().unwrap(), "petit pdf de la semaine", false).iter().map(|e| e.nom.to_string()).collect();
+        assert_eq!(noms, ["petit.pdf"]);
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(analyser_filtre("gros pdf avant 2024").criteres, []);
+    }
+
+    #[test]
+    fn la_phrase_s_ajoute_a_la_recherche_par_nom() {
+        let d = std::env::temp_dir().join(format!("sf-union-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("Photos 2024")).unwrap();
+        // 15/03/2024 et 15/06/2023, midi ou minuit UTC : loin d'un changement d'année quel que soit le fuseau
+        let (mars, juin) = (1_710_460_800, 1_686_787_200);
+        for (nom, secondes) in [("img.jpg", mars), ("releve mars 2024.pdf", juin), ("vieux.jpg", juin)] {
+            let f = std::fs::File::create(d.join(nom)).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secondes)).unwrap();
+        }
+        let noms = |motif: &str| rechercher(d.to_str().unwrap(), motif, false).iter().map(|e| e.nom.to_string()).collect::<Vec<_>>();
+        assert_eq!(noms("photos 2024"), ["Photos 2024", "img.jpg"]);
+        assert_eq!(noms("mars 2024"), ["releve mars 2024.pdf", "img.jpg"]);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -1273,6 +1729,17 @@ mod tests {
     }
 
     #[test]
+    fn pliage_nfd_et_ligatures() {
+        assert_eq!(normaliser("e\u{301}cole"), "ecole");
+        assert_eq!(normaliser("\u{c9}COLE"), "ecole");
+        assert_eq!(normaliser("Œuvre"), "oeuvre");
+        assert_eq!(normaliser("Æsir ß Łódź Øl"), "aesir ss lodź ol");
+        assert_eq!(analyser_filtre("ecole oeuvre").mots, ["ecole", "oeuvre"]);
+        assert_eq!(plages_correspondance("e\u{301}cole", "ecole"), [(0, 6)]);
+        assert_eq!(plages_correspondance("Œuvre", "oeuvre"), [(0, 5)]);
+    }
+
+    #[test]
     fn plages_de_surlignage() {
         // Un mot partout où il est, accents et casse ignorés (positions en lettres)
         assert_eq!(plages_correspondance("Café café", "CAFE"), [(0, 4), (5, 9)]);
@@ -1298,6 +1765,37 @@ mod tests {
     }
 
     #[test]
+    fn les_sections_de_nom_separent_les_autres_alphabets() {
+        let s = |nom: &str| section(&fichier(nom, None), Regroupement::Nom, "");
+        assert_eq!(s("été.txt").1, "E");
+        assert_eq!(s("7z.exe").1, "0-9");
+        assert_eq!(s("Ωmega.txt").1, "Ω");
+        assert_eq!(s("привет.txt").1, "П");
+        assert_ne!(s("Ωmega.txt"), s("привет.txt"));
+        // Les autres alphabets passent après Z et « # » (aucun caractère alphanumérique) reste le dernier
+        assert!(s("zèbre.txt") < s("Ωmega.txt") && s("Ωmega.txt") < s("---"));
+        assert_eq!(s("---").1, "#");
+    }
+
+    #[test]
+    fn le_tri_decroissant_garde_le_depart_par_nom_croissant() {
+        // Même taille : seul le nom les sépare, et il doit rester croissant dans les deux sens (QFN8-j)
+        let mut petit = fichier("a.txt", None);
+        petit.taille = 1;
+        let mut gros_b = fichier("b.txt", None);
+        gros_b.taille = 9;
+        let mut gros_c = fichier("c.txt", None);
+        gros_c.taille = 9;
+        let mut v = vec![petit, gros_c, gros_b];
+        trier(&mut v, Colonne::Taille, false, false);
+        let noms: Vec<&str> = v.iter().map(|e| e.nom.as_str()).collect();
+        assert_eq!(noms, ["b.txt", "c.txt", "a.txt"]);
+        trier(&mut v, Colonne::Taille, true, false);
+        let noms: Vec<&str> = v.iter().map(|e| e.nom.as_str()).collect();
+        assert_eq!(noms, ["a.txt", "b.txt", "c.txt"]);
+    }
+
+    #[test]
     fn adresses_spacefiles_et_alias() {
         for p in ["spacefiles", "nothingexplorer"] {
             let (e, nom) = emplacement_depuis_url(&format!("{p}://open?path=C%3A%5CUsers%5Cutilisateur")).unwrap();
@@ -1305,12 +1803,22 @@ mod tests {
             assert_eq!(nom, None);
             assert_eq!(emplacement_depuis_url(&format!("{}:search?q=ext%3Apdf+facture", p.to_uppercase())).unwrap().0, Emplacement::Globale { motif: "ext:pdf facture".into() });
             assert_eq!(emplacement_depuis_url(&format!("{p}://group?name=Projet")).unwrap().0, Emplacement::Groupe("Projet".into()));
+            assert_eq!(emplacement_depuis_url(&format!("{p}://espace")).unwrap().0, Emplacement::Espace);
             assert!(emplacement_depuis_url(&format!("{p}://delete?path=C%3A%5C")).is_none());
             assert!(emplacement_depuis_url(&format!("{p}://open")).is_none());
             assert_eq!(emplacement_depuis_url(&format!(r"{p}://C:\Users\utilisateur")).unwrap().0, Emplacement::dossier(r"C:\Users\utilisateur"));
         }
         assert!(emplacement_depuis_url("spacefile://open?path=C%3A%5C").is_none());
         assert!(emplacement_depuis_url("https://exemple.org").is_none());
+    }
+
+    /// La section se lit « SANTÉ DU PC » dans l'onglet et le fil d'Ariane ; son adresse, elle, ne change pas
+    #[test]
+    fn la_section_sante_du_pc_dans_l_onglet_et_le_fil() {
+        assert_eq!(Emplacement::Espace.titre(), "SANTÉ DU PC");
+        assert_eq!(Emplacement::Espace.segments(), vec![("SANTÉ DU PC".to_string(), Emplacement::Espace)]);
+        assert_eq!(crate::espace::NOM.to_uppercase(), crate::espace::NOM_CAPITALES);
+        assert_eq!(emplacement_depuis_url("spacefiles://espace").unwrap().0, Emplacement::Espace);
     }
 
     #[test]
@@ -1358,9 +1866,9 @@ mod tests {
     fn quarantaine() {
         let sec = |e: &Entree| section_origine(e).1;
         assert_eq!(sec(&fichier("a", None)), "ANALYSE EN COURS");
-        assert_eq!(sec(&fichier("a", Some(Meta { origine: "exemple.org".into(), signature: "NON SIGNE".into(), ..Meta::default() }))), "VENU D'INTERNET");
-        assert_eq!(sec(&fichier("a.exe", Some(Meta { signature: "NON SIGNE".into(), ..Meta::default() }))), "PROGRAMMES A VERIFIER");
-        assert_eq!(sec(&fichier("a.exe", Some(Meta { signature: "NON VERIFIE".into(), ..Meta::default() }))), "PROGRAMMES A VERIFIER");
+        assert_eq!(sec(&fichier("a", Some(Meta { origine: "exemple.org".into(), signature: "NON SIGNÉ".into(), ..Meta::default() }))), "VENU D'INTERNET");
+        assert_eq!(sec(&fichier("a.exe", Some(Meta { signature: "NON SIGNÉ".into(), ..Meta::default() }))), "PROGRAMMES À VÉRIFIER");
+        assert_eq!(sec(&fichier("a.exe", Some(Meta { signature: "NON VÉRIFIÉ".into(), ..Meta::default() }))), "PROGRAMMES À VÉRIFIER");
         assert_eq!(sec(&fichier("a.exe", Some(Meta { signature: "EDITEUR".into(), ..Meta::default() }))), "LE RESTE");
         assert_eq!(sec(&fichier("a.txt", Some(Meta::default()))), "LE RESTE");
         assert_eq!(Regroupement::depuis('O'), Regroupement::Origine);
@@ -1370,13 +1878,13 @@ mod tests {
 /// propre texte : « ERREUR 53 » ne disait rien à l'utilisateur (audit du 14/11).
 pub(crate) fn message_code_liste(code: u32) -> String {
     match code {
-        5 => "ACCES REFUSE".into(),
+        5 => "ACCÈS REFUSÉ".into(),
         2 | 3 => "DOSSIER INTROUVABLE".into(),
-        21 => "LECTEUR NON PRET".into(),
-        53 => "SERVEUR INTROUVABLE SUR LE RESEAU".into(),
+        21 => "LECTEUR NON PRÊT".into(),
+        53 => "SERVEUR INTROUVABLE SUR LE RÉSEAU".into(),
         67 => "PARTAGE INTROUVABLE SUR LE SERVEUR".into(),
-        64 | 59 | 121 | 1231 => "RESEAU INDISPONIBLE".into(),
-        86 | 1219 | 1326 => "IDENTIFIANTS REFUSES PAR LE SERVEUR".into(),
+        64 | 59 | 121 | 1231 => "RÉSEAU INDISPONIBLE".into(),
+        86 | 1219 | 1326 => "IDENTIFIANTS REFUSÉS PAR LE SERVEUR".into(),
         n => format!("ERREUR {n}"),
     }
 }
@@ -1387,14 +1895,14 @@ mod tests_message_code {
 
     #[test]
     fn les_codes_reseau_ont_un_texte_clair() {
-        assert_eq!(message_code_liste(53), "SERVEUR INTROUVABLE SUR LE RESEAU");
+        assert_eq!(message_code_liste(53), "SERVEUR INTROUVABLE SUR LE RÉSEAU");
         assert_eq!(message_code_liste(67), "PARTAGE INTROUVABLE SUR LE SERVEUR");
-        assert_eq!(message_code_liste(1326), "IDENTIFIANTS REFUSES PAR LE SERVEUR");
+        assert_eq!(message_code_liste(1326), "IDENTIFIANTS REFUSÉS PAR LE SERVEUR");
     }
 
     #[test]
     fn les_codes_locaux_gardent_leur_texte_et_l_inconnu_garde_son_numero() {
-        assert_eq!(message_code_liste(5), "ACCES REFUSE");
+        assert_eq!(message_code_liste(5), "ACCÈS REFUSÉ");
         assert_eq!(message_code_liste(3), "DOSSIER INTROUVABLE");
         assert_eq!(message_code_liste(9999), "ERREUR 9999");
     }

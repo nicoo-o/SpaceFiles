@@ -12,8 +12,17 @@ const DELAI: Duration = Duration::from_secs(20);
 /// Code de sortie que `GetExitCodeProcess` rend tant que le processus tourne (STILL_ACTIVE)
 const EN_COURS: u32 = 259;
 
+/// cmd.exe nu : depuis T12, `Shell::Cmd.ligne_de_commande()` ajoute `/k prompt …`, et un `/c …` mis derrière deviendrait
+/// une partie du texte de l'invite au lieu d'une commande. Ces tests visent la session ConPTY, pas l'invite.
 fn cmd() -> String {
-    Shell::Cmd.ligne_de_commande()
+    let racine = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+    format!("\"{racine}\\System32\\cmd.exe\"")
+}
+
+#[test]
+fn l_invite_de_cmd_pose_les_marques_des_blocs() {
+    let ligne = Shell::Cmd.ligne_de_commande();
+    assert!(ligne.contains("/k prompt") && ligne.contains("]133;A") && ligne.contains("]133;B"), "{ligne}");
 }
 
 fn sans_notification() -> Arc<dyn Fn() + Send + Sync> {
@@ -89,6 +98,17 @@ fn le_clavier_atteint_le_shell_et_la_reponse_revient() {
         "réponse absente : {:?}",
         vt.texte_ecran()
     );
+}
+
+#[test]
+fn une_file_d_ecriture_pleine_refuse_l_envoi_en_entier() {
+    let mut s = Session::lancer(&cmd(), None, 100, 30, sans_notification()).expect("lancement");
+    s.limiter_file_ecriture(16);
+    // Plus gros que le plafond : refusé d'un bloc, rien ne part (jamais un collage coupé en deux)
+    assert!(!s.ecrire(&[b'x'; 64]), "un envoi au-delà du plafond doit être refusé");
+    // La réservation du refus est rendue : un petit envoi passe ensuite
+    assert!(s.ecrire(b"\r"), "un petit envoi doit passer après un refus");
+    assert!(s.ecrire(b""), "un envoi vide est toujours accepté");
 }
 
 #[test]
@@ -257,10 +277,22 @@ fn ouvrir_et_fermer_vingt_sessions_ne_fuit_ni_handle_ni_fil() {
     };
     // Une ronde d'échauffement : les caches du système (conhost, bibliothèques) prennent quelques handles une fois pour toutes
     let _ = ronde();
-    let avant = handles_ouverts();
-    let apres = ronde();
-    eprintln!("handles : {avant} avant, {apres} après vingt sessions de plus");
-    assert!(apres <= avant + 3, "fuite probable : {avant} handles avant, {apres} après vingt sessions");
+    // Cause de l'instabilité (QP4-b, 1 échec sur 5 exécutions : 862 avant, 892 après) : `GetProcessHandleCount` compte les handles de TOUT le
+    // processus, donc ceux que les autres tests, lancés en parallèle hors de `VERROU_HANDLES` (fichiers, tubes, sessions), ouvrent pendant la
+    // ronde. Une vraie fuite, elle, s'ajoute à CHAQUE ronde (au moins un handle par session, vingt par ronde) : on garde donc le meilleur des
+    // écarts de quelques rondes, que le bruit passager d'un autre test ne peut pas gonfler à chaque fois.
+    let mut ecarts = Vec::new();
+    for _ in 0..5 {
+        let avant = handles_ouverts();
+        let apres = ronde();
+        ecarts.push(apres as i64 - avant as i64);
+        if apres <= avant + 3 {
+            break;
+        }
+    }
+    let meilleur = ecarts.iter().copied().min().unwrap_or(0);
+    eprintln!("handles : écarts par ronde de vingt sessions : {ecarts:?}");
+    assert!(meilleur <= 3, "fuite probable : écarts de handles {ecarts:?} après chaque ronde de vingt sessions");
 }
 
 fn handles_ouverts() -> u32 {

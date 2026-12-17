@@ -41,6 +41,10 @@ pub(crate) fn destinataire_souris(palette_ouverte: bool, tiroir_ouvert: bool, da
 
 /// Destinataire de la souris au point (x, y) en DIP de la fenêtre
 pub(crate) fn destinataire(f: &Fenetre, x: f32, y: f32) -> DestSouris {
+    // Carte de conversion, modale : rien ne traverse (clic droit, double-clic, milieu, survol), comme sur le tiroir
+    if f.carte_conv.is_some() || f.visite.is_some() {
+        return DestSouris::Tiroir;
+    }
     let dans_tiroir = f.historique && f.rendu.zones_historique.borrow().cible(x, y) != rendu::CibleHistorique::Dehors;
     destinataire_souris(f.palette.is_some(), f.historique, dans_tiroir)
 }
@@ -170,9 +174,9 @@ pub(crate) unsafe fn cible_sous(hwnd: HWND, f: &Fenetre, px: i32, py: i32) -> Ci
         }
     }
     // Double panneau : coordonnées du panneau qui a le focus ; l'autre panneau n'est qu'une cible de clic
-    let l = largeur_panneau(ll, f.second.is_some());
+    let l = largeur_panneau(ll, f.double_panneau_affiche());
     let mut x = x;
-    if f.second.is_some() {
+    if f.double_panneau_affiche() {
         let a_droite = x >= l;
         if a_droite != f.focus_droite {
             return Cible::AutrePanneau;
@@ -186,7 +190,7 @@ pub(crate) unsafe fn cible_sous(hwnd: HWND, f: &Fenetre, px: i32, py: i32) -> Ci
             return quoi;
         }
     }
-    if app.emplacement != Emplacement::Reglages && dedans(&zone_terminal(l), x, y) {
+    if app.emplacement != Emplacement::Reglages && crate::profil::terminal_permis(crate::profil::actuel()) && dedans(&zone_terminal(l), x, y) {
         return Cible::Terminal;
     }
     for (k, r) in app.zones.densite.iter().enumerate() {
@@ -278,9 +282,9 @@ pub(crate) unsafe fn invalider_reflet(hwnd: HWND, f: &Fenetre) {
 pub(crate) unsafe fn point_panneau(hwnd: HWND, f: &Fenetre, px: i32, py: i32) -> (f32, f32, f32) {
     let (lp, _) = taille_client(hwnd);
     let ll = largeur_liste(f.dip(lp as i32), f.apercu_visible);
-    let l = largeur_panneau(ll, f.second.is_some());
+    let l = largeur_panneau(ll, f.double_panneau_affiche());
     let mut x = f.dip(px);
-    if f.second.is_some() && f.focus_droite {
+    if f.double_panneau_affiche() && f.focus_droite {
         x -= l - largeur_volet();
     }
     (x, f.dip(py), l)
@@ -325,8 +329,21 @@ pub(crate) fn cible_espace(f: &Fenetre, l: f32, h: f32, x: f32, y: f32) -> Cible
             return Cible::EspaceVue(k);
         }
     }
+    if e.page == espace::PAGE_VUE {
+        // Les tuiles de la Vue d'ensemble partagent la cible des lignes de NETTOYAGE
+        return rendu::vue_tuile_sous(l, h, x, y).map_or(Cible::Rien, Cible::NettoyageLigne);
+    }
     if e.page == espace::PAGE_NETTOYAGE {
         return cible_nettoyage(e, l, h, x, y);
+    }
+    if e.page == espace::PAGE_AUTOMATIQUE {
+        return cible_auto(e, l, h, x, y);
+    }
+    if e.page == espace::PAGE_PROGRAMMES {
+        return cible_programmes(e, l, h, x, y);
+    }
+    if e.page == espace::PAGE_DEMARRAGE || e.page == espace::PAGE_MEMOIRE || e.page == espace::PAGE_OUTILS {
+        return cible_liste(e, l, h, x, y);
     }
     if e.page != espace::PAGE_ANALYSE || x < page::gauche() - 8.0 || x > page::droite(l) + 8.0 || y >= h - statut_h() {
         return Cible::Rien;
@@ -368,6 +385,78 @@ pub(crate) fn cible_nettoyage(e: &espace::Etat, l: f32, h: f32, x: f32, y: f32) 
             }
         })
         .unwrap_or(Cible::Rien)
+}
+
+/// Élément de la page AUTOMATIQUE sous ce point : bouton (APERÇU de chaque règle, geste du bas, confirmation), case ou ligne.
+/// Les boutons viennent de `rendu::auto_boutons`, les lignes de `rendu::net_plage` : le dessin et la souris lisent les mêmes.
+pub(crate) fn cible_auto(e: &espace::Etat, l: f32, h: f32, x: f32, y: f32) -> Cible {
+    let a = &e.auto;
+    if let Some((k, _)) = rendu::auto_boutons(a, l, h).into_iter().find(|(_, r)| dedans(r, x, y)) {
+        return Cible::NettoyageBouton(k);
+    }
+    // Ni la confirmation, ni le calcul, ni le travail n'ont de ligne à viser
+    let (liste, caches) = match a.etape {
+        espace::automatique::Etape::Regles => (&a.vue, false),
+        espace::automatique::Etape::Apercu if !a.calcul => (&a.liste, a.regle == espace::regles::Regle::Caches),
+        espace::automatique::Etape::Journal => (&a.liste, true),
+        _ => return Cible::Rien,
+    };
+    let (debut, fin) = rendu::net_plage(a.nb_lignes(), liste.focus, liste.debut, h);
+    (debut..fin)
+        .find_map(|k| {
+            let rang = k - debut;
+            if !caches && dedans(&rendu::net_zone_case(rang), x, y) {
+                Some(Cible::NettoyageCase(k))
+            } else if dedans(&rendu::net_rect_ligne(l, rang), x, y) {
+                Some(Cible::NettoyageLigne(k))
+            } else {
+                None
+            }
+        })
+        .unwrap_or(Cible::Rien)
+}
+
+/// Élément de la page PROGRAMMES sous ce point : bouton du bas ou ligne. Mêmes cibles et même géométrie que NETTOYAGE
+/// (`rendu::net_*`), sans case à cocher ; `commandes::cliquer_nettoyage` aiguille selon la page.
+pub(crate) fn cible_programmes(e: &espace::Etat, l: f32, h: f32, x: f32, y: f32) -> Cible {
+    let boutons: &[usize] = match &e.prog_etape {
+        espace::EtapeProg::Liste if e.prog.as_ref().is_some_and(|v| !v.is_empty()) => &[espace::NET_SUPPRIMER],
+        espace::EtapeProg::Confirmation(_) => &[espace::NET_CONFIRMER, espace::NET_ANNULER],
+        _ => &[],
+    };
+    if let Some(&k) = boutons.iter().find(|&&k| dedans(&rendu::net_bouton(l, h, k), x, y)) {
+        return Cible::NettoyageBouton(k);
+    }
+    let (espace::EtapeProg::Liste, Some(v)) = (&e.prog_etape, e.prog.as_ref()) else { return Cible::Rien };
+    let (debut, fin) = rendu::net_plage(v.len(), e.prog_focus, e.prog_debut, h);
+    (debut..fin).find(|&k| dedans(&rendu::net_rect_ligne(l, k - debut), x, y)).map_or(Cible::Rien, Cible::NettoyageLigne)
+}
+
+/// Élément de DÉMARRAGE ou de MÉMOIRE sous ce point : bouton du bas ou ligne (mêmes cibles que NETTOYAGE)
+pub(crate) fn cible_liste(e: &espace::Etat, l: f32, h: f32, x: f32, y: f32) -> Cible {
+    let (n, vue) = if e.page == espace::PAGE_DEMARRAGE {
+        (e.dem.as_ref().map_or(0, |v| v.len()), &e.dem_vue)
+    } else if e.page == espace::PAGE_OUTILS {
+        (espace::outils::OUTILS.len(), &e.out_vue)
+    } else {
+        (e.mem.as_ref().map_or(0, |v| v.len()), &e.mem_vue)
+    };
+    let confirmation = (e.page == espace::PAGE_MEMOIRE && e.mem_confirm.is_some()) || (e.page == espace::PAGE_OUTILS && e.out_confirm.is_some());
+    let boutons: &[usize] = if confirmation {
+        &[espace::NET_CONFIRMER, espace::NET_ANNULER]
+    } else if n > 0 {
+        &[espace::NET_SUPPRIMER]
+    } else {
+        &[]
+    };
+    if let Some(&k) = boutons.iter().find(|&&k| dedans(&rendu::net_bouton(l, h, k), x, y)) {
+        return Cible::NettoyageBouton(k);
+    }
+    if confirmation {
+        return Cible::Rien;
+    }
+    let (debut, fin) = rendu::net_plage(n, vue.focus, vue.debut, h);
+    (debut..fin).find(|&k| dedans(&rendu::net_rect_ligne(l, k - debut), x, y)).map_or(Cible::Rien, Cible::NettoyageLigne)
 }
 
 /// Segment visé dans la carte `k` (point en DIP de la fenêtre), pour un réglage à contrôle segmenté
@@ -434,6 +523,14 @@ pub(crate) unsafe fn depot_zone_ecran(hwnd: HWND, p: POINT) -> Option<(&'static 
 }
 
 pub(crate) unsafe fn depot_destination(hwnd: HWND, p: POINT) -> Option<String> {
+    // T9 : déposer des fichiers sur le panneau terminal écrit leurs chemins cités sur la ligne de commande
+    if let Some(f) = etat_de(hwnd) {
+        let mut c = p;
+        let _ = ScreenToClient(hwnd, &mut c);
+        if f.terminal_affiche() && cible_sous(hwnd, f, c.x, c.y) == Cible::TerminalPanneau {
+            return Some(DEPOT_TERMINAL.to_string());
+        }
+    }
     let (f, zone) = depot_zone_ecran(hwnd, p)?;
     if zone == Cible::AutrePanneau {
         return f.second.as_ref().and_then(|o| o.dossier().map(str::to_string));
@@ -455,7 +552,8 @@ pub(crate) unsafe fn depot_survol(hwnd: HWND, p: Option<POINT>) {
                 Cible::Ligne(_) | Cible::Favori(_) | Cible::Epingle(_) | Cible::Disque(_) | Cible::Segment(_) | Cible::Onglet(_) | Cible::Nuage(_) | Cible::Serveur(_) | Cible::Arbre(_)
                     if delai > 0 =>
                 {
-                    SetTimer(hwnd, MINUTERIE_RESSORT, delai, None);
+                    // Échec (journalisé) : le dossier survolé ne s'ouvre pas tout seul, le survol lui-même reste correct
+                    minuteries::armer_minuterie(hwnd, MINUTERIE_RESSORT, delai);
                 }
                 _ => {
                     let _ = KillTimer(hwnd, MINUTERIE_RESSORT);
@@ -469,7 +567,28 @@ pub(crate) unsafe fn depot_survol(hwnd: HWND, p: Option<POINT>) {
 /// Destination de dépôt qui n'est pas un dossier : un groupe du volet (préfixe impossible dans un chemin)
 pub(crate) const DEPOT_GROUPE: &str = "\u{1}GROUPE:";
 
+/// Destination de dépôt : le panneau terminal (rien ne bouge sur le disque : les chemins arrivent sur la ligne de commande)
+pub(crate) const DEPOT_TERMINAL: &str = "\u{1}TERMINAL";
+
+/// T9 : les fichiers déposés sur le terminal deviennent du texte cité à l'endroit du curseur de la ligne
+unsafe fn deposer_sur_terminal(hwnd: HWND, f: &mut Fenetre, sources: &[String]) {
+    f.charger_historique_terminal();
+    if let Some(p) = f.terminaux.get_mut(f.terminal_actif).map(|b| &mut **b) {
+        p.inserer_chemins(sources, &f.historique_terminal);
+        p.effacer_selection();
+    }
+    f.app.depot = Cible::Rien;
+    sons::jouer(sons::Son::Tic);
+    let _ = InvalidateRect(hwnd, None, false);
+}
+
 pub(crate) unsafe fn depot_deposer(hwnd: HWND, sources: Vec<String>, dest: String, deplacer: bool) {
+    if dest == DEPOT_TERMINAL {
+        if let Some(f) = etat_de(hwnd) {
+            deposer_sur_terminal(hwnd, f, &sources);
+        }
+        return;
+    }
     if let (Some(f), Some(nom)) = (etat_de(hwnd), dest.strip_prefix(DEPOT_GROUPE)) {
         let n = groupes::ajouter(nom, &sources);
         f.app.depot = Cible::Rien;
@@ -486,7 +605,7 @@ pub(crate) unsafe fn depot_deposer(hwnd: HWND, sources: Vec<String>, dest: Strin
 
 /// Dépôt avec le bouton droit : menu « copier ici / déplacer ici / raccourcis ici » au point de dépôt
 pub(crate) unsafe fn depot_menu(hwnd: HWND, sources: Vec<String>, dest: String, p: POINT) {
-    if dest.starts_with(DEPOT_GROUPE) {
+    if dest.starts_with(DEPOT_GROUPE) || dest == DEPOT_TERMINAL {
         return depot_deposer(hwnd, sources, dest, false);
     }
     let Some(f) = etat_de(hwnd) else { return };
@@ -497,7 +616,7 @@ pub(crate) unsafe fn depot_menu(hwnd: HWND, sources: Vec<String>, dest: String, 
     let quoi = if n > 1 { format!("{n} ÉLÉMENTS") } else { String::new() };
     let choix = vec![
         A(format!("COPIER {quoi} ICI").replace("  ", " "), Autre::DeposerIci(0)),
-        A(format!("DEPLACER {quoi} ICI").replace("  ", " "), Autre::DeposerIci(1)),
+        A(format!("DÉPLACER {quoi} ICI").replace("  ", " "), Autre::DeposerIci(1)),
         A(if n > 1 { "CRÉER DES RACCOURCIS ICI".into() } else { "CRÉER UN RACCOURCI ICI".into() }, Autre::DeposerIci(2)),
         S,
         A("ANNULER".into(), Autre::DeposerIci(3)),
@@ -508,7 +627,7 @@ pub(crate) unsafe fn depot_menu(hwnd: HWND, sources: Vec<String>, dest: String, 
     let _ = SetForegroundWindow(hwnd);
     let (x, y) = (f.dip(c.x), f.dip(c.y));
     ouvrir_menu(hwnd, f, choix, x, y);
-    f.app.annoncer(format!("DEPOSER DANS {nom} : CHOISISSEZ"), false);
+    f.app.annoncer(format!("DÉPOSER DANS {nom} : CHOISISSEZ"), false);
     let _ = InvalidateRect(hwnd, None, false);
 }
 
@@ -551,6 +670,51 @@ mod tests {
             .collect();
         e.recevoir_nettoyage(cats);
         e
+    }
+
+    #[test]
+    fn la_souris_vise_les_boutons_cases_et_lignes_de_la_page_automatique_la_ou_le_dessin_les_pose() {
+        let (l, h) = (1000.0f32, 700.0f32);
+        let milieu = |r: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F| ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+        let mut e = espace::Etat::nouveau();
+        e.page = espace::PAGE_AUTOMATIQUE;
+        for rang in 0..4 {
+            let (x, y) = milieu(rendu::auto_bouton_apercu(l, rang));
+            assert_eq!(cible_auto(&e, l, h, x, y), Cible::NettoyageBouton(espace::automatique::BOUTON_APERCU + rang));
+            let (x, y) = milieu(rendu::net_zone_case(rang));
+            assert_eq!(cible_auto(&e, l, h, x, y), Cible::NettoyageCase(rang));
+            let r = rendu::net_rect_ligne(l, rang);
+            assert_eq!(cible_auto(&e, l, h, r.left + 120.0, (r.top + r.bottom) / 2.0), Cible::NettoyageLigne(rang));
+        }
+        // Aperçu calculé : le geste « TOUT METTRE À LA CORBEILLE » remplace les boutons APERÇU
+        e.auto.etape = espace::automatique::Etape::Apercu;
+        e.auto.apercu = Some(espace::regles::Apercu::default());
+        let (x, y) = milieu(rendu::auto_bouton_principal(l, h));
+        assert_eq!(cible_auto(&e, l, h, x, y), Cible::NettoyageBouton(espace::NET_SUPPRIMER));
+        // Pendant le calcul et la mise à la Corbeille : rien à viser
+        e.auto.calcul = true;
+        assert_eq!(cible_auto(&e, l, h, x, y), Cible::Rien);
+        e.auto.calcul = false;
+        e.auto.etape = espace::automatique::Etape::Travail;
+        assert_eq!(cible_auto(&e, l, h, x, y), Cible::Rien);
+        // Confirmation : CONFIRMER et ANNULER seulement
+        e.auto.etape = espace::automatique::Etape::Confirmation;
+        let (x, y) = milieu(rendu::net_bouton(l, h, espace::NET_CONFIRMER));
+        assert_eq!(cible_auto(&e, l, h, x, y), Cible::NettoyageBouton(espace::NET_CONFIRMER));
+        // Aux règles, « TOUT NETTOYER » est un bouton du bas ; les lignes de déclencheurs (4 à 7) n'ont ni APERÇU ni bouton
+        e.auto.etape = espace::automatique::Etape::Regles;
+        let (x, y) = milieu(rendu::auto_bouton_principal(l, h));
+        assert_eq!(cible_auto(&e, l, h, x, y), Cible::NettoyageBouton(espace::NET_SUPPRIMER));
+        let (x, y) = milieu(rendu::auto_bouton_apercu(l, 4));
+        assert_eq!(cible_auto(&e, l, h, x, y), Cible::NettoyageLigne(4), "pas de bouton APERÇU sur une ligne de déclencheur");
+        // Écran de « Tout nettoyer » : CONFIRMER et ANNULER ; le journal : des lignes sans case
+        e.auto.etape = espace::automatique::Etape::Tout;
+        let (x, y) = milieu(rendu::net_bouton(l, h, espace::NET_ANNULER));
+        assert_eq!(cible_auto(&e, l, h, x, y), Cible::NettoyageBouton(espace::NET_ANNULER));
+        e.auto.etape = espace::automatique::Etape::Journal;
+        e.auto.journal = vec![espace::declencheurs::LigneJournal { quand: String::new(), regle: espace::regles::Regle::Caches, declencheur: espace::regles::Declencheur::Seuil, detail: String::new() }];
+        let (x, y) = milieu(rendu::net_zone_case(0));
+        assert_eq!(cible_auto(&e, l, h, x, y), Cible::NettoyageLigne(0), "le journal n'a pas de case à cocher");
     }
 
     #[test]

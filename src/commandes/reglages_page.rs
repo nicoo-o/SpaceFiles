@@ -121,7 +121,7 @@ pub(crate) unsafe fn activer_reglage(hwnd: HWND, f: &mut Fenetre, k: usize, sens
         // Page Raccourcis : la ligne attend la nouvelle touche (voir `capturer_touche`)
         Element::Raccourci(i) => {
             f.page.capture = Some(i);
-            f.app.annoncer("APPUYEZ SUR LA NOUVELLE TOUCHE · ECHAP ANNULE · SUPPR RETABLIT L'ORIGINE", false);
+            f.app.annoncer("APPUYEZ SUR LA NOUVELLE TOUCHE · ÉCHAP ANNULÉ · SUPPR RÉTABLIT L'ORIGINE", false);
             return;
         }
         // Réglages à contrôle segmenté : Entrée / Espace passe au segment suivant (en boucle), les flèches vont au voisin
@@ -173,16 +173,21 @@ pub(crate) unsafe fn activer_reglage(hwnd: HWND, f: &mut Fenetre, k: usize, sens
         }
         Element::Reconstruire => {
             index::reconstruire();
-            annonce = Some("RECONSTRUCTION DE L'INDEX EN ARRIERE-PLAN".into());
+            annonce = Some("RECONSTRUCTION DE L'INDEX EN ARRIÈRE-PLAN".into());
         }
         Element::RetenirRecents => reglages::modifier(|r| r.retenir_recents = !r.retenir_recents),
         Element::EffacerRecents => {
             reglages::modifier(|r| r.recents.clear());
-            annonce = Some("DOSSIERS RECENTS OUBLIES".into());
+            annonce = Some("DOSSIERS RÉCENTS OUBLIES".into());
+        }
+        Element::MemoriserFrequents => reglages::modifier(|r| r.memoriser_frequents = !r.memoriser_frequents),
+        Element::EffacerFrequents => {
+            reglages::modifier(|r| r.frequents.clear());
+            annonce = Some("HISTORIQUE DES FRÉQUENTS EFFACÉ".into());
         }
         Element::EffacerIndex => {
             index::effacer();
-            annonce = Some("INDEX DE RECHERCHE SUPPRIME".into());
+            annonce = Some("INDEX DE RECHERCHE SUPPRIMÉ".into());
         }
         Element::Detecte(i) => {
             if let Some(emp) = f.detectes.get(i).map(|l| l.emplacement.clone()) {
@@ -219,13 +224,17 @@ pub(crate) unsafe fn activer_reglage(hwnd: HWND, f: &mut Fenetre, k: usize, sens
         Element::TelechargementsNavigateur => reglages::modifier(|r| r.telechargements_navigateur = !r.telechargements_navigateur),
         Element::RangerAuto => reglages::modifier(|r| r.ranger_auto = !r.ranger_auto),
         Element::CopieVerifiee => reglages::modifier(|r| r.copie_verifiee = !r.copie_verifiee),
+        Element::HistoriqueEspace => {
+            reglages::modifier(|r| r.historique_espace = !r.historique_espace);
+            crate::raccourci::historique_change();
+        }
         Element::Regle(i) => {
             reglages::modifier(|r| {
                 if i < r.regles.len() {
                     r.regles.remove(i);
                 }
             });
-            annonce = Some("REGLE RETIREE".into());
+            annonce = Some("RÈGLE RETIRÉE".into());
         }
         Element::Ressort => reglages::modifier(|r| {
             let d = &reglages::DELAIS_RESSORT;
@@ -269,10 +278,10 @@ pub(crate) unsafe fn activer_reglage(hwnd: HWND, f: &mut Fenetre, k: usize, sens
             if f.win_e {
                 defaut::desactiver_win_e();
             } else if !defaut::activer_win_e() {
-                f.app.annoncer("CLE DE DEMARRAGE NON ECRITE", true);
+                f.app.annoncer("CLÉ DE DÉMARRAGE NON ÉCRITE", true);
             }
             f.win_e = defaut::win_e_actif();
-            annonce = Some(if f.win_e { "WIN+E OUVRE MAINTENANT SPACEFILES" } else { "WIN+E RENDU A WINDOWS, RESIDENT ARRETE" }.into());
+            annonce = Some(if f.win_e { "WIN+E OUVRE MAINTENANT SPACEFILES" } else { "WIN+E RENDU A WINDOWS, RÉSIDENT ARRÊTÉ" }.into());
         }
         Element::Fichier => {
             // Écrit le fichier s'il n'existe pas encore, puis l'ouvre dans l'éditeur de texte
@@ -289,7 +298,7 @@ pub(crate) unsafe fn activer_reglage(hwnd: HWND, f: &mut Fenetre, k: usize, sens
                     Err(e) => e,
                 })
             }
-            None => annonce = Some("EXPORT ANNULE".into()),
+            None => annonce = Some("EXPORT ANNULÉ".into()),
         },
         Element::Importer => match systeme::choisir(hwnd, false) {
             Some(c) => {
@@ -299,16 +308,18 @@ pub(crate) unsafe fn activer_reglage(hwnd: HWND, f: &mut Fenetre, k: usize, sens
                 annonce = Some(match reglages::importer(fichier).and_then(|()| crate::marquage::importer(&marques)) {
                     Ok(avec_marques) => {
                         f.rafraichir_lieux();
+                        crate::raccourci::historique_change();
                         if avec_marques { "RÉGLAGES ET MARQUES IMPORTÉS" } else { "RÉGLAGES IMPORTÉS (PAS DE FICHIER DE MARQUES À CÔTÉ)" }.into()
                     }
                     Err(e) => e,
                 })
             }
-            None => annonce = Some("IMPORT ANNULE".into()),
+            None => annonce = Some("IMPORT ANNULÉ".into()),
         },
         Element::Reinitialiser => {
             reglages::reinitialiser();
             f.rafraichir_lieux();
+            crate::raccourci::historique_change();
             annonce = Some("RÉGLAGES REMIS PAR DÉFAUT (STOCKAGES CONSERVÉS)".into());
         }
     }
@@ -362,17 +373,17 @@ pub(crate) unsafe fn capturer_touche(f: &mut Fenetre, vk: VIRTUAL_KEY, ctrl: boo
         Capture::Attendre => {}
         Capture::Abandonner => {
             f.page.capture = None;
-            f.app.annoncer("TOUCHE INCHANGEE", false);
+            f.app.annoncer("TOUCHE INCHANGÉE", false);
         }
         Capture::Retablir => {
             reglages::modifier(|r| r.raccourcis = palette::raccourcis_avec(&r.raccourcis, i, None));
             f.page.capture = None;
-            f.app.annoncer("TOUCHE D'ORIGINE RETABLIE", false);
+            f.app.annoncer("TOUCHE D'ORIGINE RÉTABLIE", false);
         }
         Capture::Invalide => f.app.annoncer("AJOUTEZ CTRL OU ALT, OU CHOISISSEZ UNE TOUCHE F", true),
         Capture::Occupee(autre) => {
             let combo = combinaison(vk, ctrl, alt, maj).unwrap_or_default();
-            f.app.annoncer(format!("{} EST DEJA A : {autre}", page::touche_lisible(&combo).to_uppercase()), true);
+            f.app.annoncer(format!("{} EST DÉJÀ À : {autre}", page::touche_lisible(&combo).to_uppercase()), true);
         }
         Capture::Enregistrer(combo) => {
             reglages::modifier(|r| r.raccourcis = palette::raccourcis_avec(&r.raccourcis, i, Some(&combo)));
@@ -509,7 +520,7 @@ pub(crate) fn retirer_stockage(f: &mut Fenetre, i: usize) {
         }
     }
     f.rafraichir_lieux();
-    f.app.annoncer(format!("{} RETIRE", s.nom.to_uppercase()), false);
+    f.app.annoncer(format!("{} RETIRÉ", s.nom.to_uppercase()), false);
     sons::jouer(sons::Son::Corbeille);
 }
 

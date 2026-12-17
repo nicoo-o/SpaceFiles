@@ -15,7 +15,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::espace::releve;
+
 pub const CLASSE: windows::core::PCWSTR = w!("SpaceFilesResident");
+const CLASSE_ESSAI: windows::core::PCWSTR = w!("SpaceFilesResidentEssai");
 const WM_OUVRIR: u32 = WM_APP + 20;
 /// « Supprimer l'index » demandé par une fenêtre : le résident efface son index en mémoire (WM_APP + 23 est pris par le service)
 const WM_EFFACER_INDEX: u32 = WM_APP + 24;
@@ -172,7 +175,37 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 crate::minuteries::armer_liberation(hwnd);
                 LRESULT(0)
             }
-            WM_TIMER if wparam.0 == crate::minuteries::MINUTERIE_LIBERATION => crate::minuteries::timer_liberation(hwnd),
+            WM_TIMER if wparam.0 == crate::minuteries::MINUTERIE_LIBERATION => {
+                let r = crate::minuteries::timer_liberation(hwnd);
+                // Index libéré après inactivité (ou jamais chargé) : les pages qu'il occupait ne resservent pas avant la
+                // prochaine recherche (une fois par rafale de requêtes au plus : la minuterie n'est armée que par une requête)
+                if crate::index::actuel().is_none() {
+                    alleger_memoire();
+                }
+                r
+            }
+            // Historique de l'espace libre : minuterie à usage unique, le fil court rend l'échéance suivante. Rien n'est
+            // mesuré ni lu ici : ce fil porte le crochet clavier
+            WM_TIMER if wparam.0 == crate::minuteries::MINUTERIE_HISTORIQUE => {
+                // `demander` réarme d'abord une échéance de repli d'une heure : jamais de minuterie perdue
+                releve::demander(hwnd);
+                LRESULT(0)
+            }
+            releve::WM_ECHEANCE => {
+                releve::regler_echeance(hwnd, wparam.0 as u32);
+                // Le relevé (une fois par heure au plus) vient de finir : ses pages ne resservent pas avant le suivant
+                alleger_memoire();
+                LRESULT(0)
+            }
+            releve::WM_REGLER => {
+                releve::demander(hwnd);
+                LRESULT(0)
+            }
+            // Retour de veille : un relevé s'il est dû (celui d'une heure manquée reste un trou)
+            WM_POWERBROADCAST if matches!(wparam.0 as u32, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) => {
+                releve::demander(hwnd);
+                LRESULT(1)
+            }
             WM_CLOSE => {
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
@@ -213,7 +246,7 @@ pub fn resident() {
         let Ok(module) = GetModuleHandleW(None) else { return };
         let instance: HINSTANCE = module.into();
         // Le résident d'essai a sa propre classe : `arreter` et `effacer_index` (FindWindow) ne visent jamais lui
-        let classe_fenetre = if essai.is_some() { w!("SpaceFilesResidentEssai") } else { CLASSE };
+        let classe_fenetre = if essai.is_some() { CLASSE_ESSAI } else { CLASSE };
         let classe = WNDCLASSW { lpfnWndProc: Some(procedure), hInstance: instance, lpszClassName: classe_fenetre, ..Default::default() };
         RegisterClassW(&classe);
         // Fenêtre invisible (pas « message-only » : FindWindow doit la trouver pour la fermer)
@@ -233,12 +266,35 @@ pub fn resident() {
                 }
             }
         }
+        // Premier relevé de l'espace libre s'il a une heure ou plus ; il arme ensuite la minuterie
+        releve::demander(hwnd);
+        if essai.is_none() {
+            crate::miseajour::surveiller();
+        }
+        alleger_memoire();
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).into() {
             DispatchMessageW(&msg);
         }
         decrocher();
         crate::eco::arreter();
+    }
+}
+
+/// Rend à Windows les pages du résident qui ne servent plus (O2, docs/mesures/o2-2026-12-10.md). Mesure : après son
+/// initialisation (migration, journal, DLL chargées par les imports, service Eco, premier relevé), le résident gardait
+/// ~16,3 Mo de working set pour 3,2 Mo de privé, au-dessus du budget de 16 Mo, alors qu'en régime il ne fait tourner que le
+/// crochet clavier et la boucle de messages. Les pages retirées vont à la liste d'attente de Windows : celles que le crochet
+/// ou le service retouchent reviennent par une faute douce (microsecondes), sans lecture disque tant que la mémoire n'est
+/// pas réclamée ailleurs. Appelé seulement au repos (fin de l'initialisation, fin d'un relevé horaire, index de recherche
+/// libéré), jamais dans le crochet. Rien à faire en cas d'échec : seul le chiffre de mémoire change.
+fn alleger_memoire() {
+    if cfg!(test) {
+        return;
+    }
+    // SAFETY : pseudo-handle du processus courant (toujours valide, rien à fermer), aucun pointeur passé
+    unsafe {
+        let _ = windows::Win32::System::ProcessStatus::K32EmptyWorkingSet(windows::Win32::System::Threading::GetCurrentProcess());
     }
 }
 
@@ -262,6 +318,20 @@ pub fn effacer_index() {
     }
 }
 
+/// Le réglage `historique_espace` a pu changer : le résident le relit tout de suite (arme ou détruit sa minuterie)
+pub fn historique_change() {
+    if cfg!(test) {
+        return;
+    }
+    let classe = if essai().is_some() { CLASSE_ESSAI } else { CLASSE };
+    // SAFETY : noms de classe statiques ; le message ne transporte aucune mémoire
+    unsafe {
+        if let Ok(h) = FindWindowW(classe, None) {
+            let _ = PostMessageW(h, releve::WM_REGLER, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 /// Ferme le résident en cours (désactivation)
 pub fn arreter() {
     unsafe {
@@ -273,6 +343,10 @@ pub fn arreter() {
 
 /// Démarre le résident tout de suite (sans attendre la prochaine ouverture de session)
 pub fn demarrer() {
+    // N52 : pas de résident pendant un démarrage de secours
+    if crate::secours::actif() {
+        return;
+    }
     if let Ok(exe) = std::env::current_exe() {
         unsafe {
             ShellExecuteW(None, None, &HSTRING::from(exe.as_os_str()), w!("--resident"), None, SW_HIDE);

@@ -171,7 +171,7 @@ fn rechercher(id: &str, q: &str, limite: usize, c: &Connexion) -> Option<String>
     let annule = || c.arret_demande() || c.requete_en_attente();
     let entrees = match crate::index::chercher_dans(&index, q.trim(), limite + 1, &annule) {
         Ok(v) => v,
-        Err(e) if e == "ANNULE" => {
+        Err(e) if e == "ANNULÉ" => {
             if debut.elapsed().as_millis() > REQUETE_LENTE_MS {
                 ecrire(Niveau::Info, "service_recherche", &format!("requete lente abandonnee apres {} ms", debut.elapsed().as_millis()));
             }

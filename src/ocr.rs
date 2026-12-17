@@ -24,7 +24,7 @@ pub fn est_lisible(extension: &str) -> bool {
 
 /// Texte reconnu (une page après l'autre pour un PDF), ou la raison de l'échec
 pub fn lire(chemin: &str) -> Result<String, String> {
-    let moteur = OcrEngine::TryCreateFromUserProfileLanguages().map_err(|_| "AUCUNE LANGUE DE RECONNAISSANCE DISPONIBLE (PARAMETRES WINDOWS > LANGUE)".to_string())?;
+    let moteur = OcrEngine::TryCreateFromUserProfileLanguages().map_err(|_| "AUCUNE LANGUE DE RECONNAISSANCE DISPONIBLE (PARAMÈTRES WINDOWS > LANGUE)".to_string())?;
     let erreur = |_| "FICHIER ILLISIBLE".to_string();
     let fichier = StorageFile::GetFileFromPathAsync(&HSTRING::from(chemin)).and_then(|o| o.get()).map_err(erreur)?;
     let mut texte = String::new();
@@ -56,7 +56,7 @@ fn page(moteur: &OcrEngine, flux: &IRandomAccessStream) -> Result<String, String
     if image.PixelWidth().unwrap_or(0) as u32 > max || image.PixelHeight().unwrap_or(0) as u32 > max {
         return Err(format!("IMAGE TROP GRANDE POUR LA RECONNAISSANCE (PLUS DE {max} POINTS)"));
     }
-    let r = moteur.RecognizeAsync(&image).and_then(|o| o.get()).map_err(|_| "RECONNAISSANCE ECHOUEE".to_string())?;
+    let r = moteur.RecognizeAsync(&image).and_then(|o| o.get()).map_err(|_| "RECONNAISSANCE ÉCHOUÉE".to_string())?;
     Ok(r.Text().map(|t| t.to_string()).unwrap_or_default())
 }
 
@@ -159,7 +159,7 @@ mod tests {
         assert!(reserver());
         liberer();
         // Le drapeau est libéré à l'arrivée du résultat, y compris d'un échec (sans OCR réel : un `Resultat` construit à la main)
-        for texte in [Ok("bonjour".to_string()), Err("RECONNAISSANCE ECHOUEE".to_string())] {
+        for texte in [Ok("bonjour".to_string()), Err("RECONNAISSANCE ÉCHOUÉE".to_string())] {
             assert!(reserver());
             let r = recevoir(Box::new(Resultat { source: "C:\\a\\scan.png".into(), texte: texte.clone(), duree_ms: 1 }));
             assert_eq!(r.texte, texte);

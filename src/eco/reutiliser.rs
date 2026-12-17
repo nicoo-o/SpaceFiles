@@ -776,10 +776,12 @@ mod tests {
         // Un tick par test : les tests tournent en parallèle et un nom d'événement déjà pris fait échouer `creer_confirmation`
         let tick = u64::MAX - 6;
         let evenement = creer_confirmation(tick).unwrap();
+        // Le processus est terminé AVANT le chronomètre : sous la charge de la suite complète, `cmd` met parfois plus de 4 s
+        // à démarrer, et ce test mesurait alors le démarrage de `cmd` au lieu du repli
+        let _ = enfant.wait();
         let debut = std::time::Instant::now();
         assert_eq!(attendre_confirmation(&evenement, enfant.id(), 5_000), Attente::Disparue);
         assert!(debut.elapsed() < std::time::Duration::from_secs(4), "le repli ne attend pas le délai de 4 s");
-        let _ = enfant.wait();
     }
 
     #[test]

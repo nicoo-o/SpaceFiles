@@ -1,8 +1,9 @@
 ﻿[package]
 name = "spacefiles"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Explorateur de fichiers au style Nothing, natif Win32 + Direct2D"
+license = "MIT"
 
 [dependencies]
 windows-core = "0.58"
@@ -33,6 +34,7 @@ features = [
     "Win32_System_Threading",
     "Win32_System_JobObjects",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_ProcessStatus",
     "Win32_System_RestartManager",
     "Win32_System_SystemServices",
     "Win32_Security",
@@ -45,13 +47,23 @@ features = [
     "Win32_Security_Cryptography_Sip",
     "Win32_NetworkManagement_NetManagement",
     "Win32_NetworkManagement_WNet",
+    # Téléchargement de ffmpeg à la demande (étape 17, C4), HTTPS seulement : src/ffmpeg.rs
+    "Win32_Networking_WinHttp",
+    # Santé du PC (S0) : interfaces réseau (GetIfTable2) et compteurs de performance du disque (PDH)
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_System_Performance",
     "Win32_System_SystemInformation",
     "Win32_Globalization",
     "Win32_System_IO",
     "Win32_UI_Shell_Common",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Shutdown",
     "Win32_Media_Audio",
+    # Conversion audio (C2) : Media Foundation (lecteur de source, écrivain de sortie, encodeurs)
+    "Win32_Media_MediaFoundation",
     "Win32_Storage_EnhancedStorage",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_Foundation",
@@ -69,6 +81,8 @@ features = [
     "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_LibraryLoader",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
     "Win32_UI_Accessibility",
     "Win32_System_Variant",
     "Win32_UI_Controls",
@@ -85,3 +99,17 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Dépendances hors chemin chaud (renommage par lot, coup d'oeil web) : taille avant vitesse. Le code de SpaceFiles et `vte`
+# (analyse du terminal) gardent opt-level 2.
+# Étape O4 (09/12) : « s » aussi pour windows, windows-core, windows-result, windows-strings et webview2-com-sys a été essayé et
+# refusé (+1 536 o : leur code est presque tout générique ou en ligne, donc compilé dans SpaceFiles). Le gain de l'O4 vient du
+# code (src/tri.rs, reglages::modifier) ; chiffres dans docs/mesures/o4-2026-12-09.md.
+[profile.release.package.regex]
+opt-level = "s"
+[profile.release.package.regex-automata]
+opt-level = "s"
+[profile.release.package.regex-syntax]
+opt-level = "s"
+[profile.release.package.webview2-com]
+opt-level = "s"

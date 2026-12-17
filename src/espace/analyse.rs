@@ -259,11 +259,11 @@ impl Arbre {
 
         let mut types: Vec<Ligne> =
             GENRES.iter().filter(|&&g| g != Genre::Dossier && par_genre[g as usize].1 > 0).map(|&g| groupe(g.libelle(), par_genre[g as usize], Some(g))).collect();
-        types.sort_by(|a, b| b.taille.cmp(&a.taille).then_with(|| a.nom.cmp(&b.nom)));
+        crate::tri::trier_par(&mut types, |a, b| b.taille.cmp(&a.taille).then_with(|| a.nom.cmp(&b.nom)));
 
         let mut gros: Vec<(u64, u32)> = tas.into_iter().map(|Reverse(x)| x).collect();
         // Même ordre que l'arbre : du plus gros au plus petit, puis par nom
-        gros.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| self.index.nom_de(a.1).to_lowercase().cmp(&self.index.nom_de(b.1).to_lowercase())));
+        crate::tri::trier_par(&mut gros, |a, b| b.0.cmp(&a.0).then_with(|| self.index.nom_de(a.1).to_lowercase().cmp(&self.index.nom_de(b.1).to_lowercase())));
         let gros = gros
             .into_iter()
             .map(|(taille, id)| {
@@ -414,6 +414,11 @@ impl Arbre {
     /// Chemin Windows complet du nœud `id`
     pub fn chemin_de(&self, id: u32) -> String {
         self.index.chemin_de(id)
+    }
+
+    /// Date de modification du nœud `id` (FILETIME, 0 si inconnue)
+    pub fn modif_de(&self, id: u32) -> u64 {
+        self.index.modif_de(id)
     }
 
     /// Taille cumulée du nœud `id`

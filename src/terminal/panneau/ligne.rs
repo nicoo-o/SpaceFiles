@@ -9,8 +9,18 @@
 //! Le cœur (`EtatLigne`) ne connaît ni le shell ni la fenêtre : il se teste sans écran. Les méthodes de `Panneau` en bas
 //! l'appliquent au vrai panneau (envoi des octets, invite prête).
 
-use super::{touche_vers_octets, Mods, Panneau};
-use crate::terminal::completion::{completer, Candidat, Genre, Proposition};
+use super::{touche_vers_octets, Mods, Panneau, VK_F1};
+use std::sync::{Arc, Mutex};
+use crate::terminal::completion::{completer_complet, Candidat, Genre, Proposition};
+use crate::terminal::explication::{self, DemandeAide};
+use crate::terminal::apercu::{self, Apercu};
+use crate::terminal::erreurs;
+use std::time::Duration;
+
+/// Attente maximale du moteur PowerShell sur le fil d'interface : à chaque frappe (liste automatique), puis pour Tab (geste
+/// volontaire, on attend un peu plus). Mesuré : 6 à 30 ms une fois chaud ; au-delà, la table maison répond seule.
+const DELAI_AUTO: Duration = Duration::from_millis(60);
+const DELAI_TAB: Duration = Duration::from_millis(150);
 use crate::terminal::historique::Historique;
 use crate::terminal::melange::decider;
 use crate::terminal::saisie::{Saisie, LONGUEUR_MAX};
@@ -20,6 +30,10 @@ const VK_BACK: u32 = 0x08;
 const VK_TAB: u32 = 0x09;
 /// Rangées du menu de complétion visibles à la fois (le reste défile)
 pub const MENU_RANGEES: usize = 8;
+/// T8 : lignes de texte visibles à la fois dans la bulle d'explication (le reste défile)
+pub const AIDE_RANGEES: usize = 10;
+const VK_PRIOR: u32 = 0x21;
+const VK_NEXT: u32 = 0x22;
 /// Maj, Ctrl, Alt, Verr. Maj et leurs variantes gauche / droite : les presser ne ferme pas le menu (Maj+Tab commence par Maj)
 fn est_modificateur(vk: u32) -> bool {
     matches!(vk, 0x10 | 0x11 | 0x12 | 0x14 | 0xA0..=0xA5)
@@ -99,6 +113,22 @@ pub struct EtatLigne {
     saisie: Saisie,
     rappel: Option<Rappel>,
     completion: Option<Menu>,
+    /// T8 : la bulle d'explication ouverte par F1
+    aide: Option<Aide>,
+}
+
+/// T8 : le texte de la bulle d'explication, déjà enroulé, et ce que F1 un deuxième coup irait chercher
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Aide {
+    lignes: Vec<String>,
+    /// Première ligne visible
+    defil: usize,
+    /// L'aide réelle à lire au prochain F1 ; `None` une fois demandée (ou s'il n'y en a pas)
+    demande: Option<DemandeAide>,
+    /// La bulle montre l'aide réelle du programme (ou l'erreur de sa lecture)
+    reelle: bool,
+    /// L'aide réelle est en cours de lecture dans un fil
+    attente: bool,
 }
 
 impl EtatLigne {
@@ -176,6 +206,21 @@ impl EtatLigne {
         // Alt seul ou AltGr (Ctrl+Alt) : un caractère d'AltGr arrive par WM_CHAR, une touche Alt+x est pour le shell
         if m.alt {
             return sortie_libre;
+        }
+        // T8 : la bulle d'explication prend Échap et le défilement ; tout autre geste la ferme puis fait son travail
+        if self.aide.is_some() {
+            match vk {
+                VK_ESCAPE => {
+                    self.aide = None;
+                    return Effet::Pris;
+                }
+                VK_DOWN | VK_UP | VK_NEXT | VK_PRIOR if !m.ctrl && !m.maj => {
+                    self.defiler_aide(vk);
+                    return Effet::Pris;
+                }
+                _ if est_modificateur(vk) => {}
+                _ => self.aide = None,
+            }
         }
         // T7 : Tab complète (Ctrl+Tab reste au shell) ; le menu ouvert prend Échap et les flèches, tout autre geste le ferme
         if vk == VK_TAB && !m.ctrl {
@@ -306,7 +351,7 @@ impl EtatLigne {
         let mut candidats: Vec<Candidat> = hist
             .proposer(&origine, dossier, AUTO_HISTORIQUE)
             .into_iter()
-            .map(|l| Candidat { brut: l.to_string(), nom: l.to_string(), genre: Genre::Historique, description: "historique" })
+            .map(|l| Candidat { brut: l.to_string(), nom: l.to_string(), genre: Genre::Historique, description: "historique".into() })
             .collect();
         let reseau = dossier.starts_with("\\\\") || origine.contains("\\\\");
         let mut proposition = Proposition {
@@ -317,7 +362,7 @@ impl EtatLigne {
             candidats: Vec::new(),
         };
         if !reseau {
-            let p = completer(&origine, dossier);
+            let p = completer_complet(&origine, dossier, DELAI_AUTO);
             // Un jeton vide (« git ») : tout proposer à chaque espace noierait la liste, Tab reste là pour ça
             if !p.prefixe.is_empty() {
                 let deja: Vec<String> = candidats.iter().map(|c| c.brut.clone()).collect();
@@ -350,6 +395,7 @@ impl EtatLigne {
         }
         self.oublier_rappel();
         self.completion = None;
+        self.aide = None;
         // Ligne pleine : jamais de caractère perdu en silence, la ligne passe au shell qui reçoit aussi ce caractère
         if self.saisie.inserer_caractere(c) { Effet::Pris } else { Effet::Deleguer }
     }
@@ -361,6 +407,7 @@ impl EtatLigne {
         }
         self.oublier_rappel();
         self.completion = None;
+        self.aide = None;
         self.saisie.inserer(texte);
         Effet::Pris
     }
@@ -369,7 +416,93 @@ impl EtatLigne {
     fn vider(&mut self) -> String {
         self.oublier_rappel();
         self.completion = None;
+        self.aide = None;
         self.saisie.prendre()
+    }
+
+    /// T8 : F1. Rien d'ouvert : l'explication de la table maison pour la commande ou le mot sous le curseur. Explication
+    /// ouverte : l'aide réelle du programme est demandée (rendue pour que l'appelant la lise dans un fil, puis `aide_recue`).
+    /// Aide réelle ouverte : F1 ferme.
+    pub fn f1(&mut self, erreur: Option<erreurs::Genre>) -> Option<DemandeAide> {
+        match self.aide.take() {
+            Some(mut a) if !a.reelle && !a.attente && a.demande.is_some() => {
+                let demande = a.demande.take();
+                a.attente = true;
+                a.lignes = vec!["Lecture de l'aide du programme…".to_string()];
+                a.defil = 0;
+                self.aide = Some(a);
+                demande
+            }
+            // En attente : F1 ne relance rien, la bulle reste
+            Some(a) if a.attente => {
+                self.aide = Some(a);
+                None
+            }
+            // Aide réelle montrée, ou rien de plus à lire : F1 referme
+            Some(_) => None,
+            None => {
+                let texte = self.saisie.texte();
+                // T15 : sur une ligne vide, F1 explique l'erreur de la dernière commande si on la reconnaît
+                if texte.trim().is_empty() {
+                    if let Some(genre) = erreur {
+                        self.completion = None;
+                        self.oublier_rappel();
+                        let lignes = explication::enrouler(&erreurs::expliquer(genre), explication::LARGEUR);
+                        self.aide = Some(Aide { lignes, defil: 0, demande: None, reelle: false, attente: false });
+                        return None;
+                    }
+                }
+                let cmd = matches!(decider(&texte).shell, Shell::Cmd);
+                let e = explication::expliquer(&texte, self.saisie.curseur(), cmd);
+                self.completion = None;
+                self.oublier_rappel();
+                self.aide = Some(Aide { lignes: e.lignes, defil: 0, demande: e.aide, reelle: false, attente: false });
+                None
+            }
+        }
+    }
+
+    /// T17 : ouvre la bulle avec l'aperçu d'une suppression (texte déjà rédigé ; défile comme l'aide)
+    fn ouvrir_bulle(&mut self, lignes: Vec<String>) {
+        self.completion = None;
+        self.oublier_rappel();
+        let lignes = explication::enrouler(&lignes, explication::LARGEUR);
+        self.aide = Some(Aide { lignes, defil: 0, demande: None, reelle: true, attente: false });
+    }
+
+    /// T8 : le résultat de l'aide réelle (ignoré si la bulle a été fermée entre-temps)
+    pub fn aide_recue(&mut self, resultat: Result<Vec<String>, String>) {
+        let Some(a) = self.aide.as_mut().filter(|a| a.attente) else { return };
+        a.attente = false;
+        a.reelle = true;
+        a.defil = 0;
+        a.lignes = match resultat {
+            Ok(l) => l,
+            Err(e) => vec![format!("Aide réelle indisponible : {e}")],
+        };
+    }
+
+    fn defiler_aide(&mut self, vk: u32) {
+        let Some(a) = self.aide.as_mut() else { return };
+        let max = a.lignes.len().saturating_sub(AIDE_RANGEES);
+        a.defil = match vk {
+            VK_UP => a.defil.saturating_sub(1),
+            VK_DOWN => (a.defil + 1).min(max),
+            VK_PRIOR => a.defil.saturating_sub(AIDE_RANGEES - 1),
+            _ => (a.defil + AIDE_RANGEES - 1).min(max),
+        };
+    }
+
+    /// Le texte de la bulle d'explication (lu par les tests)
+    #[cfg(test)]
+    pub fn aide_lignes(&self) -> Option<String> {
+        self.aide.as_ref().map(|a| a.lignes.join("\n"))
+    }
+
+    /// La bulle d'explication est ouverte (lu par les tests)
+    #[cfg(test)]
+    pub fn aide_ouverte(&self) -> bool {
+        self.aide.is_some()
     }
 
     /// T7 : Tab. Menu ouvert : candidat suivant (précédent avec Maj). Sinon on complète le dernier mot de la ligne : un seul
@@ -387,7 +520,7 @@ impl EtatLigne {
         if origine.contains('\n') {
             return;
         }
-        let proposition = completer(&origine, dossier);
+        let proposition = completer_complet(&origine, dossier, DELAI_TAB);
         match proposition.candidats.len() {
             0 => {}
             1 => {
@@ -427,6 +560,25 @@ impl EtatLigne {
 
     /// Le menu de complétion à dessiner, `None` s'il est fermé
     pub fn vue_menu(&self) -> Option<VueMenu> {
+        if let Some(a) = &self.aide {
+            let debut = a.defil.min(a.lignes.len().saturating_sub(AIDE_RANGEES));
+            let lignes: Vec<LigneMenu> = a
+                .lignes
+                .iter()
+                .skip(debut)
+                .take(AIDE_RANGEES)
+                .map(|t| LigneMenu { nom: t.clone(), description: "".into(), genre: Genre::Fichier })
+                .collect();
+            let fin = debut + lignes.len();
+            let pied = if a.lignes.len() > AIDE_RANGEES {
+                format!("↑↓ PgPréc PgSuiv · {}-{} sur {} · Échap : fermer", debut + 1, fin, a.lignes.len())
+            } else if a.reelle {
+                "F1 ou Échap : fermer".to_string()
+            } else {
+                String::new()
+            };
+            return Some(VueMenu { lignes, selection: None, total: a.lignes.len(), debut, texte: true, pied });
+        }
         let menu = self.completion.as_ref()?;
         let total = menu.proposition.candidats.len();
         let debut = match menu.rang {
@@ -439,10 +591,10 @@ impl EtatLigne {
             .iter()
             .skip(debut)
             .take(MENU_RANGEES)
-            .map(|c| LigneMenu { nom: c.nom.clone(), description: c.description, genre: c.genre })
+            .map(|c| LigneMenu { nom: c.nom.clone(), description: c.description.clone(), genre: c.genre })
             .collect();
         let selection = menu.rang.map(|r| r - debut);
-        Some(VueMenu { lignes, selection, total, debut })
+        Some(VueMenu { lignes, selection, total, debut, texte: false, pied: String::new() })
     }
 }
 
@@ -457,7 +609,7 @@ fn remplacer_jeton(origine: &str, debut: usize, texte: &str) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LigneMenu {
     pub nom: String,
-    pub description: &'static str,
+    pub description: std::borrow::Cow<'static, str>,
     pub genre: Genre,
 }
 
@@ -471,6 +623,10 @@ pub struct VueMenu {
     pub total: usize,
     /// Rang du premier candidat montré
     pub debut: usize,
+    /// T8 : la bulle d'explication (F1) : `lignes` sont des lignes de texte (`nom` seul), sans sélection
+    pub texte: bool,
+    /// T8 : la ligne grise du bas de la bulle (défilement, fermeture) ; vide s'il n'y en a pas
+    pub pied: String,
 }
 
 /// Ce que le dessin pose pour la ligne : tout est déjà découpé à la largeur de la rangée
@@ -496,6 +652,15 @@ impl VueLigne {
         match self.shell {
             Shell::Cmd => "CMD",
             Shell::PowerShell => "PS",
+        }
+    }
+
+    /// D-T3 : le mot affiché à droite de la rangée : le badge, précédé de ADMIN quand le terminal tourne élevé
+    pub fn badge_affiche(&self) -> String {
+        if crate::terminal::completion::est_admin() {
+            format!("ADMIN {}", self.badge())
+        } else {
+            self.badge().to_string()
         }
     }
 
@@ -536,6 +701,12 @@ impl Panneau {
         self.actif() && self.invite_prete && !self.vt.ecran_alterne()
     }
 
+    /// Un programme occupe la session : une commande tourne ou un programme plein écran a pris l'écran (T11 : fermer le
+    /// terminal le tuerait, donc on prévient d'abord)
+    pub fn occupe(&self) -> bool {
+        self.actif() && !self.saisie_prete()
+    }
+
     /// Envoie au shell ce qui reste dans la ligne, qui lui appartient ensuite jusqu'à la prochaine invite
     fn deleguer_au_shell(&mut self) {
         let reste = self.ligne.vider();
@@ -553,10 +724,82 @@ impl Panneau {
         if !self.saisie_prete() {
             return None;
         }
+        // T8 : F1 explique la commande tapée (avec Ctrl, Maj ou Alt, la touche reste au shell)
+        if vk == VK_F1 && !m.ctrl && !m.maj && !m.alt {
+            let erreur = self.sortie_derniere_erreur().and_then(|s| erreurs::reconnaitre(&s));
+            if let Some(demande) = self.ligne.f1(erreur) {
+                self.lancer_aide(demande);
+            }
+            return Some(None);
+        }
         let deleguable = touche_vers_octets(vk, m, &self.vt.modes()).is_some();
         let dossier = self.dossier_connu.clone();
         let effet = self.ligne.touche(vk, m, hist, &dossier, deleguable);
         self.appliquer(effet)
+    }
+
+    /// T8 : lit l'aide réelle dans un fil (jamais sur le fil d'interface) ; le résultat est repris par `pomper`
+    fn lancer_aide(&mut self, demande: DemandeAide) {
+        let boite: super::BoiteAide = Arc::new(Mutex::new(None));
+        // Une nouvelle demande remplace l'ancienne : un résultat en retard n'est plus lu
+        self.aide_attendue = Some(boite.clone());
+        // Les tests n'ouvrent aucun processus d'aide (explication/tests.rs a son propre essai)
+        if cfg!(test) {
+            return;
+        }
+        let notifier = self.notifier.clone();
+        let _ = std::thread::Builder::new().name("terminal-aide-lecture".into()).spawn(move || {
+            let r = explication::lancer_aide(&demande);
+            if let Ok(mut g) = boite.lock() {
+                *g = Some(r);
+            }
+            notifier();
+        });
+    }
+
+    /// T8 : reprend l'aide réelle arrivée ; `true` si la bulle a changé
+    pub(super) fn recevoir_aide(&mut self) -> bool {
+        let Some(boite) = &self.aide_attendue else { return false };
+        let r = boite.lock().ok().and_then(|mut g| g.take());
+        match r {
+            Some(r) => {
+                self.aide_attendue = None;
+                self.ligne.aide_recue(r);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Aides des tests : un panneau sans session n'a jamais « la saisie prête », ces trois accès passent la garde et gardent
+    /// le reste du chemin réel (`EtatLigne::touche` / `caractere`, puis `appliquer`).
+    #[cfg(test)]
+    pub fn essai_touche(&mut self, vk: u32) -> Option<Option<String>> {
+        let effet = self.ligne.touche(vk, Mods::default(), &Historique::default(), &self.dossier_connu.clone(), false);
+        self.appliquer(effet)
+    }
+
+    #[cfg(test)]
+    pub fn essai_caractere(&mut self, c: char) -> Option<Option<String>> {
+        let effet = self.ligne.caractere(c);
+        self.appliquer(effet)
+    }
+
+    #[cfg(test)]
+    pub fn essai_poser(&mut self, texte: &str) {
+        self.ligne.saisie.remplacer(texte);
+    }
+
+    /// Le texte de la bulle d'explication (lu par les tests)
+    #[cfg(test)]
+    pub fn aide_lignes(&self) -> Option<String> {
+        self.ligne.aide_lignes()
+    }
+
+    /// La bulle d'explication est ouverte (lu par les tests)
+    #[cfg(test)]
+    pub fn aide_ouverte(&self) -> bool {
+        self.ligne.aide_ouverte()
     }
 
     /// Un caractère (WM_CHAR) : rend les octets que l'appelant doit envoyer au shell avec `envoyer`. Vide si la ligne l'a pris
@@ -599,6 +842,71 @@ impl Panneau {
         pris_ou_avale
     }
 
+    /// T9 : le texte de la ligne de SpaceFiles (vide si le shell ou un programme a la main)
+    pub fn texte_ligne(&self) -> String {
+        if self.saisie_prete() { self.ligne.saisie().texte() } else { String::new() }
+    }
+
+    /// T9 : remplace toute la ligne (commande épinglée rappelée) ; le curseur va à la fin. `false` : la ligne n'a pas la main.
+    pub fn remplacer_ligne(&mut self, texte: &str, hist: &Historique) -> bool {
+        if !self.saisie_prete() {
+            return false;
+        }
+        self.ligne.saisie.remplacer(texte);
+        self.ligne.rappel = None;
+        self.ligne.completion = None;
+        self.decalage = 0;
+        let dossier = self.dossier_connu.clone();
+        self.ligne.rafraichir(hist, &dossier);
+        true
+    }
+
+    /// T13 : pose `texte` sur la ligne de saisie sans l'envoyer (D-T9 : l'auteur valide par Entrée). Shell pas encore prêt
+    /// (terminal tout juste ouvert, commande en cours) : la ligne attend la prochaine invite (`poser_en_attente`). `true` :
+    /// posée tout de suite.
+    pub fn poser_quand_prete(&mut self, texte: &str, hist: &Historique) -> bool {
+        if self.remplacer_ligne(texte, hist) {
+            self.a_poser = None;
+            return true;
+        }
+        self.a_poser = Some(texte.to_string());
+        false
+    }
+
+    /// T13 : pose la commande en attente si l'invite est là ; `true` si la ligne a changé (à redessiner)
+    pub fn poser_en_attente(&mut self, hist: &Historique) -> bool {
+        if self.a_poser.is_none() || !self.saisie_prete() {
+            return false;
+        }
+        let texte = self.a_poser.take().unwrap_or_default();
+        self.remplacer_ligne(&texte, hist)
+    }
+
+    /// T13 : une commande attend l'invite pour être posée
+    #[cfg(test)]
+    pub fn a_poser(&self) -> Option<&str> {
+        self.a_poser.as_deref()
+    }
+
+    /// T9 : insère des chemins (sélection de l'explorateur, fichiers déposés) au curseur de la ligne, cités pour PowerShell et
+    /// suivis d'une espace. Un programme qui a la main (ligne non prête) les reçoit comme un collage. `false` : rien inséré
+    /// (aucun chemin, ou terminal inactif).
+    pub fn inserer_chemins(&mut self, chemins: &[String], hist: &Historique) -> bool {
+        if chemins.is_empty() || !self.actif() {
+            return false;
+        }
+        if !self.saisie_prete() {
+            let octets = self.octets_de_collage(&crate::terminal::liens::joindre(chemins, ""));
+            self.envoyer(&octets);
+            return true;
+        }
+        // L'espace de séparation dépend de ce qui précède le curseur, pas de toute la ligne
+        let saisie = self.ligne.saisie();
+        let avant: String = saisie.texte().chars().take(saisie.curseur()).collect();
+        let texte = crate::terminal::liens::joindre(chemins, &avant);
+        self.coller_ligne(&texte, hist)
+    }
+
     /// La ligne tenue compte plusieurs lignes (collage) et le shell n'a pas demandé le collage encadré : la lui envoyer
     /// exécuterait les premières lignes sans Entrée de l'auteur
     fn multiligne_sans_encadrement(&self) -> bool {
@@ -618,15 +926,37 @@ impl Panneau {
                 None
             }
             Effet::Pris => {
-                // Taper fait toujours revoir ce qu'on tape
+                // Taper fait toujours revoir ce qu'on tape ; tout geste autre qu'Entrée retire l'attente de confirmation (T17)
+                self.confirmation = None;
                 self.decalage = 0;
                 Some(None)
             }
             Effet::Soumettre(ligne) => {
+                // T17 : une suppression à risque n'part pas au premier Entrée : la bulle liste ce qu'elle emporterait, la ligne
+                // reste en place, un second Entrée (même ligne) l'envoie, tout autre geste l'annule
+                if !self.vt.ecran_alterne() && self.confirmation.as_deref() != Some(ligne.as_str()) {
+                    let texte = match apercu::analyser(&ligne, &self.dossier_connu) {
+                        Apercu::Aucun => None,
+                        Apercu::Liste(l) => Some(l),
+                        Apercu::Impossible(raison) => Some(apercu::texte_impossible(&raison)),
+                    };
+                    if let Some(texte) = texte {
+                        self.ligne.saisie.remplacer(&ligne);
+                        self.ligne.ouvrir_bulle(texte);
+                        self.confirmation = Some(ligne);
+                        self.decalage = 0;
+                        return Some(None);
+                    }
+                }
+                self.confirmation = None;
                 // T6 : ce qui part au shell peut différer de ce qui est tapé (cmd, `cmd:`, `ps:`) ; l'historique garde la frappe
                 let envoi = decider(&ligne).envoi;
                 let mut octets = if envoi.is_empty() { Vec::new() } else { self.octets_de_collage(&envoi) };
                 octets.push(b'\r');
+                // T12 : le bloc garde la frappe (l'Entrée vue ensuite par `envoyer` ne la remplace pas)
+                if !self.vt.ecran_alterne() {
+                    self.blocs.commande_envoyee(Some(&ligne), std::time::Instant::now());
+                }
                 self.envoyer(&octets);
                 Some(Some(ligne))
             }
@@ -639,9 +969,18 @@ impl Panneau {
             return None;
         }
         let suggestion = self.ligne.suggestion(hist, &self.dossier_connu);
-        let mut vue = composer_vue(self.ligne.saisie(), suggestion.as_deref(), self.vt.curseur().0, self.vt.colonnes())?;
+        let menu = self.ligne.vue_menu();
+        let mut vue = match composer_vue(self.ligne.saisie(), suggestion.as_deref(), self.vt.curseur().0, self.vt.colonnes()) {
+            Some(v) => v,
+            // Ligne vide mais bulle ouverte (T15 : F1 sur une ligne vide explique l'erreur) : sans cette vue la bulle n'était
+            // jamais dessinée (constaté à l'écran le 22/11 ; les tests ne regardaient que le texte de la bulle)
+            None if menu.is_some() => {
+                VueLigne { col: self.vt.curseur().0, visibles: Vec::new(), curseur: 0, suggestion: Vec::new(), shell: Shell::PowerShell, menu: None }
+            }
+            None => return None,
+        };
         vue.shell = decider(&self.ligne.saisie().texte()).shell;
-        vue.menu = self.ligne.vue_menu();
+        vue.menu = menu;
         Some(vue)
     }
 }

@@ -148,7 +148,7 @@ pub(crate) unsafe fn executer_etape(hwnd: HWND, f: &mut Fenetre, ex: Execution) 
                 finir(f, Resultat::erreur("Presse-papiers indisponible"));
             }
         }
-        CommandeEl::CopierVers | CommandeEl::DeplacerVers | CommandeEl::Corbeille | CommandeEl::CompresserVers => {
+        CommandeEl::CopierVers | CommandeEl::DeplacerVers | CommandeEl::Corbeille | CommandeEl::SupprimerDefinitivement | CommandeEl::CompresserVers => {
             // Une opération tourne déjà dans cet onglet : celle-ci se met en file derrière elle (`App::lancer_puis`) et part toute seule. Seule
             // une carte de conflits ouverte dans un AUTRE onglet la refuse : une seule carte se montre à la fois.
             if f.apps().any(|a| a.conflits.is_some()) && f.app.conflits.is_none() {
@@ -167,19 +167,25 @@ pub(crate) unsafe fn executer_etape(hwnd: HWND, f: &mut Fenetre, ex: Execution) 
                 CommandeEl::CopierVers => "Copie en cours…",
                 CommandeEl::DeplacerVers => "Déplacement en cours…",
                 CommandeEl::CompresserVers => "Compression en cours…",
+                CommandeEl::SupprimerDefinitivement => "Suppression définitive…",
                 _ => "Mise à la corbeille…",
             };
             // Cette opération-là est celle de la palette : sa progression et sa fin sont reconnues par son numéro, pas par « il y en a une »
             f.app.armer_palette();
+            let mut numero_tache = 0;
             match ex.commande {
                 CommandeEl::CopierVers => f.app.deposer(hwnd, chemins, dest, false),
                 CommandeEl::DeplacerVers => f.app.deposer(hwnd, chemins, dest, true),
-                CommandeEl::CompresserVers => f.app.compresser_vers(hwnd, chemins, dest, dossier_sujet),
+                CommandeEl::CompresserVers => numero_tache = f.app.compresser_vers(hwnd, chemins, dest, dossier_sujet),
+                CommandeEl::SupprimerDefinitivement => f.app.supprimer_chemins_definitivement(hwnd, chemins),
                 _ => f.app.supprimer_chemins(hwnd, chemins),
             }
             f.app.desarmer_palette();
             if let Some(p) = f.palette.as_mut() {
                 p.en_cours(verbe, ex.commande == CommandeEl::CompresserVers, false);
+                if let Some(a) = p.attente.as_mut() {
+                    a.numero_tache = numero_tache;
+                }
             }
             // Conflit « Ignorer » par défaut, tous les noms pris : « rien à faire », aucune opération ne part et rien n'arrivera. La
             // palette le dit tout de suite au lieu de rester sur « Copie en cours… »
@@ -279,9 +285,9 @@ pub(crate) fn resume_fin(f: &Fenetre, b: &Bilan) -> Option<Resultat> {
     Some(assistant::message_fin(b.genre, b.nombre, p.destination.as_deref().unwrap_or(""), b.annule, b.erreur.as_deref(), a.annulation))
 }
 
-/// Une tâche de fond (compression) a rendu son message
-pub(crate) fn resume_tache(f: &Fenetre, r: &Fini) -> Option<Resultat> {
+/// Une tâche de fond (compression) a rendu son message : seulement si c'est la tâche `numero` que la palette attend (QUI7-a)
+pub(crate) fn resume_tache(f: &Fenetre, r: &Fini, numero: u64) -> Option<Resultat> {
     let p = f.palette.as_ref()?;
-    p.attente.as_ref().filter(|a| p.etape == assistant::Etape::Progression && a.tache)?;
+    p.attente.as_ref().filter(|a| p.etape == assistant::Etape::Progression && a.tache && a.numero_tache == numero)?;
     Some(if r.erreur { Resultat::erreur(r.message.clone()) } else { Resultat::ok(format!("Compressé dans {}", p.destination.as_deref().unwrap_or("le dossier")), false) })
 }

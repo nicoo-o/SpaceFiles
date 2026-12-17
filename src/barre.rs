@@ -87,26 +87,36 @@ impl Outil {
         }
     }
 
-    /// Bulle au survol : nom et raccourci
-    pub fn bulle(self) -> &'static str {
+    /// Nom du bouton (sous l'icône du menu contextuel, et première partie de la bulle)
+    pub fn nom(self) -> &'static str {
         match self {
             Outil::Nouveau => "NOUVEAU DOSSIER, FICHIER, ONGLET",
-            Outil::Couper => "COUPER · CTRL+X",
-            Outil::Copier => "COPIER · CTRL+C",
-            Outil::Coller => "COLLER · CTRL+V",
-            Outil::Renommer => "RENOMMER · F2",
+            Outil::Couper => "COUPER",
+            Outil::Copier => "COPIER",
+            Outil::Coller => "COLLER",
+            Outil::Renommer => "RENOMMER",
             Outil::Partager => "PARTAGER",
-            Outil::Supprimer => "SUPPRIMER · SUPPR",
-            Outil::Proprietes => "PROPRIETES · ALT+ENTREE",
+            Outil::Supprimer => "SUPPRIMER",
+            Outil::Proprietes => "PROPRIÉTÉS",
             Outil::Trier => "TRIER PAR NOM, DATE, TYPE, TAILLE",
-            Outil::Afficher => "AFFICHAGE, CACHES, APERCU",
+            Outil::Afficher => "AFFICHAGE, CACHÉS, APERÇU",
             Outil::Outils => "OUTILS NOTHING : ARCHIVES, BALISES, DEV…",
-            Outil::VueListe => "VUE LISTE · CTRL+MAJ+1",
-            Outil::VueGrille => "VUE GRILLE · CTRL+MAJ+2",
-            Outil::VueColonnes => "VUE COLONNES · CTRL+MAJ+3",
-            Outil::VueTailles => "TAILLES DES DOSSIERS · CTRL+MAJ+4",
-            Outil::Double => "DOUBLE PANNEAU · F6",
+            Outil::VueListe => "VUE LISTE",
+            Outil::VueGrille => "VUE GRILLE",
+            Outil::VueColonnes => "VUE COLONNES",
+            Outil::VueTailles => "TAILLES DES DOSSIERS",
+            Outil::Double => "DOUBLE PANNEAU",
             Outil::Plus => "PLUS D'ACTIONS",
+        }
+    }
+
+    /// Bulle au survol ou au focus clavier : le nom, puis la touche en vigueur de la commande (la même source que la palette)
+    pub fn bulle(self) -> String {
+        let touche = self.commande().map(crate::palette::touche_de).unwrap_or_default();
+        if touche.is_empty() {
+            self.nom().to_string()
+        } else {
+            format!("{} · {touche}", self.nom())
         }
     }
 
@@ -264,8 +274,63 @@ pub fn zones_densite(barre: &[Place]) -> [Option<D2D_RECT_F>; 2] {
     [Some(rect(x + 3.0, y, DENSITE_BOUTON, bouton())), Some(rect(x + 64.0, y, DENSITE_BOUTON, bouton()))]
 }
 
+/// F2 : ce que fait une touche quand le focus clavier est dans la barre d'actions (F10 l'y met)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GesteBarre {
+    /// Focus sur le bouton de ce rang
+    Aller(usize),
+    /// Entrée, Espace, ↓ : comme un clic
+    Activer,
+    /// Échap, F10 : le focus revient à la liste
+    Quitter,
+    /// Toute autre touche : le focus quitte la barre et la touche fait ce qu'elle fait d'habitude
+    Laisser,
+}
+
+/// `vk` : code virtuel ; `k` : rang du bouton qui a le focus parmi `n` (n > 0)
+pub fn geste_barre(vk: u16, maj: bool, k: usize, n: usize) -> GesteBarre {
+    let suivant = GesteBarre::Aller((k + 1) % n);
+    let precedent = GesteBarre::Aller((k + n - 1) % n);
+    match vk {
+        0x25 => precedent,
+        0x27 => suivant,
+        0x09 if maj => precedent,
+        0x09 => suivant,
+        0x24 => GesteBarre::Aller(0),
+        0x23 => GesteBarre::Aller(n - 1),
+        0x0D | 0x20 | 0x28 => GesteBarre::Activer,
+        0x1B | 0x79 => GesteBarre::Quitter,
+        _ => GesteBarre::Laisser,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn f2_clavier_de_la_barre() {
+        use super::{geste_barre, GesteBarre::*};
+        assert_eq!(geste_barre(0x27, false, 2, 3), Aller(0), "→ boucle");
+        assert_eq!(geste_barre(0x25, false, 0, 3), Aller(2), "← boucle");
+        assert_eq!(geste_barre(0x09, true, 1, 3), Aller(0), "Maj+Tab recule");
+        assert_eq!((geste_barre(0x24, false, 2, 3), geste_barre(0x23, false, 0, 3)), (Aller(0), Aller(2)));
+        for vk in [0x0D, 0x20, 0x28] {
+            assert_eq!(geste_barre(vk, false, 0, 3), Activer);
+        }
+        assert_eq!((geste_barre(0x1B, false, 0, 3), geste_barre(0x79, false, 0, 3)), (Quitter, Quitter));
+        assert_eq!(geste_barre(0x41, false, 0, 3), Laisser);
+    }
+
+    #[test]
+    fn f2_la_bulle_porte_le_nom_et_la_touche_de_la_palette() {
+        use super::Outil;
+        assert_eq!(Outil::Copier.bulle(), "COPIER · CTRL+C");
+        assert_eq!(Outil::Proprietes.bulle(), "PROPRIÉTÉS · ALT+ENTRÉE");
+        assert_eq!(Outil::VueTailles.bulle(), "TAILLES DES DOSSIERS · CTRL+MAJ+4");
+        assert_eq!(Outil::Double.bulle(), "DOUBLE PANNEAU · F6");
+        assert_eq!(Outil::Partager.bulle(), "PARTAGER");
+        assert_eq!(Outil::Plus.bulle(), "PLUS D'ACTIONS");
+    }
+
     use super::*;
 
     #[test]

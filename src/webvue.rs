@@ -24,6 +24,10 @@ use windows::Win32::System::WinRT::EventRegistrationToken;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{IsChild, PostMessageW, WM_KEYDOWN};
 
+/// Aucune résolution de nom : une page ne peut charger ni image, ni feuille de style, ni police distante (les fichiers
+/// locaux et les partages réseau Windows, eux, ne passent pas par là). Pas de comptes, de synchronisation ni d'envois.
+pub(crate) const ARGUMENTS_SANS_RESEAU: &str = "--host-resolver-rules=\"MAP * ~NOTFOUND\" --disable-background-networking --disable-sync --no-pings";
+
 /// Extensions montrées par la visionneuse web (sans point, en minuscules)
 pub fn est_web(ext: &str) -> bool {
     // `Entree::ext` est en majuscules : comparer sans tenir compte de la casse
@@ -77,7 +81,7 @@ pub fn a_echoue() -> bool {
 }
 
 /// `file:///C:/dossier/page%20x.html` à partir d'un chemin Windows (UNC : `file://serveur/partage/…`)
-fn url_fichier(chemin: &str) -> String {
+pub(crate) fn url_fichier(chemin: &str) -> String {
     // Préfixes de chemin long : `\\?\C:\…` et `\\?\UNC\serveur\…`
     let normal;
     let chemin = if let Some(unc) = chemin.strip_prefix(r"\\?\UNC\") {
@@ -186,9 +190,7 @@ unsafe fn creer(parent: HWND) -> windows::core::Result<()> {
     let dossier = crate::reglages::dossier_donnees(true).map(|d| d.join("webview2")).unwrap_or_else(|| std::env::temp_dir().join("SpaceFiles-webview2"));
     let _ = std::fs::create_dir_all(&dossier);
     let options = CoreWebView2EnvironmentOptions::default();
-    // Aucune résolution de nom : une page ne peut charger ni image, ni feuille de style, ni police distante (les fichiers
-    // locaux et les partages réseau Windows, eux, ne passent pas par là). Pas de comptes, de synchronisation ni d'envois.
-    options.set_additional_browser_arguments("--host-resolver-rules=\"MAP * ~NOTFOUND\" --disable-background-networking --disable-sync --no-pings".to_string());
+    options.set_additional_browser_arguments(ARGUMENTS_SANS_RESEAU.to_string());
     let options: ICoreWebView2EnvironmentOptions = options.into();
     let h = parent.0 as isize;
     let rappel = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |erreur, env| {

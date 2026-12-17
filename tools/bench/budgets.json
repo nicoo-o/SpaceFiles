@@ -1,0 +1,169 @@
+{
+    "version":  1,
+    "commentaire":  "Budgets et references du garde-fou (tools/bench/garde-fou.ps1). Les budgets viennent de AGENTS.md et des rapports docs/mesures/o0 a o4. Les references ne sont reecrites que par garde-fou.ps1 -Enregistrer, a la demande de l'auteur. Un budget a null = pas de budget absolu (mesure suivie seulement).",
+    "mesures":  [
+                    {
+                        "id":  "exe_taille",
+                        "nom":  "Taille de l'exe release",
+                        "unite":  "o",
+                        "groupe":  "exe",
+                        "budget":  6200000,
+                        "budget_source":  "AGENTS.md (Conventions) : budget releve a 6,2 Mo (6 200 000 o) par l'auteur le 12/12 (C6, F2, etape 15, idees N)",
+                        "marge_bruit_pct":  0,
+                        "marge_justification":  "Un octet est un octet : la taille de l'exe ne varie pas d'une mesure a l'autre, donc aucune marge.",
+                        "reference":  {
+                                          "valeur":  5581312,
+                                          "date":  "2026-12-11",
+                                          "commit":  "2581192",
+                                          "rapport":  "docs/mesures/o5-2026-12-11.md",
+                                          "series":  1,
+                                          "charge_cpu_pct":  null
+                                      }
+                    },
+                    {
+                        "id":  "demarrage_main_image",
+                        "nom":  "Demarrage a chaud, main -> premiere image (mediane)",
+                        "unite":  "ms",
+                        "groupe":  "demarrage",
+                        "budget":  400,
+                        "budget_source":  "docs/mesures/o1-2026-12-10.md : critere chaud <= 400 ms de main a la premiere image (non tenu : 271 ms de mediane mais total 606 ms, le reste est avant main)",
+                        "marge_bruit_pct":  10,
+                        "marge_justification":  "docs/mesures/o1-2026-12-10.md : deux series du meme exe donnent 258,7 et 271,1 ms de mediane (4,8 % d'ecart) ; marge a 10 %, soit le double de l'ecart observe.",
+                        "reference":  {
+                                          "valeur":  384.611,
+                                          "date":  "2026-12-11",
+                                          "commit":  "2581192",
+                                          "rapport":  "docs/mesures/o5-2026-12-11.md",
+                                          "series":  5,
+                                          "charge_cpu_pct":  63
+                                      }
+                    },
+                    {
+                        "id":  "memoire_fenetre_prive_10000",
+                        "nom":  "Memoire privee de la fenetre, 10 000 elements (minimum)",
+                        "statistique":  "min",
+                        "unite":  "Mo",
+                        "groupe":  "memoire",
+                        "budget":  80,
+                        "budget_source":  "docs/mesures/o2-2026-12-10.md : critere prive <= 80 Mo a 10 000 elements (non tenu : 139,76 Mo)",
+                        "marge_bruit_pct":  15,
+                        "marge_justification":  "docs/mesures/o2-2026-12-10.md : le prive varie de 30 a 50 Mo d'un lancement a l'autre. Premiere execution O5 : 140,64 / 342,12 / 317,51 / 322,01 / 321,97 Mo sur 5 lancements du meme exe (deux modes, la mediane tombe dans le mode haut) ; le minimum (140,64) retrouve le chiffre de o2 (137,75 a 141,95 Mo) et ignore les lancements gonfles. Statistique = minimum de 5, marge 15 % ; le working set prive ci-dessous, stable a 1 %, double le controle.",
+                        "reference":  {
+                                          "valeur":  298,
+                                          "date":  "2026-12-11",
+                                          "commit":  "2581192",
+                                          "rapport":  "docs/mesures/o5-2026-12-11.md",
+                                          "series":  5,
+                                          "charge_cpu_pct":  71
+                                      }
+                    },
+                    {
+                        "id":  "memoire_fenetre_ws_prive_10000",
+                        "nom":  "Working set prive de la fenetre, 10 000 elements (mediane)",
+                        "unite":  "Mo",
+                        "groupe":  "memoire",
+                        "budget":  null,
+                        "budget_source":  "Pas de budget absolu : mesure ajoutee par O5 parce que stable a 1 % pres (docs/mesures/o2-2026-12-10.md : 26,58 Mo, p95 26,95) ; elle voit un recul que le prive bruite cache.",
+                        "marge_bruit_pct":  5,
+                        "marge_justification":  "docs/mesures/o2-2026-12-10.md : stable a 1 % pres ; marge a 5 %.",
+                        "reference":  {
+                                          "valeur":  27.02,
+                                          "date":  "2026-12-11",
+                                          "commit":  "2581192",
+                                          "rapport":  "docs/mesures/o5-2026-12-11.md",
+                                          "series":  5,
+                                          "charge_cpu_pct":  71
+                                      }
+                    },
+                    {
+                        "id":  "memoire_resident_ws",
+                        "nom":  "Working set du resident au repos (mediane)",
+                        "unite":  "Mo",
+                        "groupe":  "memoire",
+                        "budget":  16,
+                        "budget_source":  "AGENTS.md (Conventions) : memoire du resident, 16 Mo de working set ; docs/mesures/o2-2026-12-10.md (1,28 Mo mesure)",
+                        "marge_bruit_pct":  50,
+                        "marge_justification":  "docs/mesures/o2-2026-12-10.md : 1,28 Mo de mediane, p95 1,35 ; un petit chiffre varie fort en relatif, marge a 50 % (0,6 Mo) ; le budget absolu, 16 Mo, reste le garde-fou large.",
+                        "reference":  {
+                                          "valeur":  1.4,
+                                          "date":  "2026-12-11",
+                                          "commit":  "2581192",
+                                          "rapport":  "docs/mesures/o5-2026-12-11.md",
+                                          "series":  5,
+                                          "charge_cpu_pct":  71
+                                      }
+                    },
+                    {
+                        "id":  "defilement_grille_1000_p95",
+                        "nom":  "Defilement, grille 1 000 : p95 de l'intervalle entre images",
+                        "unite":  "ms",
+                        "groupe":  "defilement",
+                        "budget":  4.17,
+                        "budget_source":  "docs/mesures/o3-2026-12-10.md : p95 de l'intervalle <= 4,17 ms (240 Hz) ; tenu a 4,118 ms (limite)",
+                        "marge_bruit_pct":  25,
+                        "marge_justification":  "docs/mesures/o3-2026-12-10.md : le p95 du meme exe varie de 3,779 a 4,406 ms (1 000) et de 4,293 a 5,277 ms (10 000) d'une serie a l'autre, le depart de 30 % ; marge a 25 %.",
+                        "reference":  {
+                                          "valeur":  4.555,
+                                          "date":  "2026-12-11",
+                                          "commit":  "2581192",
+                                          "rapport":  "docs/mesures/o5-2026-12-11.md",
+                                          "series":  3,
+                                          "charge_cpu_pct":  69
+                                      }
+                    },
+                    {
+                        "id":  "defilement_grille_10000_p95",
+                        "nom":  "Defilement, grille 10 000 : p95 de l'intervalle entre images",
+                        "unite":  "ms",
+                        "groupe":  "defilement",
+                        "budget":  4.17,
+                        "budget_source":  "docs/mesures/o3-2026-12-10.md : p95 de l'intervalle <= 4,17 ms (240 Hz) ; non tenu a 5,081 ms",
+                        "marge_bruit_pct":  25,
+                        "marge_justification":  "docs/mesures/o3-2026-12-10.md : de 4,293 a 5,277 ms d'une serie a l'autre (23 %) ; marge a 25 %.",
+                        "reference":  {
+                                          "valeur":  5.437,
+                                          "date":  "2026-12-11",
+                                          "commit":  "2581192",
+                                          "rapport":  "docs/mesures/o5-2026-12-11.md",
+                                          "series":  3,
+                                          "charge_cpu_pct":  69
+                                      }
+                    },
+                    {
+                        "id":  "defilement_liste_1000_p95",
+                        "nom":  "Defilement, liste 1 000 : p95 de l'intervalle entre images",
+                        "unite":  "ms",
+                        "groupe":  "defilement",
+                        "budget":  4.17,
+                        "budget_source":  "docs/mesures/o3-2026-12-10.md : p95 de l'intervalle <= 4,17 ms (240 Hz) ; tenu a 2,665 ms",
+                        "marge_bruit_pct":  25,
+                        "marge_justification":  "docs/mesures/o3-2026-12-10.md : meme banc et meme bruit de poste que la grille (30 % sur le depart) ; marge a 25 %.",
+                        "reference":  {
+                                          "valeur":  4.077,
+                                          "date":  "2026-12-11",
+                                          "commit":  "2581192",
+                                          "rapport":  "docs/mesures/o5-2026-12-11.md",
+                                          "series":  3,
+                                          "charge_cpu_pct":  69
+                                      }
+                    },
+                    {
+                        "id":  "defilement_liste_10000_p95",
+                        "nom":  "Defilement, liste 10 000 : p95 de l'intervalle entre images",
+                        "unite":  "ms",
+                        "groupe":  "defilement",
+                        "budget":  4.17,
+                        "budget_source":  "docs/mesures/o3-2026-12-10.md : p95 de l'intervalle <= 4,17 ms (240 Hz) ; tenu a 3,065 ms",
+                        "marge_bruit_pct":  25,
+                        "marge_justification":  "docs/mesures/o3-2026-12-10.md : meme banc et meme bruit de poste que la grille ; marge a 25 %.",
+                        "reference":  {
+                                          "valeur":  7.519,
+                                          "date":  "2026-12-11",
+                                          "commit":  "2581192",
+                                          "rapport":  "docs/mesures/o5-2026-12-11.md",
+                                          "series":  3,
+                                          "charge_cpu_pct":  69
+                                      }
+                    }
+                ]
+}

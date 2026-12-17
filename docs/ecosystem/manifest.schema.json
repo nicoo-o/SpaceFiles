@@ -12,6 +12,8 @@
     "exe": { "type": "string", "description": "Chemin complet de l'exécutable" },
     "pipe": { "type": "string", "description": "Nom du tube : Eco.<app>.<utilisateur> sous le préfixe des tubes nommés Windows" },
     "protocol": { "type": "integer", "minimum": 1, "description": "Version du protocole parlée" },
+    "pid": { "type": "integer", "minimum": 1, "description": "Facultatif (QA1-05) : pid du processus qui sert le tube. Un indice, jamais une preuve : processus mort ou pid réutilisé = manifeste ignoré par le lecteur" },
+    "startedAt": { "type": "string", "format": "date-time", "description": "Facultatif (QA1-05) : heure de création du processus, ISO 8601 UTC (AAAA-MM-JJThh:mm:ssZ). Sert à reconnaître un pid réutilisé" },
     "capabilities": { "type": "array", "items": { "type": "string" } },
     "settingsSchema": { "type": "object", "description": "Schéma des réglages que le Hub peut afficher ; absent : lien profond seulement" },
     "settingsLink": { "type": "string", "description": "Lien profond vers les réglages (spacefiles://settings)" }

@@ -1,0 +1,23 @@
+froid 1 : 844 ms
+froid 2 : 877 ms
+froid 3 : 853 ms
+froid 4 : 831 ms
+froid 5 : 791 ms
+froid 6 : 803 ms
+froid 7 : 771 ms
+froid 8 : 839 ms
+froid 9 : 910 ms
+froid 10 : 850 ms
+chaud 1 : 249 ms
+chaud 2 : 266 ms
+chaud 3 : 266 ms
+chaud 4 : 263 ms
+chaud 5 : 266 ms
+chaud 6 : 264 ms
+chaud 7 : 279 ms
+chaud 8 : 263 ms
+chaud 9 : 264 ms
+chaud 10 : 262 ms
+froid : n=10 m‚diane=841,50 ms p95=910,00 ms min=771,00 ms max=910,00 ms
+chaud : n=10 m‚diane=264,00 ms p95=279,00 ms min=249,00 ms max=279,00 ms
+lancements o— la fenˆtre lanc‚e est pass‚e au premier plan : 0 sur 20

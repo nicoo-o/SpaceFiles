@@ -15,7 +15,7 @@ pub(crate) unsafe fn vider_corbeille(hwnd: HWND, f: &mut Fenetre) {
         if reglages::animations_actives() {
             f.app.vidage = Some((std::time::Instant::now(), avant));
         }
-        f.app.annoncer("CORBEILLE VIDEE", false);
+        f.app.annoncer("CORBEILLE VIDÉE", false);
         crate::app::toaster("Corbeille vidée");
         sons::jouer(sons::Son::Corbeille);
         animer(hwnd, f);
@@ -57,7 +57,7 @@ pub(crate) unsafe fn lire_texte_image(hwnd: HWND, f: &mut Fenetre) {
         return;
     }
     if !ocr::reserver() {
-        f.app.annoncer("UNE LECTURE EST DEJA EN COURS (AUTRE FENETRE POSSIBLE)", true);
+        f.app.annoncer("UNE LECTURE EST DÉJÀ EN COURS (AUTRE FENÊTRE POSSIBLE)", true);
         return;
     }
     f.app.annoncer("LECTURE…", false);
@@ -72,7 +72,7 @@ pub(crate) unsafe fn texte_lu(hwnd: HWND, f: &mut Fenetre, r: ocr::Resultat) {
             let Some(dossier) = reglages::dossier_donnees(true) else { return };
             let _ = std::fs::create_dir_all(&dossier);
             if std::fs::write(dossier.join(&fichier), t).is_err() {
-                f.app.annoncer("TEXTE NON ECRIT", true);
+                f.app.annoncer("TEXTE NON ÉCRIT", true);
                 return;
             }
             f.app.a_reselectionner = vec![fichier];
@@ -220,6 +220,7 @@ pub(crate) unsafe fn ouvrir_onglets_copies(hwnd: HWND, f: &mut Fenetre, dossiers
     fermer_menu(f);
     f.palette = None;
     f.lot = None;
+    f.carte_conv = None;
     f.galerie = None;
     f.depot_droit = None;
     f.app.annuler_renommage();
@@ -324,6 +325,7 @@ pub(crate) unsafe fn ouvrir_ici(hwnd: HWND, f: &mut Fenetre, (dossier, nom): (St
     fermer_menu(f);
     f.palette = None;
     f.lot = None;
+    f.carte_conv = None;
     f.galerie = None;
     f.depot_droit = None;
     f.app.annuler_renommage();
@@ -336,40 +338,68 @@ pub(crate) unsafe fn ouvrir_ici(hwnd: HWND, f: &mut Fenetre, (dossier, nom): (St
     let _ = InvalidateRect(hwnd, None, false);
 }
 
-/// Z4 : les deux fichiers texte choisis, comparés ligne à ligne ; le résultat s'ouvre dans l'aperçu
+/// Comparaison en cours dans son fil : une seule à la fois (deux fils sur les mêmes gros fichiers ne serviraient à rien)
+static COMPARAISON_EN_COURS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Z4 : les deux fichiers texte choisis, comparés ligne à ligne ; le résultat s'ouvre dans l'aperçu.
+/// ZR-01 : la lecture (NAS lent, OneDrive « en ligne seulement » qui s'hydrate), le calcul et l'écriture du `.diff` se font dans un
+/// fil ; la fenêtre reçoit le résultat par `WM_RAPPORT` (`Livraison`) et ne se fige plus.
 pub(crate) unsafe fn comparer_textes(hwnd: HWND, f: &mut Fenetre) {
+    use espace::rapport::livrer;
     let chemins = if f.app.sans_fichiers() { Vec::new() } else { f.app.chemins_choisis() };
     let [a, b] = chemins.as_slice() else {
-        f.app.annoncer("CHOISISSEZ DEUX FICHIERS TEXTE (CTRL+CLIC OU MAJ+FLECHES)", true);
+        f.app.annoncer("CHOISISSEZ DEUX FICHIERS TEXTE (CTRL+CLIC OU MAJ+FLÈCHES)", true);
         return;
     };
-    // Au-delà, la lecture ralentirait la fenêtre : la comparaison n'est pas faite
+    let Some(sortie) = reglages::dossier_donnees(true) else {
+        f.app.annoncer("COMPARAISON NON ÉCRITE", true);
+        return;
+    };
+    if COMPARAISON_EN_COURS.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        f.app.annoncer("UNE COMPARAISON EST DÉJÀ EN COURS", true);
+        return;
+    }
+    let (a, b, fenetre) = (a.clone(), b.clone(), hwnd.0 as isize);
+    f.app.annoncer("COMPARAISON EN COURS…", false);
+    let parti = std::thread::Builder::new().name("comparer-textes".into()).spawn(move || {
+        let r = comparer_fichiers(&a, &b, &sortie);
+        COMPARAISON_EN_COURS.store(false, std::sync::atomic::Ordering::Release);
+        livrer(fenetre, r);
+    });
+    if parti.is_err() {
+        COMPARAISON_EN_COURS.store(false, std::sync::atomic::Ordering::Release);
+        f.app.annoncer("COMPARAISON : LE FIL N'A PAS PU DÉMARRER", true);
+    }
+}
+
+/// Le travail de `comparer_textes`, à appeler **hors du fil d'interface** : refus au-delà de 5 Mo, lecture, diff, écriture du
+/// `.diff` dans `sortie`. Ne touche à aucune fenêtre : le résultat est une `Livraison` que la fenêtre applique.
+pub(crate) fn comparer_fichiers(a: &str, b: &str, sortie: &std::path::Path) -> espace::rapport::Livraison {
+    use espace::rapport::Livraison;
+    let annonce = |texte: &str, erreur: bool| Livraison::Annonce { texte: texte.to_string(), erreur };
+    // Au-delà, la lecture ralentirait trop : la comparaison n'est pas faite
     const MAX: u64 = 5 << 20;
     if [a, b].iter().any(|c| std::fs::metadata(c).map_or(true, |m| !m.is_file() || m.len() > MAX)) {
-        f.app.annoncer("DEUX FICHIERS DE MOINS DE 5 MO SONT NECESSAIRES", true);
-        return;
+        return annonce("DEUX FICHIERS DE MOINS DE 5 MO SONT NÉCESSAIRES", true);
     }
     let lire = |c: &str| std::fs::read(c).map(|o| String::from_utf8_lossy(&o).into_owned());
     let (Ok(ta), Ok(tb)) = (lire(a), lire(b)) else {
-        f.app.annoncer("LECTURE IMPOSSIBLE", true);
-        return;
+        return annonce("LECTURE IMPOSSIBLE", true);
     };
     match comparaison::diff(&ta, &tb) {
-        Ok(d) if d.is_empty() => f.app.annoncer("LES DEUX FICHIERS ONT LE MEME TEXTE", false),
+        Ok(d) if d.is_empty() => annonce("LES DEUX FICHIERS ONT LE MÊME TEXTE", false),
         Ok(d) => {
             let nom = |c: &str| c.rsplit('\\').next().unwrap_or(c).to_string();
-            let Some(dossier) = reglages::dossier_donnees(true) else { return };
-            let _ = std::fs::create_dir_all(&dossier);
+            let _ = std::fs::create_dir_all(sortie);
             let fichier = format!("{} -- {}.diff", nom(a), nom(b));
-            if std::fs::write(dossier.join(&fichier), format!("--- {a}\n+++ {b}\n{d}")).is_err() {
-                f.app.annoncer("COMPARAISON NON ECRITE", true);
-                return;
+            if std::fs::write(sortie.join(&fichier), format!("--- {a}
++++ {b}
+{d}")).is_err() {
+                return annonce("COMPARAISON NON ÉCRITE", true);
             }
-            f.app.a_reselectionner = vec![fichier];
-            f.apercu_visible = true;
-            f.app.naviguer(hwnd, Emplacement::Dossier(dossier.to_string_lossy().into_owned()));
+            Livraison::Comparaison { dossier: sortie.to_string_lossy().into_owned(), fichier }
         }
-        Err(e) => f.app.annoncer(e, true),
+        Err(e) => Livraison::Annonce { texte: e.to_string(), erreur: true },
     }
 }
 
@@ -377,7 +407,7 @@ pub(crate) unsafe fn comparer_textes(hwnd: HWND, f: &mut Fenetre) {
 pub(crate) fn demander_groupe(f: &mut Fenetre) {
     let chemins = if f.app.sans_fichiers() { Vec::new() } else { f.app.chemins_choisis() };
     if chemins.is_empty() {
-        f.app.annoncer("CHOISISSEZ D'ABORD DES ELEMENTS", true);
+        f.app.annoncer("CHOISISSEZ D'ABORD DES ÉLÉMENTS", true);
         return;
     }
     f.palette = Some(Palette::groupe(chemins));
@@ -410,7 +440,7 @@ pub(crate) unsafe fn comparer_panneaux(hwnd: HWND, f: &mut Fenetre, copier: bool
         f.vers_autre(hwnd, false);
     } else {
         f.app.annoncer(
-            format!("ICI : {seuls_ici} EN PLUS, {recents_ici} PLUS RECENTS · EN FACE : {seuls_la} EN PLUS, {recents_la} PLUS RECENTS{}", if tailles > 0 { format!(" · {tailles} TAILLES DIFFERENTES") } else { String::new() }),
+            format!("ICI : {seuls_ici} EN PLUS, {recents_ici} PLUS RÉCENTS · EN FACE : {seuls_la} EN PLUS, {recents_la} PLUS RÉCENTS{}", if tailles > 0 { format!(" · {tailles} TAILLES DIFFÉRENTES") } else { String::new() }),
             false,
         );
     }
@@ -433,7 +463,7 @@ pub(crate) unsafe fn exporter_ecarts(hwnd: HWND, f: &mut Fenetre, csv: bool) {
     let lister = |a: &App, m: &std::collections::HashMap<String, app::Ecart>| -> Vec<(String, &'static str)> {
         let mut v: Vec<(String, &'static str)> =
             a.tout.iter().filter_map(|e| m.get(&e.nom.to_lowercase()).filter(|x| **x != app::Ecart::Pareil).map(|x| (e.nom.clone(), x.libelle()))).collect();
-        v.sort_by_key(|(n, _)| n.to_lowercase());
+        crate::tri::trier_par_cle(&mut v, |(n, _)| n.to_lowercase());
         v
     };
     // Côté « en face » : seulement ce qui n'existe pas ici (le reste est déjà dit du côté « ici », vu de l'autre sens)
@@ -441,33 +471,59 @@ pub(crate) unsafe fn exporter_ecarts(hwnd: HWND, f: &mut Fenetre, csv: bool) {
     let sortie = if csv { comparaison::ecarts_csv } else { comparaison::ecarts_markdown };
     let texte = sortie(d_ici, d_la, &lister(&f.app, &ici), &en_face);
     operations::copier_texte(hwnd, &texte);
-    f.app.annoncer(format!("ECARTS COPIES EN {} : {} ICI, {} EN FACE", if csv { "CSV" } else { "MARKDOWN" }, lister(&f.app, &ici).len(), en_face.len()), false);
+    f.app.annoncer(format!("ÉCARTS COPIES EN {} : {} ICI, {} EN FACE", if csv { "CSV" } else { "MARKDOWN" }, lister(&f.app, &ici).len(), en_face.len()), false);
 }
 
-/// Rouvre les onglets d'une session nommée, après ceux qui sont ouverts
+/// Place dans la barre du `k`-ième onglet rouvert : ils s'insèrent juste après l'onglet courant (`nouvel_onglet`)
+fn place_rouverte(courant: usize, k: usize) -> usize {
+    courant + 1 + k
+}
+
+/// Rouvre les onglets d'une session nommée, juste après l'onglet courant
 pub(crate) unsafe fn ouvrir_session(hwnd: HWND, f: &mut Fenetre, nom: &str) {
     let Some(ligne) = reglages::actuels().sessions.into_iter().find(|x| x.split('|').next() == Some(nom)) else { return };
-    let emps: Vec<Emplacement> = reglages::onglets_de_session(&ligne).into_iter().filter_map(depuis_session).collect();
+    // Le rang enregistré accompagne chaque onglet : un dossier disparu ne décale ni les vues ni l'onglet actif
+    let emps: Vec<(usize, Emplacement)> = reglages::onglets_de_session(&ligne).into_iter().enumerate().filter_map(|(k, x)| Some((k, depuis_session(x)?))).collect();
     if emps.is_empty() {
-        f.app.annoncer(format!("SESSION « {nom} » : PLUS AUCUN DOSSIER N'EXISTE"), true);
+        f.app.annoncer(format!("ESPACE « {nom} » : PLUS AUCUN DOSSIER N'EXISTE"), true);
         return;
     }
     let n = emps.len();
-    let debut = f.nb_onglets();
-    for e in emps {
+    let courant = f.rang;
+    let actif = reglages::champ_de_session(&ligne, "actif").and_then(|v| v.parse::<usize>().ok()).and_then(|a| emps.iter().position(|(k, _)| *k == a));
+    for (k, e) in emps {
         f.nouvel_onglet(hwnd, e);
+        if let Some(vue) = reglages::vue_de_session(&ligne, k) {
+            // Sans mémoriser : rouvrir un espace ne change pas la vue enregistrée des dossiers
+            f.app.changer_affichage(hwnd, vue);
+        }
+    }
+    if let Some(v) = reglages::champ_de_session(&ligne, "apercu") {
+        f.apercu_visible = v == "1";
+        f.apercu_demande = None;
     }
     // L'onglet qui était actif à l'enregistrement redevient l'onglet actif (seulement s'il fait partie de ceux rouverts)
-    if let Some(a) = reglages::champ_de_session(&ligne, "actif").and_then(|v| v.parse::<usize>().ok()).filter(|&a| a < n) {
-        f.aller_onglet(debut + a);
+    if let Some(a) = actif {
+        f.aller_onglet(place_rouverte(courant, a));
     }
     // Dossier du second panneau : rouvert s'il existe encore et si le double panneau n'est pas déjà ouvert
     let face = reglages::champ_de_session(&ligne, "face").and_then(depuis_session);
+    let face_ignoree = face.is_some() && f.second.is_some();
     let avec_face = face.is_some() && f.second.is_none();
     if let (Some(e), true) = (face, avec_face) {
         f.double_panneau_sur(hwnd, e);
     }
-    f.app.annoncer(format!("SESSION « {nom} » · {n} ONGLET{} OUVERT{}{}", if n > 1 { "S" } else { "" }, if n > 1 { "S" } else { "" }, if avec_face { " · DOUBLE PANNEAU" } else { "" }), false);
+    // Le second panneau déjà ouvert n'est pas touché : on le dit au lieu de laisser croire que la session l'a rouvert (QFN4-a)
+    f.app.annoncer(
+        format!(
+            "ESPACE « {nom} » · {n} ONGLET{} OUVERT{}{}{}",
+            if n > 1 { "S" } else { "" },
+            if n > 1 { "S" } else { "" },
+            if avec_face { " · DOUBLE PANNEAU" } else { "" },
+            if face_ignoree { " · DOUBLE PANNEAU DÉJÀ OUVERT, DOSSIER DE FACE IGNORÉ" } else { "" }
+        ),
+        false,
+    );
     let _ = InvalidateRect(hwnd, None, false);
 }
 
@@ -484,7 +540,7 @@ pub(crate) fn changer_colonnes(f: &Fenetre, nouvelles: impl Fn(u32) -> u32) {
 pub(crate) fn ouvrir_lot(f: &mut Fenetre) {
     match f.app.commencer_lot() {
         Some(l) => f.lot = Some(l),
-        None => f.app.annoncer("CHOISISSEZ LES ELEMENTS A RENOMMER, DANS UN DOSSIER", true),
+        None => f.app.annoncer("CHOISISSEZ LES ÉLÉMENTS À RENOMMER, DANS UN DOSSIER", true),
     }
 }
 
@@ -513,7 +569,7 @@ pub(crate) unsafe fn ouvrir_galerie(hwnd: HWND, f: &mut Fenetre) {
     let web = g.web;
     // Source affiché au lieu de la page : le dire une fois, sinon le source brut passe pour un défaut d'affichage (repli essayé le 14/11)
     if !web && chemin.is_some() && crate::webvue::est_web(&e.ext) {
-        let message = if sur_reseau { "PAGE SUR LE RESEAU · SOURCE AFFICHE" } else { "WEBVIEW2 ABSENT · SOURCE DE LA PAGE AFFICHE" };
+        let message = if sur_reseau { "PAGE SUR LE RÉSEAU · SOURCE AFFICHÉE" } else { "WEBVIEW2 ABSENT · SOURCE DE LA PAGE AFFICHE" };
         f.app.annoncer(message, false);
     }
     // Office, RTF… : gestionnaire d'aperçu de Windows, seulement si l'auteur l'a activé (P-01) ; l'aperçu habituel sert de repli
@@ -572,7 +628,7 @@ unsafe fn synchroniser_systeme(hwnd: HWND, f: &mut Fenetre) {
     let k = f.dpi / 96.0;
     let rect = RECT { left: (x * k).round() as i32, top: (y * k).round() as i32, right: ((x + w) * k).round() as i32, bottom: ((y + hz) * k).round() as i32 };
     // La fenêtre du gestionnaire (autre processus) passe au-dessus de notre dessin : on la cache sous la palette, un menu ou un toast
-    let masque = f.palette.is_some() || f.menu.is_some() || f.app.menu_barre.is_some() || !crate::app::toasts_vivants().is_empty();
+    let masque = f.palette.is_some() || f.carte_conv.is_some() || f.visite.is_some() || f.menu.is_some() || f.app.menu_barre.is_some() || !crate::app::toasts_vivants().is_empty();
     crate::hote_apercu::synchroniser(hwnd, Some((chemin.as_str(), ext.as_str(), rect)), masque);
 }
 
@@ -703,5 +759,66 @@ mod tests_onglets_copies {
         assert_eq!(prendre_onglets_recus(7), vec!["C:/a".to_string(), "C:/b".to_string()]);
         assert_eq!(prendre_onglets_recus(7), Vec::<String>::new());
         assert_eq!(prendre_onglets_recus(9), vec!["C:/z".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod tests_comparer_fichiers {
+    use super::*;
+    use espace::rapport::Livraison;
+
+    /// Dossier jetable sous %TEMP%, nom unique par test
+    fn jetable(nom: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("sf-zr01-{}-{nom}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn comparer_fichiers_ecrit_le_diff_hors_du_fil_d_interface() {
+        let d = jetable("diff");
+        let (a, b) = (d.join("a.txt"), d.join("b.txt"));
+        std::fs::write(&a, "un
+deux
+").unwrap();
+        std::fs::write(&b, "un
+DEUX
+").unwrap();
+        let sortie = d.join("sortie");
+        let r = comparer_fichiers(a.to_str().unwrap(), b.to_str().unwrap(), &sortie);
+        let Livraison::Comparaison { dossier, fichier } = r else { panic!("une comparaison était attendue : {r:?}") };
+        assert_eq!(fichier, "a.txt -- b.txt.diff");
+        assert!(std::fs::read_to_string(std::path::Path::new(&dossier).join(&fichier)).unwrap().contains("DEUX"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn comparer_fichiers_dit_les_cas_sans_diff() {
+        let d = jetable("cas");
+        let (a, b) = (d.join("a.txt"), d.join("b.txt"));
+        std::fs::write(&a, "pareil
+").unwrap();
+        std::fs::write(&b, "pareil
+").unwrap();
+        let (sa, sb) = (a.to_str().unwrap(), b.to_str().unwrap());
+        assert_eq!(comparer_fichiers(sa, sb, &d), Livraison::Annonce { texte: "LES DEUX FICHIERS ONT LE MÊME TEXTE".into(), erreur: false });
+        // Un fichier absent, puis un dossier : refus annoncé en rouge, rien d'écrit
+        let absent = d.join("absent.txt");
+        assert!(matches!(comparer_fichiers(sa, absent.to_str().unwrap(), &d), Livraison::Annonce { erreur: true, .. }));
+        assert!(matches!(comparer_fichiers(sa, d.to_str().unwrap(), &d), Livraison::Annonce { erreur: true, .. }));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod tests_espace {
+    #[test]
+    fn onglets_rouverts_apres_le_courant_sans_memoriser_la_vue() {
+        // 5 onglets, le 2e courant : les rouverts prennent les places 2, 3… et non 5, 6…
+        assert_eq!((super::place_rouverte(1, 0), super::place_rouverte(1, 2)), (2, 4));
+        let source = include_str!("fichiers.rs");
+        let corps = &source[source.find("fn ouvrir_session(").unwrap()..source.find("fn changer_colonnes(").unwrap()];
+        assert!(corps.contains("changer_affichage(") && !corps.contains("choisir_vue("));
     }
 }

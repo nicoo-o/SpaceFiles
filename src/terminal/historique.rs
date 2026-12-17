@@ -262,25 +262,26 @@ pub fn charger(chemin: &Path) -> Historique {
     }
 }
 
-/// Ajoute une entrée à la fin du fichier (le doublon éventuel est replié à la relecture). Une erreur d'écriture est sans suite :
-/// l'historique reste en mémoire.
+/// Ajoute une entrée à la fin du fichier (le doublon éventuel est replié à la relecture). Une erreur d'écriture ne bloque rien :
+/// l'historique reste en mémoire, mais elle est journalisée (sinon il se perd à la fermeture sans laisser de trace).
 pub fn ajouter_au_fichier(chemin: &Path, e: &Entree) {
     use std::io::Write;
     if let Some(parent) = chemin.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        if let Err(err) = std::fs::create_dir_all(parent) {
+            crate::journal::ecrire(crate::journal::Niveau::Erreur, "terminal", &format!("dossier de l'historique non créé : {err}"));
+            return;
+        }
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(chemin) {
-        let _ = writeln!(f, "{}", ligne_de_fichier(e));
+    let ecrit = std::fs::OpenOptions::new().create(true).append(true).open(chemin).and_then(|mut f| writeln!(f, "{}", ligne_de_fichier(e)));
+    if let Err(err) = ecrit {
+        crate::journal::ecrire(crate::journal::Niveau::Erreur, "terminal", &format!("entrée de l'historique non enregistrée : {err}"));
     }
 }
 
-/// Réécrit le fichier d'après la mémoire (écriture dans un fichier voisin puis renommage : une coupure ne laisse pas un
-/// fichier tronqué). À faire quand le fichier a trop grossi.
+/// Réécrit le fichier d'après la mémoire par l'écriture atomique commune (temporaire unique, `sync_all`, renommage vérifié :
+/// une coupure ne laisse ni fichier tronqué ni fichier vide). À faire quand le fichier a trop grossi.
 pub fn reecrire(chemin: &Path, h: &Historique) {
-    let voisin = chemin.with_extension("tmp");
-    if std::fs::write(&voisin, h.vers_texte()).is_ok() && std::fs::rename(&voisin, chemin).is_err() {
-        let _ = std::fs::remove_file(&voisin);
-    }
+    crate::atomique::ecrire_journalise(chemin, h.vers_texte().as_bytes(), "terminal");
 }
 
 #[cfg(test)]

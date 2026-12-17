@@ -15,8 +15,10 @@ pub enum Commande {
     FermerOnglet,
     RouvrirOnglet,
     Reglages,
-    /// Page ESPACE : où est passée la place (E1)
+    /// Section « Santé du PC » (ESPACE), sur sa page par défaut
     Espace,
+    /// Entrée directe sur une page de la section : rang dans `espace::PAGES`
+    PageSante(usize),
     Terminal,
     VsCode,
     CheminWsl,
@@ -27,12 +29,27 @@ pub enum Commande {
     Aide,
     ChercherReglage,
     Journal,
+    /// QP5-a, N53 : rapport de support (un fichier texte sans donnée personnelle sous %TEMP%), rien n'est envoyé
+    DossierProbleme,
     Operations,
     Debloquer,
     ImageJpg,
     ImagePng,
     ImageReduire,
     ImageSansMeta,
+    /// Conversion vers le format de rang `k` de `images::CANDIDATS` (proposée seulement si WIC sait l'écrire sur ce PC)
+    ImageVers(usize),
+    /// Conversion audio vers le format de rang `k` de `audio::CANDIDATS` (proposée seulement si ce PC sait l'écrire)
+    AudioVers(usize),
+    /// Vidéo ou audio par ffmpeg : rang dans `media_ffmpeg::FORMATS`
+    MediaVers(usize),
+    /// Conversion de documents (PDF, images, 7z, CSV)
+    Document(crate::documents::Doc),
+    AudioAnnuler,
+    /// ffmpeg à la demande (C4) : télécharger et supprimer ouvrent la carte de consentement
+    FfmpegTelecharger,
+    FfmpegSupprimer,
+    FfmpegAnnuler,
     Zip,
     SeptZip,
     Extraire,
@@ -92,6 +109,8 @@ pub enum Commande {
     NouveauGroupe,
     TaillesDossiers,
     Administrateur,
+    ActiverRapportsPlantage,
+    DesactiverRapportsPlantage,
     /// Regrouper l'affichage : rang dans Regroupement::TOUS
     Regrouper(u8),
     Historique,
@@ -100,6 +119,8 @@ pub enum Commande {
     Synchroniser,
     Sessions,
     Doublons,
+    /// N1 : orphelins du dossier courant
+    Orphelins,
     Chronologie,
     Note,
     RegleRangement,
@@ -142,6 +163,29 @@ pub enum Commande {
     SaisirCheminSecondaire,
     /// Passer d'un panneau à l'autre (Tab en double panneau)
     BasculerPanneau,
+    /// F2 : relancer la visite guidée du premier lancement
+    RevoirVisite,
+    /// N4 : comparer le SHA-256 du fichier à une empreinte collée ou saisie
+    VerifierEmpreinte,
+    /// N14 : chemin en `file://`, et en UNC pour un lecteur réseau
+    CheminUrl,
+    CheminUnc,
+    /// N16 : sélectionner par motif (`*.jpg`, `!` pour « tout sauf »)
+    SelectionMotif,
+    /// N28 : ouvrir le dossier dans un terminal, PowerShell, WSL ou l'éditeur
+    OuvrirIci(crate::idees::Programme),
+    /// N12 : créer une arborescence depuis un modèle, enregistrer un dossier comme modèle
+    CreerDepuisModele,
+    EnregistrerModele,
+    /// N20 : suivre la fin d'un journal dans le volet
+    SuivreJournal,
+    /// N29 : cible et liens durs de l'élément ; créer un lien
+    VoirLiens,
+    CreerLien,
+    /// N5 : dossiers où « Tout le monde » peut écrire
+    DroitsEcriture,
+    /// N6 : partages de ce PC et sessions entrantes
+    Partages,
 }
 
 /// Fonction expérimentale (gelée par le réglage `experimental`) qu'une commande utilise : la sauvegarde vers un NAS
@@ -157,6 +201,28 @@ pub fn commande_experimentale(c: Commande) -> Option<crate::reglages::Experiment
 
 /// Une commande est-elle atteignable (palette, menus, raccourcis) avec ce réglage ?
 pub fn commande_permise(experimental: bool, c: Commande) -> bool {
+    // Un format que WIC ne sait pas écrire sur ce PC n'est jamais proposé
+    if let Commande::ImageVers(k) = c {
+        if crate::images::format_propose(k).is_none() {
+            return false;
+        }
+    }
+    // Même règle pour les formats audio (encodeurs Media Foundation)
+    if let Commande::AudioVers(k) = c {
+        if !crate::audio::format_propose(k) {
+            return false;
+        }
+    }
+    // ffmpeg : on ne propose que ce qui a un sens (télécharger s'il manque, supprimer s'il est là, annuler pendant le téléchargement)
+    let ffmpeg = match c {
+        Commande::FfmpegTelecharger => Some(crate::ffmpeg::situation() == (false, false)),
+        Commande::FfmpegSupprimer => Some(crate::ffmpeg::situation() == (true, false)),
+        Commande::FfmpegAnnuler => Some(crate::ffmpeg::situation().1),
+        _ => None,
+    };
+    if ffmpeg == Some(false) {
+        return false;
+    }
     commande_experimentale(c).is_none_or(|g| crate::reglages::fonction_experimentale_permise(experimental, g)) && crate::profil::commande_visible(crate::profil::actuel(), c)
 }
 
@@ -187,6 +253,22 @@ pub fn touche_effective(i: usize, raccourcis: &[String]) -> String {
         .map_or_else(|| c.2.to_string(), |(t, _)| t.trim().to_uppercase())
 }
 
+/// Touche à montrer pour une commande dans la palette et les menus : celle que l'auteur a choisie dans RÉGLAGES, sinon
+/// celle de la table (défaut noté aux lots 11a, n° 2 : la touche réaffectée s'affichait fausse).
+pub fn raccourci_affiche(c: Commande, defaut: &str) -> String {
+    raccourci_ou(defaut, crate::reglages::touche_de_commande(&format!("{c:?}").to_uppercase()))
+}
+
+/// Touche en vigueur d'une commande de la table (vide : aucune) : pour les bulles et les états vides
+pub fn touche_de(c: Commande) -> String {
+    COMMANDES.iter().find(|x| x.0 == c).map(|x| raccourci_affiche(x.0, x.2)).unwrap_or_default()
+}
+
+/// Cœur de `raccourci_affiche`, sans état global (tests) : le choix de l'auteur l'emporte, sauf pour une commande sans touche
+fn raccourci_ou(defaut: &str, choisie: Option<String>) -> String {
+    choisie.unwrap_or_else(|| defaut.to_string())
+}
+
 /// Qui tient déjà `combo` ? Le libellé de l'autre commande (ou de la touche fixe), sans compter la commande `i` elle-même.
 /// Une touche que sa commande a quittée est libre. `None` : on peut la donner.
 pub fn occupant(combo: &str, i: usize, raccourcis: &[String]) -> Option<&'static str> {
@@ -209,7 +291,7 @@ pub fn raccourcis_avec(raccourcis: &[String], i: usize, combo: Option<&str>) -> 
 }
 
 pub const COMMANDES: &[(Commande, &str, &str, &str)] = &[
-    (Commande::Ouvrir, "OUVRIR", "ENTREE", "open lancer"),
+    (Commande::Ouvrir, "OUVRIR", "ENTRÉE", "open lancer"),
     (Commande::OuvrirOnglet, "OUVRIR DANS UN NOUVEL ONGLET", "CLIC MILIEU", "tab"),
     (Commande::OuvrirAvec, "OUVRIR AVEC…", "", "programme application choisir"),
     (Commande::Couper, "COUPER", "CTRL+X", "cut deplacer"),
@@ -218,96 +300,147 @@ pub const COMMANDES: &[(Commande, &str, &str, &str)] = &[
     (Commande::Renommer, "RENOMMER", "F2", "rename nom"),
     (Commande::Supprimer, "SUPPRIMER (CORBEILLE)", "SUPPR", "effacer delete corbeille"),
     (Commande::Partager, "PARTAGER", "", "share envoyer"),
-    (Commande::Proprietes, "PROPRIETES", "ALT+ENTREE", "infos details properties"),
+    (Commande::Proprietes, "PROPRIÉTÉS", "ALT+ENTRÉE", "infos details properties"),
     (Commande::NouveauFichier, "NOUVEAU FICHIER TEXTE", "", "creer txt document"),
     (Commande::TrierNom, "TRIER PAR NOM", "", "ordre tri alphabetique"),
     (Commande::TrierDate, "TRIER PAR DATE", "", "ordre tri recent modification"),
     (Commande::TrierType, "TRIER PAR TYPE", "", "ordre tri extension"),
     (Commande::TrierTaille, "TRIER PAR TAILLE", "", "ordre tri poids"),
     (Commande::TrierCroissant, "ORDRE CROISSANT", "", "tri ascendant"),
-    (Commande::TrierDecroissant, "ORDRE DECROISSANT", "", "tri descendant inverse"),
+    (Commande::TrierDecroissant, "ORDRE DÉCROISSANT", "", "tri descendant inverse"),
     (Commande::TaillesDossiers, "CALCULER LA TAILLE DES DOSSIERS", "ESPACE · DOSSIER", "poids taille dossier calcul"),
     (Commande::Administrateur, "ROUVRIR CE DOSSIER EN ADMINISTRATEUR", "CTRL+MAJ+A", "admin droits eleve acces refuse"),
-    (Commande::NouveauGroupe, "AJOUTER A UN GROUPE…", "CTRL+G", "groupe tag etiquette creer collection"),
-    (Commande::Melanger, "FICHIERS ET DOSSIERS MELANGES", "", "tri dossiers d'abord melanger"),
+    (Commande::NouveauGroupe, "AJOUTER À UN GROUPE…", "CTRL+G", "groupe tag etiquette creer collection"),
+    (Commande::Melanger, "FICHIERS ET DOSSIERS MÉLANGÉS", "", "tri dossiers d'abord melanger"),
     (Commande::Comparer, "COMPARER LES DEUX PANNEAUX", "CTRL+MAJ+F6", "differences double panneau comparer dossiers"),
     (Commande::Synchroniser, "SYNCHRONISER VERS L'AUTRE PANNEAU", "", "copier manquants plus recents miroir sauvegarde"),
-    (Commande::EnregistrerSession, "ENREGISTRER LES ONGLETS EN SESSION…", "", "session projet onglets sauver nommer"),
-    (Commande::Sessions, "SESSIONS D'ONGLETS", "", "session projet onglets ouvrir"),
+    (Commande::EnregistrerSession, "ENREGISTRER L'ESPACE DE TRAVAIL…", "", "session projet onglets volet vue sauver nommer"),
+    (Commande::Sessions, "ESPACES DE TRAVAIL", "", "session projet onglets ouvrir renommer oublier"),
     (Commande::Doublons, "CHERCHER LES DOUBLONS ICI", "", "doublons identiques copies place gagner nettoyer"),
+    (Commande::Orphelins, "CHERCHER LES ORPHELINS ICI", "", "orphelins fichiers vides dossiers vides raccourcis casses lnk nettoyer"),
     (Commande::Chronologie, "CHRONOLOGIE EN POINTS", "", "jours dates calendrier frise timeline"),
     (Commande::Note, "NOTE DU DOSSIER…", "", "note memo post-it commentaire epingler rappel"),
     (Commande::RegleRangement, "RÈGLE DE RANGEMENT… (PDF > DOSSIER)", "", "ranger rangement regle trier telechargements automatique hazel"),
-    (Commande::LignesDossier, "DENSITE DES LIGNES DE CE DOSSIER : COMPACT / CONFORT", "", "compacte confort hauteur lignes dossier"),
-    (Commande::DossierParDefaut, "CE DOSSIER : COLONNES ET LIGNES PAR DEFAUT", "", "oublier reinitialiser colonnes lignes dossier"),
-    (Commande::AjouterPlateau, "AJOUTER LA SELECTION AU PLATEAU", "", "plateau tampon temporaire depot panier etagere"),
+    (Commande::LignesDossier, "DENSITÉ DES LIGNES DE CE DOSSIER : COMPACT / CONFORT", "", "compacte confort hauteur lignes dossier"),
+    (Commande::DossierParDefaut, "CE DOSSIER : COLONNES ET LIGNES PAR DÉFAUT", "", "oublier reinitialiser colonnes lignes dossier"),
+    (Commande::AjouterPlateau, "AJOUTER LA SÉLECTION AU PLATEAU", "", "plateau tampon temporaire depot panier etagere"),
     (Commande::SauvegardeDestination, "SAUVEGARDE : CHOISIR LE DOSSIER DE DESTINATION (NAS)", "", "sauvegarde backup nas zimaos destination choisir"),
-    (Commande::SauvegardeAjouter, "SAUVEGARDE : AJOUTER LE DOSSIER OUVERT A LA LISTE", "", "sauvegarde backup nas ajouter dossier liste"),
+    (Commande::SauvegardeAjouter, "SAUVEGARDE : AJOUTER LE DOSSIER OUVERT À LA LISTE", "", "sauvegarde backup nas ajouter dossier liste"),
     (Commande::SauvegardeVider, "SAUVEGARDE : VIDER LA LISTE DES DOSSIERS", "", "sauvegarde backup vider liste retirer"),
     (Commande::SauvegardeLancer, "SAUVEGARDE : LANCER LA COPIE VERS LE NAS", "", "sauvegarde backup nas lancer copier un clic"),
     (Commande::LireTexteImage, "LIRE LE TEXTE DE L'IMAGE OU DU PDF CHOISI (OCR)", "", "ocr texte image scan pdf reconnaissance lire"),
-    (Commande::ListerTelephones, "TELEPHONES ET APPAREILS MTP BRANCHES", "", "telephone mtp android appareil portable branche usb"),
+    (Commande::ListerTelephones, "TÉLÉPHONES ET APPAREILS MTP BRANCHÉS", "", "telephone mtp android appareil portable branche usb"),
+    (Commande::ActiverRapportsPlantage, "ACTIVER LES RAPPORTS DE PLANTAGE", "", "plantage crash minidump dump rapport erreur diagnostic"),
+    (Commande::DesactiverRapportsPlantage, "DÉSACTIVER LES RAPPORTS DE PLANTAGE", "", "plantage crash minidump dump rapport erreur diagnostic arreter"),
     (Commande::ModeCapture, "MODE CAPTURE : MASQUER OU MONTRER LES NOMS CHOISIS", "", "capture partage ecran flou masquer noms confidentiel"),
-    (Commande::EpinglerAccesRapide, "EPINGLER MES DOSSIERS DANS L'ACCES RAPIDE DE WINDOWS", "", "acces rapide epingler dossiers boites ouvrir enregistrer dialogues"),
-    (Commande::OuvrirJournalOperations, "OUVRIR LE JOURNAL DES OPERATIONS (CSV)", "", "journal csv operations historique copies suppressions traces"),
+    (Commande::EpinglerAccesRapide, "ÉPINGLER MES DOSSIERS DANS L'ACCÈS RAPIDE DE WINDOWS", "", "acces rapide epingler dossiers boites ouvrir enregistrer dialogues"),
+    (Commande::OuvrirJournalOperations, "OUVRIR LE JOURNAL DES OPÉRATIONS (CSV)", "", "journal csv operations historique copies suppressions traces"),
     (Commande::VoirPlateau, "VOIR LE PLATEAU", "", "plateau tampon temporaire depot panier etagere"),
     (Commande::DeposerPlateau, "COPIER LE PLATEAU ICI", "", "plateau deposer copier tampon panier"),
-    (Commande::DeplacerPlateau, "DEPLACER LE PLATEAU ICI", "", "plateau deposer deplacer tampon panier"),
+    (Commande::DeplacerPlateau, "DÉPLACER LE PLATEAU ICI", "", "plateau deposer deplacer tampon panier"),
     (Commande::ViderPlateau, "VIDER LE PLATEAU", "", "plateau effacer retirer tampon panier"),
     (Commande::ComparerTextes, "COMPARER LES DEUX FICHIERS TEXTE CHOISIS", "", "comparer diff differences texte fichiers lignes"),
-    (Commande::ExporterEcarts, "COPIER LES ECARTS DES DEUX PANNEAUX (MARKDOWN)", "", "exporter ecarts differences double panneau comparer markdown presse-papiers synchronisation trace"),
-    (Commande::ExporterEcartsCsv, "COPIER LES ECARTS DES DEUX PANNEAUX (CSV)", "", "exporter ecarts differences double panneau comparer csv tableur excel presse-papiers synchronisation"),
-    (Commande::ArracherOnglet, "ARRACHER L'ONGLET DANS UNE NOUVELLE FENETRE", "", "onglet detacher fenetre separer arracher"),
-    (Commande::RattacherFenetre, "RATTACHER CETTE FENETRE A UNE AUTRE", "", "onglets fusionner rattacher fenetre regrouper"),
+    (Commande::ExporterEcarts, "COPIER LES ÉCARTS DES DEUX PANNEAUX (MARKDOWN)", "", "exporter ecarts differences double panneau comparer markdown presse-papiers synchronisation trace"),
+    (Commande::ExporterEcartsCsv, "COPIER LES ÉCARTS DES DEUX PANNEAUX (CSV)", "", "exporter ecarts differences double panneau comparer csv tableur excel presse-papiers synchronisation"),
+    (Commande::ArracherOnglet, "ARRACHER L'ONGLET DANS UNE NOUVELLE FENÊTRE", "", "onglet detacher fenetre separer arracher"),
+    (Commande::RattacherFenetre, "RATTACHER CETTE FENÊTRE À UNE AUTRE", "", "onglets fusionner rattacher fenetre regrouper"),
     (Commande::VoirPanneau, "VOIR LE PANNEAU DE CONFIGURATION ICI", "", "panneau configuration controlpanel parametres reglages windows"),
     (Commande::VoirCorbeille, "VOIR LA CORBEILLE ICI", "", "corbeille supprimes restaurer poubelle shell recyclebin"),
-    (Commande::Restaurer, "RESTAURER LA SELECTION (CORBEILLE)", "", "corbeille remettre annuler suppression"),
-    (Commande::Ejecter, "EJECTER LE DISQUE AMOVIBLE", "", "usb cle disque externe retirer demonter eject"),
-    (Commande::NonFiable,"DOSSIER NON FIABLE : MARQUER / DEMARQUER", "", "securite confiance aperçu apercu vignettes git telecharge suspect"),
-    (Commande::Ranger, "RANGER CE DOSSIER SELON LES REGLES", "", "ranger rangement regles telechargements classer"),
+    (Commande::Restaurer, "RESTAURER LA SÉLECTION (CORBEILLE)", "", "corbeille remettre annuler suppression"),
+    (Commande::Ejecter, "ÉJECTER LE DISQUE AMOVIBLE", "", "usb cle disque externe retirer demonter eject"),
+    (Commande::NonFiable,"DOSSIER NON FIABLE : MARQUER / DÉMARQUER", "", "securite confiance aperçu apercu vignettes git telecharge suspect"),
+    (Commande::Ranger, "RANGER CE DOSSIER SELON LES RÈGLES", "", "ranger rangement regles telechargements classer"),
     (Commande::Essentiel, "MODE ESSENTIEL", "F9", "essentiel recents epingles focus calme minimal"),
     (Commande::Arbre, "ARBORESCENCE : ALLER DANS L'ARBRE DU VOLET", "CTRL+MAJ+B", "arbre dossiers volet navigation"),
-    (Commande::GlyphDossier, "GLYPH DU DOSSIER…", "", "glyph motif points icone dossier personnaliser"),
+    (Commande::GlyphDossier, "GLYPHE DU DOSSIER…", "", "glyph motif points icone dossier personnaliser"),
     (Commande::ViderCorbeille, "VIDER LA CORBEILLE", "", "corbeille vider poubelle nettoyer"),
     (Commande::PoidsSonore, "POIDS SONORE", "", "son tic survol taille dossier poids"),
-    (Commande::PartageProche, "PARTAGE A PROXIMITE", "", "telephone android nothing phone link partager envoyer proche"),
+    (Commande::PartageProche, "PARTAGE À PROXIMITÉ", "", "telephone android nothing phone link partager envoyer proche"),
     (Commande::Palette, "PALETTE DE COMMANDES", "CTRL+K", "palette commandes chercher lancer"),
     (Commande::PaletteSecondaire, "PALETTE DE COMMANDES (SECONDE TOUCHE)", "CTRL+MAJ+P", "palette commandes seconde touche variante"),
     (Commande::SaisirChemin, "SAISIR UN CHEMIN", "CTRL+L", "chemin adresse taper saisir"),
     (Commande::SaisirCheminSecondaire, "SAISIR UN CHEMIN (SECONDE TOUCHE)", "ALT+D", "chemin adresse taper saisir seconde touche variante"),
-    (Commande::BasculerPanneau, "PASSER A L'AUTRE PANNEAU (DOUBLE PANNEAU)", "TAB", "panneau double autre basculer tab"),
-    (Commande::Historique, "HISTORIQUE DES OPERATIONS", "CTRL+MAJ+H", "annuler defaire refaire journal copies suppressions"),
+    (Commande::BasculerPanneau, "PASSER À L'AUTRE PANNEAU (DOUBLE PANNEAU)", "TAB", "panneau double autre basculer tab"),
+    (Commande::Historique, "HISTORIQUE DES OPÉRATIONS", "CTRL+MAJ+H", "annuler defaire refaire journal copies suppressions"),
     (Commande::Regrouper(1), "REGROUPER PAR DATE", "", "sections aujourd'hui hier semaine mois grouper"),
     (Commande::Regrouper(2), "REGROUPER PAR TYPE", "", "sections extension grouper"),
     (Commande::Regrouper(3), "REGROUPER PAR TAILLE", "", "sections poids grouper"),
     (Commande::Regrouper(4), "REGROUPER PAR NOM", "", "sections lettre alphabet grouper"),
     (Commande::Regrouper(5), "REGROUPER PAR GROUPE", "", "sections tags balises grouper"),
-    (Commande::Regrouper(6), "REGROUPER PAR ORIGINE (INTERNET, NON SIGNE)", "", "quarantaine securite internet telecharge signature verifier virus"),
+    (Commande::Regrouper(6), "REGROUPER PAR ORIGINE (INTERNET, NON SIGNÉ)", "", "quarantaine securite internet telecharge signature verifier virus"),
     (Commande::Regrouper(0), "NE PLUS REGROUPER", "", "sections aucun regroupement grouper"),
-    (Commande::ToutChoisir, "TOUT SELECTIONNER", "CTRL+A", "selection tout"),
-    (Commande::InverserSelection, "INVERSER LA SELECTION", "", "selection inverse"),
+    (Commande::ToutChoisir, "TOUT SÉLECTIONNER", "CTRL+A", "selection tout"),
+    (Commande::InverserSelection, "INVERSER LA SÉLECTION", "", "selection inverse"),
     (Commande::RechercheGlobale, "CHERCHER DANS TOUT LE PC", "CTRL+MAJ+F", "index recherche globale everything"),
     (Commande::Terminal, "TERMINAL · JOURNAL ET OUVERTURE EXTERNE", "CTRL+ALT+T", "powershell console cmd wt panneau journal"),
     (Commande::VsCode, "OUVRIR DANS VS CODE", "CTRL+ALT+C", "code editeur visual studio"),
     (Commande::CheminWsl, "COPIER LE CHEMIN WSL (/MNT/C/…)", "CTRL+ALT+L", "linux bash path"),
     (Commande::CheminUnix, "COPIER LE CHEMIN UNIX (C:/…)", "CTRL+ALT+U", "slash path"),
-    (Commande::CopierChemin, "COPIER LE CHEMIN", "CTRL+MAJ+C", "path"),
+    (Commande::CopierChemin, "COPIER LE CHEMIN", "CTRL+MAJ+C", "path windows"),
+    (Commande::CheminUrl, "COPIER LE CHEMIN FILE:// (URL)", "", "url uri lien navigateur path"),
+    (Commande::CheminUnc, "COPIER LE CHEMIN UNC (RÉSEAU)", "", "partage serveur lecteur reseau path"),
+    (Commande::VerifierEmpreinte, "VÉRIFIER UNE EMPREINTE…", "", "sha256 sha-256 somme controle checksum hash comparer telechargement integrite verifier"),
+    (Commande::SelectionMotif, "SÉLECTIONNER PAR MOTIF…", "", "selection joker etoile filtre extension tout sauf choisir"),
+    (Commande::OuvrirIci(crate::idees::Programme::Terminal), "OUVRIR ICI DANS LE TERMINAL WINDOWS", "", "wt console shell dossier"),
+    (Commande::OuvrirIci(crate::idees::Programme::PowerShell), "OUVRIR ICI DANS POWERSHELL", "", "console shell dossier"),
+    (Commande::OuvrirIci(crate::idees::Programme::Wsl), "OUVRIR ICI DANS WSL", "", "linux bash console shell dossier"),
+    (Commande::OuvrirIci(crate::idees::Programme::Editeur), "OUVRIR ICI DANS L'ÉDITEUR (VS CODE)", "", "code visual studio dossier"),
     (Commande::ImageJpg, "CONVERTIR EN JPG", "", "image photo heic webp png convertir jpeg"),
     (Commande::ImagePng, "CONVERTIR EN PNG", "", "image photo convertir"),
-    (Commande::ImageReduire, "REDUIRE A 1920 PX", "", "image photo redimensionner taille plus petite compresser"),
-    (Commande::ImageSansMeta, "RETIRER LES METADONNEES", "", "image photo exif gps lieu vie privee nettoyer"),
-    (Commande::Sha256, "EMPREINTE SHA-256 (COPIEE)", "CTRL+ALT+H", "hash somme controle checksum"),
-    (Commande::Debloquer, "DEBLOQUER (RETIRER L'ORIGINE INTERNET)", "", "debloquer unblock zone identifier internet telecharge securite"),
+    (Commande::ImageVers(0), "CONVERTIR EN BMP", "", "image photo convertir bitmap"),
+    (Commande::ImageVers(1), "CONVERTIR EN GIF", "", "image photo convertir"),
+    (Commande::ImageVers(2), "CONVERTIR EN TIFF", "", "image photo convertir tif"),
+    (Commande::ImageVers(3), "CONVERTIR EN WEBP", "", "image photo convertir"),
+    (Commande::ImageVers(4), "CONVERTIR EN HEIF", "", "image photo convertir heic"),
+    (Commande::ImageVers(5), "CONVERTIR EN AVIF", "", "image photo convertir"),
+    (Commande::ImageVers(6), "CONVERTIR EN JXR", "", "image photo convertir jpegxr hdphoto wdp"),
+    (Commande::AudioVers(0), "CONVERTIR EN WAV", "", "audio son musique convertir wave"),
+    (Commande::AudioVers(1), "CONVERTIR EN MP3", "", "audio son musique convertir"),
+    (Commande::AudioVers(2), "CONVERTIR EN M4A (AAC)", "", "audio son musique convertir aac"),
+    (Commande::AudioVers(3), "CONVERTIR EN WMA", "", "audio son musique convertir windows media"),
+    (Commande::AudioVers(4), "CONVERTIR EN FLAC", "", "audio son musique convertir sans perte"),
+    (Commande::MediaVers(0), "CONVERTIR EN MP4", "", "vidéo film ffmpeg convertir h264"),
+    (Commande::MediaVers(1), "CONVERTIR EN MKV", "", "vidéo film ffmpeg convertir matroska"),
+    (Commande::MediaVers(2), "CONVERTIR EN WEBM", "", "vidéo film ffmpeg convertir vp9"),
+    (Commande::MediaVers(3), "CONVERTIR LA VIDÉO EN GIF", "", "vidéo film ffmpeg convertir animation"),
+    (Commande::MediaVers(4), "EXTRAIRE LE SON EN MP3", "", "audio son musique vidéo ffmpeg convertir opus ogg"),
+    (Commande::MediaVers(5), "CONVERTIR EN OGG", "", "audio son musique ffmpeg convertir vorbis"),
+    (Commande::MediaVers(6), "CONVERTIR EN FLAC (FFMPEG)", "", "audio son musique convertir sans perte opus ogg"),
+    (Commande::MediaVers(7), "CONVERTIR EN WAV (FFMPEG)", "", "audio son musique convertir wave opus ogg"),
+    (Commande::MediaVers(8), "CONVERTIR EN M4A (FFMPEG)", "", "audio son musique convertir aac opus ogg"),
+    (Commande::Document(crate::documents::Doc::PdfPng), "CONVERTIR LE PDF EN PNG", "", "pdf page image document convertir"),
+    (Commande::Document(crate::documents::Doc::PdfJpg), "CONVERTIR LE PDF EN JPG", "", "pdf page image document jpeg convertir"),
+    (Commande::Document(crate::documents::Doc::ImagesPdf), "CONVERTIR LES IMAGES EN PDF", "", "image photo document réunir assembler convertir"),
+    (Commande::Document(crate::documents::Doc::SeptZ), "CONVERTIR EN 7Z", "", "zip archive compresser 7zip convertir"),
+    (Commande::Document(crate::documents::Doc::CsvJson), "CONVERTIR LE CSV EN JSON", "", "csv tableur données document convertir"),
+    (Commande::Document(crate::documents::Doc::TextePdf), "CONVERTIR LE DOCUMENT EN PDF", "", "texte markdown html txt md page imprimer pdf convertir"),
+    (Commande::AudioAnnuler, "ANNULER LA CONVERSION", "", "audio son image photo vidéo ffmpeg pdf 7z zip csv arrêter stopper convertir"),
+    (Commande::FfmpegTelecharger, "TÉLÉCHARGER FFMPEG", "", "vidéo convertisseur convertir installer outil"),
+    (Commande::FfmpegSupprimer, "SUPPRIMER FFMPEG", "", "désinstaller convertisseur retirer outil"),
+    (Commande::FfmpegAnnuler, "ANNULER LE TÉLÉCHARGEMENT DE FFMPEG", "", "arrêter stopper convertisseur"),
+    (Commande::ImageReduire, "RÉDUIRE À 1920 PX", "", "image photo redimensionner taille plus petite compresser"),
+    (Commande::ImageSansMeta, "RETIRER LES MÉTADONNÉES", "", "image photo exif gps lieu vie privee nettoyer"),
+    (Commande::Sha256, "EMPREINTE SHA-256 (COPIÉE)", "CTRL+ALT+H", "hash somme controle checksum"),
+    (Commande::Debloquer, "DÉBLOQUER (RETIRER L'ORIGINE INTERNET)", "", "debloquer unblock zone identifier internet telecharge securite"),
+    (Commande::CreerDepuisModele, "NOUVEAU DOSSIER DEPUIS UN MODÈLE…", "", "modele arborescence structure creer gabarit"),
+    (Commande::EnregistrerModele, "ENREGISTRER UN DOSSIER COMME MODÈLE…", "", "modele arborescence structure gabarit sauver"),
+    (Commande::SuivreJournal, "SUIVRE LA FIN DU JOURNAL…", "", "log tail suivre direct filtre fin fichier arreter"),
+    (Commande::VoirLiens, "LIENS : CIBLE ET LIENS DURS", "", "lien symbolique jonction lien dur cible symlink hardlink ntfs"),
+    (Commande::CreerLien, "CRÉER UN LIEN…", "", "lien symbolique jonction lien dur symlink hardlink mklink ntfs"),
+    (Commande::DroitsEcriture, "DROITS : OÙ « TOUT LE MONDE » PEUT ÉCRIRE", "", "securite permissions acl droits ecriture everyone ouvert rapport"),
+    (Commande::Partages, "PARTAGES DE CE PC ET SESSIONS ENTRANTES", "", "partage smb reseau session connexion securite"),
     (Commande::QuiUtilise, "QUI UTILISE CE FICHIER ?", "", "qui utilise fichier verrouille ouvert bloque programme occupe lock"),
     (Commande::Aide, "AIDE : TOUCHES ET RACCOURCIS", "F1", "aide touches raccourcis clavier espace palette ctrl k comment"),
+    (Commande::RevoirVisite, "REVOIR LA VISITE", "", "visite guidee premier lancement decouvrir tutoriel aide"),
     (Commande::ChercherReglage, "CHERCHER UN RÉGLAGE", "", "reglage reglages option parametre chercher trouver ou se trouve"),
     (Commande::Journal, "JOURNAL : DERNIÈRES ERREURS", "", "journal erreurs erreur plantage probleme pourquoi echec log"),
+    (Commande::DossierProbleme, "PRÉPARER UN RAPPORT DE SUPPORT", "", "probleme bug diagnostic signaler gel plantage rapport support journal dossier anonyme"),
     (Commande::Operations, "OPÉRATIONS : EN COURS, PAUSE, ÉCHECS", "", "operations copie deplacement transfert pause annuler arreter echec cause progression file attente"),
     (Commande::Zip, "COMPRESSER EN ZIP", "CTRL+ALT+Z", "archive zipper"),
     (Commande::SeptZip, "COMPRESSER EN 7Z", "", "archive 7zip"),
     (Commande::Extraire, "EXTRAIRE ICI", "CTRL+ALT+X", "decompresser dezipper archive unzip"),
     (Commande::RenommerLot, "RENOMMER PAR LOT", "F2 · PLUSIEURS", "renommage compteur regex exif"),
-    (Commande::Epingler, "EPINGLER / DESEPINGLER CE DOSSIER OU CETTE RECHERCHE", "CTRL+D", "favori pin recherche enregistree sauvegarder"),
+    (Commande::Epingler, "ÉPINGLER / DÉSÉPINGLER CE DOSSIER OU CETTE RECHERCHE", "CTRL+D", "favori pin recherche enregistree sauvegarder"),
     (Commande::BaliseRouge, "BALISE ROUGE", "CTRL+1", "tag couleur etiquette"),
     (Commande::BaliseBlanche, "BALISE BLANCHE", "CTRL+2", "tag couleur etiquette"),
     (Commande::BaliseGrise, "BALISE GRISE", "CTRL+3", "tag couleur etiquette"),
@@ -321,29 +454,48 @@ pub const COMMANDES: &[(Commande, &str, &str, &str)] = &[
     (Commande::VueTailles, "TAILLES DES DOSSIERS", "CTRL+MAJ+4", "espace disque poids"),
     (Commande::DoublePanneau, "DOUBLE PANNEAU", "F6", "deux volets commander"),
     (Commande::CopierVersAutre, "COPIER VERS L'AUTRE PANNEAU (DOUBLE PANNEAU)", "F5", "face copier deux volets commander"),
-    (Commande::Galerie, "COUP D'OEIL · GALERIE PHOTO", "ESPACE", "apercu photo diaporama"),
+    (Commande::Galerie, "COUP D'ŒIL · GALERIE PHOTO", "ESPACE", "apercu photo diaporama"),
     (Commande::ReconstruireIndex, "RECONSTRUIRE L'INDEX DE RECHERCHE", "", "index"),
     (Commande::ExclureRecherche, "EXCLURE CE DOSSIER DE LA RECHERCHE", "", "index ignorer exclure cacher"),
     (Commande::NouvelOnglet, "NOUVEL ONGLET", "CTRL+T", "tab"),
     (Commande::FermerOnglet, "FERMER L'ONGLET", "CTRL+W", "tab"),
-    (Commande::RouvrirOnglet, "ROUVRIR L'ONGLET FERME", "CTRL+MAJ+T", "tab annuler restaurer"),
+    (Commande::RouvrirOnglet, "ROUVRIR L'ONGLET FERMÉ", "CTRL+MAJ+T", "tab annuler restaurer"),
     (Commande::NouveauDossier, "NOUVEAU DOSSIER", "CTRL+MAJ+N", "creer"),
-    (Commande::Caches, "AFFICHER / MASQUER LES FICHIERS CACHES", "CTRL+H", "caches systeme"),
-    (Commande::Apercu, "VOLET D'APERCU", "ALT+P", "preview"),
+    (Commande::Caches, "AFFICHER / MASQUER LES FICHIERS CACHÉS", "CTRL+H", "caches systeme"),
+    (Commande::Apercu, "VOLET D'APERÇU", "ALT+P", "preview"),
     (Commande::Actualiser, "ACTUALISER", "F5", "recharger"),
-    (Commande::Annuler, "ANNULER LA DERNIERE ACTION", "CTRL+Z", "defaire undo"),
-    (Commande::Refaire, "REFAIRE CE QUI VIENT D'ETRE ANNULE", "CTRL+Y", "retablir redo"),
+    (Commande::Annuler, "ANNULER LA DERNIÈRE ACTION", "CTRL+Z", "defaire undo"),
+    (Commande::Refaire, "REFAIRE CE QUI VIENT D'ÊTRE ANNULÉ", "CTRL+Y", "retablir redo"),
     (Commande::Sons, "ACTIVER / COUPER LES SONS", "CTRL+M", "muet"),
     (Commande::BasculerProfil, "PASSER EN MODE SIMPLE / EXPERT", "CTRL+MAJ+E", "profil simple expert mode facile avance debutant complet"),
     (Commande::OuvrirDestination, "OUVRIR LE DOSSIER DE DESTINATION", "CTRL+MAJ+O", "destination dossier copie deplacement operation pastille"),
     (Commande::Reglages, "RÉGLAGES", "CTRL+,", "reglages options parametres"),
-    (Commande::Espace, "ESPACE DISQUE : OÙ EST PASSÉE LA PLACE", "", "espace place disque stockage taille gros dossiers fichiers analyse"),
+    (Commande::Espace, "SANTÉ DU PC", "", "sante pc processeur memoire disque reseau espace place"),
+    (Commande::PageSante(crate::espace::PAGE_NETTOYAGE), "SANTÉ DU PC : NETTOYAGE", "", "nettoyer place espace caches"),
+    (Commande::PageSante(crate::espace::PAGE_AUTOMATIQUE), "SANTÉ DU PC : AUTOMATIQUE", "", "regles installateurs doublons caches nettoyer"),
+    (Commande::PageSante(crate::espace::PAGE_ANALYSE), "SANTÉ DU PC : ANALYSE", "", "place espace stockage taille gros dossiers fichiers disque"),
 ];
 
 /// Commandes que l'étape « Commande » reprend pour un élément choisi : elles ne sont plus dans « Partout », où elles agiraient sur la
 /// sélection sans qu'on voie sur quoi. Les autres (images, balises, SHA, vues, tri, réglages…) restent des commandes générales.
 pub fn commande_pour_element(c: Commande) -> bool {
     commande_el_de(c).is_some()
+}
+
+/// Touche fixe de « SUPPRIMER DÉFINITIVEMENT » : la seule commande d'élément sans ligne dans `COMMANDES`
+pub const TOUCHE_SUPPRIMER_DEFINITIVEMENT: &str = "MAJ+SUPPR";
+
+/// Touche à montrer pour une commande d'élément : celle de la commande générale qu'elle reprend (une seule source, `COMMANDES`,
+/// avec le choix de l'auteur dans RÉGLAGES). Zip, nouveau dossier et « copier vers » font ici autre chose que la touche de la
+/// commande générale (ils demandent un nom ou une destination) : rien à montrer.
+pub fn raccourci_element(el: CommandeEl) -> String {
+    if el == CommandeEl::SupprimerDefinitivement {
+        return TOUCHE_SUPPRIMER_DEFINITIVEMENT.to_string();
+    }
+    COMMANDES
+        .iter()
+        .find(|c| commande_el_de(c.0) == Some(el) && !matches!(c.0, Commande::Zip | Commande::NouveauDossier | Commande::CopierVersAutre))
+        .map_or_else(String::new, |c| raccourci_affiche(c.0, c.2))
 }
 
 /// La commande d'élément (étapes) qui reprend une commande générale de l'ancienne palette, quand il y en a une
@@ -376,12 +528,18 @@ fn icone_commande(c: Commande) -> Icone {
         Commande::VueColonnes | Commande::VueTailles => Icone::Tableur,
         Commande::Essentiel => Icone::Maison,
         Commande::Historique | Commande::RouvrirOnglet | Commande::Chronologie => Icone::Horloge,
-        Commande::SeptZip | Commande::Extraire => Icone::Archive,
-        Commande::ImageJpg | Commande::ImagePng | Commande::ImageReduire | Commande::ImageSansMeta => Icone::Image,
-        Commande::Terminal | Commande::VsCode => Icone::Code,
-        Commande::RechercheGlobale | Commande::ReconstruireIndex | Commande::Espace => Icone::Disque,
+        Commande::SeptZip | Commande::Extraire | Commande::Document(crate::documents::Doc::SeptZ) => Icone::Archive,
+        Commande::Document(crate::documents::Doc::CsvJson) => Icone::Texte,
+        Commande::Document(crate::documents::Doc::ImagesPdf | crate::documents::Doc::TextePdf) => Icone::Pdf,
+        Commande::Document(_) => Icone::Image,
+        Commande::ImageJpg | Commande::ImagePng | Commande::ImageReduire | Commande::ImageSansMeta | Commande::ImageVers(_) => Icone::Image,
+        Commande::AudioVers(_) | Commande::AudioAnnuler | Commande::MediaVers(crate::media_ffmpeg::MP3..) => Icone::Musique,
+        Commande::MediaVers(_) => Icone::Video,
+        Commande::FfmpegTelecharger | Commande::FfmpegSupprimer | Commande::FfmpegAnnuler => Icone::Reglages,
+        Commande::Terminal | Commande::VsCode | Commande::OuvrirIci(_) => Icone::Code,
+        Commande::RechercheGlobale | Commande::ReconstruireIndex | Commande::Espace | Commande::PageSante(_) => Icone::Disque,
         Commande::TrierNom | Commande::TrierDate | Commande::TrierType | Commande::TrierTaille | Commande::TrierCroissant | Commande::TrierDecroissant => Icone::Bureau,
-        Commande::Reglages | Commande::BasculerProfil | Commande::Sons | Commande::PoidsSonore | Commande::Palette | Commande::PaletteSecondaire | Commande::Administrateur | Commande::ModeCapture => Icone::Reglages,
+        Commande::Reglages | Commande::BasculerProfil | Commande::Sons | Commande::PoidsSonore | Commande::Palette | Commande::PaletteSecondaire | Commande::Administrateur | Commande::ModeCapture | Commande::ActiverRapportsPlantage | Commande::DesactiverRapportsPlantage => Icone::Reglages,
         _ => Icone::Fichier,
     }
 }
@@ -396,6 +554,8 @@ pub enum Action {
     /// Sessions nommées : enregistrer les onglets sous ce nom, rouvrir une session
     EnregistrerSession(String),
     OuvrirSession(String),
+    /// « ALLER À L'ONGLET » : activer l'onglet de ce rang dans la barre
+    AllerOnglet(usize),
     /// Note de dossier : dossier, texte (vide : supprimer)
     EnregistrerNote(String, String),
     /// Glyph de dossier : ces dossiers, le motif (None : l'enlever)
@@ -433,6 +593,24 @@ pub enum Action {
     PauseOperation(usize),
     /// Centre d'opérations : arrêt de l'opération de cet onglet (et de sa file)
     AnnulerOperation(usize),
+    /// T13 : `>commande` tapé dans la palette : poser la commande (modèle brut, `{fichier}` remplacé au moment de l'exécution par
+    /// la sélection d'alors) sur la ligne du terminal
+    ExecuterTerminal(String),
+    /// N4 : fichier, nom affiché, empreinte attendue (minuscules)
+    VerifierEmpreinte(String, String, String),
+    /// N16 : sélectionner par ce motif
+    SelectionnerMotif(String),
+    /// Espaces de travail (N11) : ancien et nouveau nom ; oublier
+    RenommerEspace(String, String),
+    OublierEspace(String),
+    /// N12 : (dossier où créer, modèle) ; (dossier source, nom du modèle)
+    CreerDepuisModele(String, String),
+    EnregistrerModele(String, String),
+    /// N20 : fichier et filtre
+    Suivre(String, String),
+    ArreterSuivi,
+    /// N29 : genre, cible, lien à créer
+    CreerLien(crate::liens::Sorte, String, String),
 }
 
 /// Ce que la palette demande
@@ -450,6 +628,19 @@ pub enum Mode {
     Note(String),
     /// Motif Glyph de ces dossiers
     Glyphe(Vec<String>),
+    /// Un constat en lecture seule (N29, N5, N6), rempli par un fil de fond
+    Constat(crate::constat::Demande),
+    /// N29 : cible, dossier ou non, dossier courant
+    Lien(String, bool, String),
+    /// N11 : nouveau nom de cet espace de travail ; confirmation d'oubli
+    RenommerEspace(String),
+    OublierEspace(String),
+    /// N12 : dossier où créer, modèles connus
+    Modeles(String, Vec<String>),
+    /// N12 : dossier source, modèles connus
+    NouveauModele(String, Vec<String>),
+    /// N20 : fichier, suivi déjà en cours
+    Suivi(String, bool),
     /// Règle de rangement : « types > dossier »
     Regle,
     /// Recherche d'un réglage : (catégorie, rang de la ligne, titre, détail) de chaque réglage de la page
@@ -458,6 +649,10 @@ pub enum Mode {
     Journal(Vec<(String, String)>),
     /// Centre d'opérations (N-01) : ce qui tourne, ce qui attend, ce qui vient de finir, tous onglets confondus
     Operations(Vec<LigneOp>),
+    /// N4 : empreinte attendue d'un fichier : chemin, nom, celle lue dans le presse-papiers à l'ouverture
+    Empreinte(String, String, Option<String>),
+    /// N16 : motif de sélection, avec les noms de la liste pour compter à la frappe
+    Motif(Vec<String>),
 }
 
 /// Une ligne du centre d'opérations
@@ -488,7 +683,7 @@ fn items_operations(lignes: &[LigneOp], q: &str) -> Vec<Item> {
             GenreLigneOp::EnCours(k) => {
                 let en_pause = l.detail.contains("EN PAUSE");
                 v.push(Item::nouveau(format!("{} · {}", if en_pause { "REPRENDRE" } else { "PAUSE" }, l.titre), l.detail.clone(), Icone::Horloge, Action::PauseOperation(k), "OPÉRATIONS"));
-                v.push(Item::nouveau(format!("ARRÊTER · {}", l.titre), "ANNULE AUSSI LA FILE DE CET ONGLET".to_string(), Icone::Horloge, Action::AnnulerOperation(k), "OPÉRATIONS"));
+                v.push(Item::nouveau(format!("ARRÊTER · {}", l.titre), "ANNULÉ AUSSI LA FILE DE CET ONGLET".to_string(), Icone::Horloge, Action::AnnulerOperation(k), "OPÉRATIONS"));
             }
             GenreLigneOp::EnFile => v.push(Item::nouveau(l.titre.clone(), l.detail.clone(), Icone::Horloge, Action::Rien, "EN FILE")),
             GenreLigneOp::Finie { echec } => v.push(Item::nouveau(l.titre.clone(), l.detail.clone(), Icone::Horloge, Action::Rien, if echec { "ÉCHEC" } else { "TERMINÉES" })),
@@ -501,7 +696,7 @@ fn items_operations(lignes: &[LigneOp], q: &str) -> Vec<Item> {
 pub struct Item {
     pub libelle: String,
     pub detail: String,
-    pub raccourci: &'static str,
+    pub raccourci: String,
     pub icone: Icone,
     pub action: Action,
     /// Titre de groupe (`.gh`) sous lequel l'élément se range
@@ -518,7 +713,7 @@ impl Item {
     }
 
     fn nouveau(libelle: impl Into<String>, detail: impl Into<String>, icone: Icone, action: Action, groupe: &'static str) -> Self {
-        Self { libelle: libelle.into(), detail: detail.into(), raccourci: "", icone, action, groupe, grise: false }
+        Self { libelle: libelle.into(), detail: detail.into(), raccourci: String::new(), icone, action, groupe, grise: false }
     }
 }
 
@@ -550,6 +745,8 @@ pub struct Attente {
     pub verbe: String,
     /// La tâche de fond (compression) rendra un message, pas un bilan d'opération
     pub tache: bool,
+    /// Numéro de cette tâche de fond (0 : aucun) ; `WM_PALETTE_TACHE` le porte, pour qu'une ancienne tâche ne clôture pas la nouvelle (QUI7-a)
+    pub numero_tache: u64,
     /// C'est le « Annuler » de la palette qui tourne
     pub annulation: bool,
 }
@@ -650,22 +847,35 @@ pub fn plages_palette(texte: &str, requete: &str) -> Vec<(usize, usize)> {
     if n.is_empty() {
         return Vec::new();
     }
-    let z: Vec<char> = crate::dossier::normaliser(texte).chars().collect();
+    // Les positions du texte plié ne sont pas celles du texte affiché (`œ` → `oe`, accent NFD supprimé) : chaque lettre pliée
+    // reporte la lettre d'origine, comme `plages_correspondance`, sinon le soulignement serait décalé.
+    let (z, origine) = crate::dossier::plier_avec_origine(texte);
+    let lettres: Vec<char> = texte.chars().collect();
+    let mut marque = vec![false; lettres.len()];
+    let mut trouve = false;
     if n.len() <= z.len() {
         if let Some(i) = (0..=z.len() - n.len()).find(|&i| z[i..i + n.len()] == n[..]) {
-            return vec![(i, i + n.len())];
+            origine[i..i + n.len()].iter().for_each(|&o| marque[o] = true);
+            trouve = true;
         }
     }
-    let mut marque = vec![false; z.len()];
-    let mut j = 0;
-    for (i, &c) in z.iter().enumerate() {
-        if j < n.len() && c == n[j] {
+    if !trouve {
+        let mut j = 0;
+        for (i, &c) in z.iter().enumerate() {
+            if j < n.len() && c == n[j] {
+                marque[origine[i]] = true;
+                j += 1;
+            }
+        }
+        if j < n.len() {
+            return Vec::new();
+        }
+    }
+    // L'accent séparé (NFD) suit sa lettre
+    for i in 1..lettres.len() {
+        if marque[i - 1] && crate::dossier::est_marque_combinante(lettres[i]) {
             marque[i] = true;
-            j += 1;
         }
-    }
-    if j < n.len() {
-        return Vec::new();
     }
     let mut plages: Vec<(usize, usize)> = Vec::new();
     for (i, _) in marque.iter().enumerate().filter(|(_, &m)| m) {
@@ -751,8 +961,10 @@ pub fn apercu_de(it: &Item) -> ApercuPalette {
                 Commande::Supprimer => "Envoie à la corbeille, avec Annuler".to_string(),
                 Commande::RechercheGlobale => "Cherche dans tout le PC par l'index".to_string(),
                 Commande::Reglages => "Apparence, stockages, raccourcis".to_string(),
-                Commande::Espace => "Les dossiers classés par taille, d'après l'index enregistré".to_string(),
-                _ => mots_de(*c, it.raccourci),
+                // Le titre que la page affiche : la palette ne peut pas annoncer autre chose que ce qui s'ouvre
+                Commande::Espace => crate::espace::TITRES[crate::espace::PAGE_VUE].to_string(),
+                Commande::PageSante(k) => crate::espace::TITRES[*k].to_string(),
+                _ => mots_de(*c, &it.raccourci),
             };
             (description, art)
         }
@@ -782,12 +994,27 @@ pub struct Sources<'a> {
     pub sessions: &'a [String],
     /// La sélection de l'onglet : chemin, dossier ?, icône
     pub selection: Vec<(String, bool, Icone)>,
+    /// Faux dans une archive, en SFTP et sur la vue des disques : pas de conversion de documents, comme au clic droit
+    pub documents: bool,
     pub dossier_ouvert: Option<String>,
     /// Lieux du volet : (nom, chemin)
     pub volet: Vec<(String, String)>,
     /// Dossier de l'autre panneau (double panneau)
     pub autre_panneau: Option<String>,
+    /// Onglets ouverts, dans l'ordre de la barre : (rang, titre, dossier ou vide)
+    pub onglets: Vec<(usize, String, String)>,
+    /// Rang de l'onglet affiché (on ne propose pas d'y aller)
+    pub onglet_actif: usize,
+    /// Dossiers les plus visités qui existent encore (déjà triés et limités à `FREQUENTS_AFFICHES` par la fenêtre)
+    pub frequents: Vec<String>,
+    /// N28 : programmes présents sur ce PC ; « ouvrir ici dans » ne propose qu'eux
+    pub programmes: Vec<crate::idees::Programme>,
+    /// N14 : la sélection (sinon le dossier) a-t-elle un chemin UNC ?
+    pub unc: bool,
 }
+
+/// Dossiers fréquents proposés dans la palette
+pub const FREQUENTS_AFFICHES: usize = 8;
 
 /// Éléments gardés au plus (hors résultats de l'index) : la table de commandes entière tient, un dossier énorme ne gonfle pas la liste
 const MAX_ELEMENTS: usize = 300;
@@ -883,6 +1110,17 @@ impl Palette {
         }
     }
 
+    /// QS10-a : Maj+Suppr. Ouvre directement la carte de confirmation de la suppression définitive de ce sujet (Entrée confirme,
+    /// « Non, revenir » ou Échap referme) ; rien ne part tant que l'utilisateur n'a pas confirmé.
+    pub fn suppression_definitive(sujet: Sujet) -> Self {
+        Self { sujet: Some(sujet), commande: Some(CommandeEl::SupprimerDefinitivement), etape: Etape::Parametre, ..Self::nouvelle() }
+    }
+
+    /// N1 : la même carte pour la Corbeille, là où Suppr ne part pas sans confirmation (vue des orphelins)
+    pub fn mise_a_la_corbeille(sujet: Sujet) -> Self {
+        Self { commande: Some(CommandeEl::Corbeille), ..Self::suppression_definitive(sujet) }
+    }
+
     /// Palette déjà remplie : l'omnibar y envoie ce qui n'est pas un chemin
     pub fn avec_texte(texte: &str) -> Self {
         Self { saisie: Edition::champ(texte), ..Self::nouvelle() }
@@ -896,6 +1134,11 @@ impl Palette {
     /// Palette qui demande le nom d'une session pour ces `n` onglets
     pub fn session(n: usize) -> Self {
         Self { mode: Mode::Session(n), ..Self::nouvelle() }
+    }
+
+    /// Une des demandes du lot 3 (espaces de travail, modèles, suivi), le champ prérempli
+    pub fn demande(mode: Mode, texte: &str) -> Self {
+        Self { mode, saisie: Edition::champ(texte), ..Self::nouvelle() }
     }
 
     pub fn glyphe(dossiers: Vec<String>) -> Self {
@@ -913,6 +1156,24 @@ impl Palette {
 
     pub fn journal(traces: Vec<(String, String)>) -> Self {
         Self { mode: Mode::Journal(traces), ..Self::nouvelle() }
+    }
+
+    /// N4 : `presse` est le texte du presse-papiers, gardé seulement s'il contient une empreinte pour ce fichier
+    pub fn empreinte(chemin: String, nom: String, presse: Option<&str>) -> Self {
+        let presse = presse.and_then(|t| crate::idees::empreinte_attendue(t, &nom));
+        Self { mode: Mode::Empreinte(chemin, nom, presse), ..Self::nouvelle() }
+    }
+
+    pub fn motif(noms: Vec<String>) -> Self {
+        Self { mode: Mode::Motif(noms), ..Self::nouvelle() }
+    }
+
+    /// Le dossier a été relu pendant la sélection par motif : le nombre annoncé doit porter sur les noms d'à présent. Faux
+    /// dans les autres modes (rien à refaire).
+    pub fn rafraichir_motif(&mut self, noms: impl Iterator<Item = String>) -> bool {
+        let Mode::Motif(n) = &mut self.mode else { return false };
+        *n = noms.collect();
+        true
     }
 
     pub fn operations(lignes: Vec<LigneOp>) -> Self {
@@ -981,16 +1242,25 @@ impl Palette {
                 Etape::Progression => "OPÉRATION EN COURS…".into(),
                 Etape::Resultat => "TERMINÉ · ÉCHAP : FERMER".into(),
             },
-            Mode::Groupe(c) if self.nom_groupe_demande => format!("NOM DU NOUVEAU GROUPE ({} ELEMENT{})", c.len(), if c.len() > 1 { "S" } else { "" }),
-            Mode::Groupe(c) => format!("NOM DU GROUPE ({} ELEMENT{}) · NOUVEAU OU EXISTANT", c.len(), if c.len() > 1 { "S" } else { "" }),
+            Mode::Groupe(c) if self.nom_groupe_demande => format!("NOM DU NOUVEAU GROUPE ({} ÉLÉMENT{})", c.len(), if c.len() > 1 { "S" } else { "" }),
+            Mode::Groupe(c) => format!("NOM DU GROUPE ({} ÉLÉMENT{}) · NOUVEAU OU EXISTANT", c.len(), if c.len() > 1 { "S" } else { "" }),
             Mode::Renommer(n) => format!("NOUVEAU NOM POUR {n}"),
             Mode::Note(_) => "NOTE DU DOSSIER (VIDE : SUPPRIMER)".into(),
+            Mode::Empreinte(_, nom, _) => format!("COLLEZ OU TAPEZ L'EMPREINTE SHA-256 DE {}", nom.to_uppercase()),
+            Mode::Motif(_) => "MOTIF : *.JPG · A?.TXT · PLUSIEURS AVEC ; · ! : TOUT SAUF".into(),
             Mode::Regle => "TYPES > DOSSIER COMPLET · EX : PDF DOCX > D:\\DOCUMENTS\\FACTURES".into(),
             Mode::Reglage(l) => format!("CHERCHER UN RÉGLAGE ({} AU TOTAL)", l.len()),
             Mode::Journal(t) => format!("JOURNAL · {} TRACE(S) GRAVE(S) · CHEMINS MASQUÉS", t.len()),
             Mode::Operations(l) => format!("OPÉRATIONS · {} EN COURS OU EN FILE · ENTRÉE : PAUSE OU ARRÊT", l.iter().filter(|x| !matches!(x.genre, GenreLigneOp::Finie { .. })).count()),
             Mode::Glyphe(d) => format!("GLYPH POUR {} DOSSIER{}", d.len(), if d.len() > 1 { "S" } else { "" }),
-            Mode::Session(n) => format!("NOM DE LA SESSION ({n} ONGLET{}) · NOUVELLE OU A REMPLACER", if *n > 1 { "S" } else { "" }),
+            Mode::Session(n) => format!("NOM DE L'ESPACE DE TRAVAIL ({n} ONGLET{}) · NOUVEAU OU À REMPLACER", if *n > 1 { "S" } else { "" }),
+            Mode::RenommerEspace(n) => format!("NOUVEAU NOM POUR L'ESPACE « {n} »"),
+            Mode::OublierEspace(n) => format!("OUBLIER L'ESPACE « {n} » ? LES DOSSIERS NE SONT PAS TOUCHÉS"),
+            Mode::Modeles(..) => "QUEL MODÈLE ? LE DOSSIER EST CRÉÉ ICI, FICHIERS VIDES".into(),
+            Mode::NouveauModele(..) => "NOM DU MODÈLE (NOMS DES DOSSIERS ET FICHIERS, SANS CONTENU)".into(),
+            Mode::Suivi(..) => "FILTRE : SEULES LES LIGNES QUI LE CONTIENNENT (VIDE : TOUTES)".into(),
+            Mode::Constat(d) => d.titre.into(),
+            Mode::Lien(..) => "NOM DU LIEN (OU CHEMIN COMPLET) · RIEN N'EST REMPLACÉ".into(),
         }
     }
 
@@ -1019,22 +1289,79 @@ impl Palette {
                 if q.is_empty() {
                     v.push(item("CRÉER UN NOUVEAU GROUPE…".into(), "VOUS TAPEZ SON NOM ENSUITE".into(), Action::NouveauGroupe));
                 } else if !s.groupes.iter().any(|g| g.nom == q) {
-                    v.push(item(format!("CREER LE GROUPE « {q} »"), "NOUVEAU".into(), Action::MettreDansGroupe(q.clone())));
+                    v.push(item(format!("CRÉER LE GROUPE « {q} »"), "NOUVEAU".into(), Action::MettreDansGroupe(q.clone())));
                 }
                 let mut existants: Vec<(i32, &crate::groupes::Groupe)> = s.groupes.iter().filter_map(|g| score(&g.nom, &q).map(|sc| (sc, g))).collect();
-                existants.sort_by_key(|a| std::cmp::Reverse(a.0));
+                crate::tri::trier_par_cle(&mut existants, |a| std::cmp::Reverse(a.0));
                 for (_, g) in existants {
-                    v.push(item(g.nom.clone(), format!("GROUPE · {} ELEMENT{}", g.nombre, if g.nombre > 1 { "S" } else { "" }), Action::MettreDansGroupe(g.nom.clone())));
+                    v.push(item(g.nom.clone(), format!("GROUPE · {} ÉLÉMENT{}", g.nombre, if g.nombre > 1 { "S" } else { "" }), Action::MettreDansGroupe(g.nom.clone())));
+                }
+            }
+            Mode::RenommerEspace(ancien) => {
+                let nom = q.replace('|', " ").trim().to_string();
+                let pris = s.sessions.iter().any(|x| x.split('|').next() == Some(nom.as_str()));
+                let mut it = if nom.is_empty() || pris {
+                    let libelle = if nom == *ancien || nom.is_empty() { "TAPEZ LE NOUVEAU NOM" } else { "NOM DÉJÀ PRIS : CHOISISSEZ-EN UN AUTRE" };
+                    item(libelle.into(), "ESPACE DE TRAVAIL".into(), Action::Rien)
+                } else {
+                    item(format!("RENOMMER EN « {nom} »"), "ESPACE DE TRAVAIL".into(), Action::RenommerEspace(ancien.clone(), nom.clone()))
+                };
+                it.grise = matches!(it.action, Action::Rien);
+                v.push(it);
+            }
+            Mode::OublierEspace(nom) => {
+                v.push(item(format!("OUBLIER « {nom} »"), "ENTRÉE : CONFIRMER · ÉCHAP : GARDER".into(), Action::OublierEspace(nom.clone())));
+            }
+            Mode::Modeles(parent, noms) => {
+                for n in noms.iter().filter(|n| q.is_empty() || score(n, &q).is_some()) {
+                    v.push(item(n.clone(), "MODÈLE · CRÉER ICI".into(), Action::CreerDepuisModele(parent.clone(), n.clone())));
+                }
+                if v.is_empty() {
+                    let libelle = if noms.is_empty() { "AUCUN MODÈLE : ENREGISTREZ D'ABORD UN DOSSIER COMME MODÈLE" } else { "AUCUN MODÈLE DE CE NOM" };
+                    let mut it = item(libelle.into(), "MODÈLES".into(), Action::Rien);
+                    it.grise = true;
+                    v.push(it);
+                }
+            }
+            Mode::NouveauModele(source, noms) => {
+                let saisie = self.requete();
+                let mut it = match crate::modeles::nom_valide(&saisie) {
+                    Some(n) => {
+                        let libelle = match noms.iter().find(|x| x.to_lowercase() == n.to_lowercase()) {
+                            Some(x) => format!("REMPLACER LE MODÈLE « {x} »"),
+                            None => format!("ENREGISTRER LE MODÈLE « {n} »"),
+                        };
+                        item(libelle, "MODÈLE".into(), Action::EnregistrerModele(source.clone(), n.to_string()))
+                    }
+                    None => item("TAPEZ UN NOM, SANS \\ / : * ? \" < > |".into(), "MODÈLE".into(), Action::Rien),
+                };
+                it.grise = matches!(it.action, Action::Rien);
+                v.push(it);
+            }
+            Mode::Suivi(chemin, actif) => {
+                let filtre = self.requete().trim().to_string();
+                let libelle = if filtre.is_empty() { "SUIVRE TOUTES LES LIGNES".to_string() } else { format!("SUIVRE LES LIGNES AVEC « {filtre} »") };
+                v.push(item(libelle, "DANS LE VOLET D'APERÇU".into(), Action::Suivre(chemin.clone(), filtre)));
+                if *actif {
+                    v.push(item("ARRÊTER LE SUIVI".into(), "REVENIR À L'APERÇU".into(), Action::ArreterSuivi));
                 }
             }
             Mode::Session(_) => {
+                // « | » sépare les champs de la ligne enregistrée
+                let q = q.replace('|', " ").trim().to_string();
+                // Champ vide : la première ligne ne doit rien remplacer si l'on appuie sur Entrée
+                if q.is_empty() {
+                    let mut it = item("TAPEZ UN NOM".into(), "OU CHOISISSEZ UN ESPACE À REMPLACER".into(), Action::Rien);
+                    it.grise = true;
+                    v.push(it);
+                }
                 if !q.is_empty() && !s.sessions.iter().any(|x| x.split('|').next() == Some(q.as_str())) {
-                    v.push(item(format!("ENREGISTRER LA SESSION « {q} »"), "NOUVELLE".into(), Action::EnregistrerSession(q.clone())));
+                    v.push(item(format!("ENREGISTRER L'ESPACE « {q} »"), "NOUVEAU".into(), Action::EnregistrerSession(q.clone())));
                 }
                 for x in s.sessions {
                     let nom = x.split('|').next().unwrap_or("");
                     if score(nom, &q).is_some() {
-                        v.push(item(format!("REMPLACER « {nom} »"), format!("SESSION · {} ONGLET{}", crate::reglages::onglets_de_session(x).len(), if crate::reglages::onglets_de_session(x).len() > 1 { "S" } else { "" }), Action::EnregistrerSession(nom.to_string())));
+                        v.push(item(format!("REMPLACER « {nom} »"), format!("ESPACE DE TRAVAIL · {} ONGLET{}", crate::reglages::onglets_de_session(x).len(), if crate::reglages::onglets_de_session(x).len() > 1 { "S" } else { "" }), Action::EnregistrerSession(nom.to_string())));
                     }
                 }
             }
@@ -1044,12 +1371,41 @@ impl Palette {
                         v.push(item(nom.to_string(), "GLYPH".into(), Action::ChoisirGlyphe(dossiers.clone(), Some(k))));
                     }
                 }
-                v.push(item("AUCUN GLYPH".into(), "ICONE NORMALE".into(), Action::ChoisirGlyphe(dossiers.clone(), None)));
+                v.push(item("AUCUN GLYPH".into(), "ICÔNE NORMALE".into(), Action::ChoisirGlyphe(dossiers.clone(), None)));
             }
             Mode::Note(dossier) => {
                 let t = self.requete().trim().to_string();
                 let libelle = if t.is_empty() { "SUPPRIMER LA NOTE".to_string() } else { format!("NOTER « {} »", t.to_uppercase()) };
                 v.push(item(libelle, "NOTE DU DOSSIER".into(), Action::EnregistrerNote(dossier.clone(), t)));
+            }
+            Mode::Empreinte(chemin, nom, presse) => {
+                let saisie = self.requete();
+                let (libelle, attendue) = if saisie.trim().is_empty() {
+                    ("COMPARER AU PRESSE-PAPIERS", presse.clone())
+                } else {
+                    ("COMPARER À L'EMPREINTE SAISIE", crate::idees::empreinte_attendue(&saisie, nom))
+                };
+                let ligne = |libelle: &str, detail: String, action: Action| Item::nouveau(String::from(libelle), detail, Icone::Fichier, action, "EMPREINTE");
+                let mut it = match attendue {
+                    Some(h) => ligne(libelle, format!("SHA-256 · {}…", h[..16].to_uppercase()), Action::VerifierEmpreinte(chemin.clone(), nom.clone(), h)),
+                    None => ligne("EMPREINTE SHA-256 ATTENDUE", "64 CHIFFRES HEXADÉCIMAUX : COLLEZ AVEC CTRL+V".into(), Action::Rien),
+                };
+                it.grise = matches!(it.action, Action::Rien);
+                v.push(it);
+            }
+            Mode::Motif(noms) => {
+                let saisie = self.requete();
+                let n = crate::idees::selectionner(&saisie, noms.iter().map(String::as_str)).len();
+                let ligne = |libelle: String, detail: String, action: Action| Item::nouveau(libelle, detail, Icone::Fichier, action, "SÉLECTION");
+                let mut it = if n > 0 {
+                    let s = if n > 1 { "S" } else { "" };
+                    ligne(format!("SÉLECTIONNER {n} ÉLÉMENT{s}"), saisie.trim().to_uppercase(), Action::SelectionnerMotif(saisie.clone()))
+                } else {
+                    let libelle = if saisie.trim().is_empty() { "TAPEZ UN MOTIF" } else { "AUCUN ÉLÉMENT NE CORRESPOND" };
+                    ligne(libelle.into(), "EX : *.JPG;*.PNG OU !*.TXT".into(), Action::Rien)
+                };
+                it.grise = n == 0;
+                v.push(it);
             }
             Mode::Regle => {
                 if let Some(r) = crate::rangement::Regle::analyser(&self.requete()) {
@@ -1067,7 +1423,7 @@ impl Palette {
                         score(&r.2, &q).map(|s| (s + 1000, r)).or_else(|| score(&r.3, &q).map(|s| (s, r)))
                     })
                     .collect();
-                trouves.sort_by_key(|t| std::cmp::Reverse(t.0));
+                crate::tri::trier_par_cle(&mut trouves, |t| std::cmp::Reverse(t.0));
                 for (_, (cat, rang, titre, detail)) in trouves {
                     let page = crate::page::CATEGORIES.get(*cat).map_or(String::new(), |c| c.to_uppercase());
                     let sous = if detail.is_empty() { page } else { format!("{page} · {}", detail.to_uppercase()) };
@@ -1086,9 +1442,33 @@ impl Palette {
             }
             Mode::Operations(lignes) => {
                 if lignes.is_empty() {
-                    v.push(Item::nouveau("AUCUNE OPÉRATION", "RIEN EN COURS, RIEN FINI DEPUIS L'OUVERTURE", Icone::Horloge, Action::Rien, "OPÉRATIONS"));
+                    v.push(Item::nouveau("AUCUNE OPÉRATION", "UNE COPIE OU UN DÉPLACEMENT APPARAÎTRA ICI", Icone::Horloge, Action::Rien, "OPÉRATIONS"));
                 }
                 v.extend(items_operations(lignes, &q));
+            }
+            Mode::Constat(d) => match d.lignes() {
+                None => v.push(Item::nouveau("EN COURS…", "ÉCHAP : ANNULER", Icone::Horloge, Action::Rien, "CONSTAT")),
+                Some(lignes) => {
+                    for l in lignes {
+                        if q.is_empty() || score(&l.titre, &q).is_some() || score(&l.detail, &q).is_some() {
+                            let action = l.aller.as_deref().map_or(Action::Rien, |c| Action::Aller(Emplacement::dossier(c)));
+                            v.push(Item::nouveau(l.titre, l.detail, Icone::Dossier, action, "CONSTAT"));
+                        }
+                    }
+                }
+            },
+            Mode::Lien(cible, dossier, ici) => {
+                // Le chemin tel qu'il est tapé : `q` est en capitales
+                let lien = crate::liens::destination(ici, &String::from_utf16_lossy(&self.saisie.texte));
+                for sorte in crate::liens::Sorte::pour(*dossier) {
+                    let (detail, action) = match &lien {
+                        Some(l) => (l.clone(), Action::CreerLien(sorte, cible.clone(), l.clone())),
+                        None => ("NOM REFUSÉ : PAS DE < > : \" | ? * NI DE POINT FINAL".to_string(), Action::Rien),
+                    };
+                    let mut it = Item::nouveau(format!("CRÉER : {}", sorte.nom()), detail, Icone::Dossier, action, "LIEN");
+                    it.grise = lien.is_none();
+                    v.push(it);
+                }
             }
             Mode::Renommer(ancien) => {
                 if !q.is_empty() && &q != ancien {
@@ -1151,9 +1531,26 @@ impl Palette {
 
     // ── Étape 1 : l'élément ──
 
+    /// T13 : la ligne de `>commande` ; un refus (rien tapé, `{fichier}` sans sélection) est grisé avec sa raison
+    fn item_terminal(modele: &str, s: &Sources) -> Item {
+        let chemins: Vec<String> = s.selection.iter().map(|x| x.0.clone()).collect();
+        match crate::terminal::relais::preparer(modele, &chemins) {
+            Ok(ligne) => Item::nouveau("POSER DANS LE TERMINAL", ligne, Icone::Code, Action::ExecuterTerminal(modele.to_string()), "TERMINAL"),
+            Err(refus) => {
+                let mut it = Item::nouveau("POSER DANS LE TERMINAL", refus.message(), Icone::Code, Action::Rien, "TERMINAL");
+                it.grise = true;
+                it
+            }
+        }
+    }
+
     fn items_element(&self, s: &Sources) -> Vec<Item> {
         let requete = self.requete();
         let q = requete.trim();
+        // T13 : `>` en tête, la palette ne cherche plus d'élément : une seule ligne, la commande telle qu'elle sera posée
+        if let Some(modele) = requete.trim_start().strip_prefix('>') {
+            return vec![Self::item_terminal(modele.trim_start(), s)];
+        }
         let mut v: Vec<Item> = Vec::new();
         let mut vus: std::collections::HashSet<String> = std::collections::HashSet::new();
         let sujet_item = |sujet: Sujet, detail: String, groupe: &'static str, v: &mut Vec<Item>| {
@@ -1182,6 +1579,20 @@ impl Palette {
                 sujet_item(Sujet::plusieurs(chemins), format!("SÉLECTION · {n} ÉLÉMENTS"), "SÉLECTION", &mut v);
             }
         }
+        // Onglets ouverts : proposés à la saisie seulement (le nom ou le dossier de l'onglet), jamais celui qu'on regarde déjà
+        if !q.is_empty() {
+            let mut onglets: Vec<(i32, &(usize, String, String))> = s
+                .onglets
+                .iter()
+                .filter(|o| o.0 != s.onglet_actif)
+                .filter_map(|o| score(&o.1, q).or_else(|| (!o.2.is_empty() && o.2.to_lowercase().contains(&q.to_lowercase())).then_some(-300)).map(|sc| (sc, o)))
+                .collect();
+            crate::tri::trier_par_cle(&mut onglets, |a| std::cmp::Reverse(a.0));
+            for (_, (rang, titre, dossier)) in onglets.into_iter().take(8) {
+                let detail = if dossier.is_empty() { format!("ONGLET {}", rang + 1) } else { format!("ONGLET {} · {dossier}", rang + 1) };
+                v.push(Item::nouveau(format!("ALLER À L'ONGLET : {}", titre.to_uppercase()), detail, Icone::Dossier, Action::AllerOnglet(*rang), "ONGLETS"));
+            }
+        }
         // Récents : de vrais fichiers et dossiers ouverts récemment (jamais une commande ni un « reprendre »)
         let mut recents: Vec<(i32, &(String, bool, Icone))> = s
             .recents_elements
@@ -1192,7 +1603,7 @@ impl Palette {
         if q.is_empty() {
             recents.truncate(RECENTS_SANS_REQUETE);
         } else {
-            recents.sort_by_key(|a| std::cmp::Reverse(a.0));
+            crate::tri::trier_par_cle(&mut recents, |a| std::cmp::Reverse(a.0));
             recents.truncate(8);
         }
         for (_, (c, d, i)) in recents {
@@ -1200,12 +1611,28 @@ impl Palette {
             let detail = if *d { format!("RÉCENT · {c}") } else { format!("RÉCENT · {}", crate::dossier::dossier_de(c)) };
             v.push(Item::nouveau(assistant::nom_de(c), detail, *i, Action::ChoisirSujet(Sujet::un(c.clone(), *d, *i)), "RÉCENTS"));
         }
+        // Fréquents : les dossiers les plus visités (la fenêtre a déjà écarté ceux qui n'existent plus) ; Entrée y va
+        let mut frequents: Vec<(i32, &String)> = s
+            .frequents
+            .iter()
+            .filter_map(|c| score(&nom_court(c), q).or_else(|| (!q.is_empty() && c.to_lowercase().contains(&q.to_lowercase())).then_some(-300)).map(|sc| (sc, c)))
+            .collect();
+        if q.is_empty() {
+            frequents.truncate(FREQUENTS_AFFICHES);
+        } else {
+            // Tri stable : à score égal, le plus visité (premier de la liste) reste devant
+            crate::tri::trier_par_cle(&mut frequents, |a| std::cmp::Reverse(a.0));
+            frequents.truncate(FREQUENTS_AFFICHES);
+        }
+        for (_, c) in frequents {
+            v.push(Item::nouveau(nom_court(c), format!("FRÉQUENT · {c}"), Icone::Dossier, Action::Aller(Emplacement::dossier(c)), "FRÉQUENTS"));
+        }
         // Les éléments du dossier ouvert : les premiers sans requête, les meilleurs avec
         let mut dossier: Vec<(i32, &(String, bool, Icone))> = s.fichiers.iter().filter(|f| !vus.contains(&f.0.to_lowercase())).filter_map(|f| score(&assistant::nom_de(&f.0), q).map(|sc| (sc, f))).collect();
         if q.is_empty() {
             dossier.truncate(DOSSIER_SANS_REQUETE);
         } else {
-            dossier.sort_by_key(|a| std::cmp::Reverse(a.0));
+            crate::tri::trier_par_cle(&mut dossier, |a| std::cmp::Reverse(a.0));
             dossier.truncate(60);
         }
         for (_, (c, d, i)) in dossier {
@@ -1228,10 +1655,10 @@ impl Palette {
             if let Some(sujet) = cible {
                 let mut trouvees: Vec<(i32, &assistant::DefCommande)> =
                     assistant::TABLE.iter().filter(|d| assistant::indisponible(d.commande, &sujet).is_none()).filter_map(|d| score(d.libelle, q).or_else(|| mots_contiennent(d.mots, q).then_some(-200)).map(|sc| (sc, d))).collect();
-                trouvees.sort_by_key(|a| std::cmp::Reverse(a.0));
+                crate::tri::trier_par_cle(&mut trouvees, |a| std::cmp::Reverse(a.0));
                 for (_, d) in trouvees.into_iter().take(6) {
                     let mut it = Item::nouveau(d.libelle, format!("SUR {}", sujet.libelle().to_uppercase()), d.icone, Action::CommandeSur(sujet.clone(), d.commande), "SUR L'ÉLÉMENT");
-                    it.raccourci = d.raccourci;
+                    it.raccourci = raccourci_element(d.commande);
                     v.push(it);
                 }
             }
@@ -1250,22 +1677,30 @@ impl Palette {
         }
         for g in s.groupes {
             if let Some(sc) = score(&g.nom, q) {
-                v.push((sc + 30, Item::nouveau(g.nom.clone(), format!("GROUPE · {} ELEMENT{}", g.nombre, pluriel_s(g.nombre)), Icone::Dossier, Action::Aller(Emplacement::Groupe(g.nom.clone())), "PARTOUT")));
+                v.push((sc + 30, Item::nouveau(g.nom.clone(), format!("GROUPE · {} ÉLÉMENT{}", g.nombre, pluriel_s(g.nombre)), Icone::Dossier, Action::Aller(Emplacement::Groupe(g.nom.clone())), "PARTOUT")));
             }
         }
         for x in s.sessions {
             let nom = x.split('|').next().unwrap_or("");
-            if let Some(sc) = score(nom, q).or_else(|| score("session", q).map(|x| x - 100)) {
+            if let Some(sc) = score(nom, q).or_else(|| score("espace de travail session", q).map(|x| x - 100)) {
                 let n = crate::reglages::onglets_de_session(x).len();
-                v.push((sc + 30, Item::nouveau(nom.to_string(), format!("SESSION · {n} ONGLET{}", pluriel_s(n)), Icone::Dossier, Action::OuvrirSession(nom.to_string()), "PARTOUT")));
+                v.push((sc + 30, Item::nouveau(nom.to_string(), format!("ESPACE DE TRAVAIL · {n} ONGLET{}", pluriel_s(n)), Icone::Dossier, Action::OuvrirSession(nom.to_string()), "PARTOUT")));
             }
         }
         let experimental = crate::reglages::experimental();
-        for &(c, libelle, raccourci, mots) in COMMANDES.iter().filter(|(c, ..)| commande_permise(experimental, *c) && !commande_pour_element(*c)) {
+        // Les conversions de documents ne se proposent que si la sélection s'y prête
+        let choisis: Vec<(&str, bool)> = s.selection.iter().map(|(c, dossier, _)| (std::path::Path::new(c).extension().and_then(|e| e.to_str()).unwrap_or(""), *dossier)).collect();
+        let convient = |c: Commande| match c {
+            Commande::Document(d) => s.documents && d.possible(&choisis),
+            Commande::OuvrirIci(p) => s.programmes.contains(&p),
+            Commande::CheminUnc => s.unc,
+            _ => true,
+        };
+        for &(c, libelle, raccourci, mots) in COMMANDES.iter().filter(|(c, ..)| commande_permise(experimental, *c) && !commande_pour_element(*c) && convient(*c)) {
             let sc = score(libelle, q).or_else(|| score(mots, q).map(|x| x - 200));
             if let Some(sc) = sc {
                 let mut it = Item::nouveau(libelle, "", icone_commande(c), Action::Commande(c), "PARTOUT");
-                it.raccourci = raccourci;
+                it.raccourci = raccourci_affiche(c, raccourci);
                 v.push((sc + 50, it));
             }
         }
@@ -1283,7 +1718,7 @@ impl Palette {
             }
         }
         // Le meilleur score en tête
-        v.sort_by_key(|a| std::cmp::Reverse(a.0));
+        crate::tri::trier_par_cle(&mut v, |a| std::cmp::Reverse(a.0));
         v.truncate(MAX_ELEMENTS);
         v.into_iter().map(|x| x.1).collect()
     }
@@ -1299,16 +1734,16 @@ impl Palette {
             let Some(sc) = score(d.libelle, q).or_else(|| mots_contiennent(d.mots, q).then_some(-200)) else { continue };
             let raison = assistant::indisponible(d.commande, sujet);
             let mut it = Item::nouveau(d.libelle, raison.unwrap_or(d.param.annonce()), d.icone, Action::ChoisirCommande(d.commande), if raison.is_some() { "NE S'APPLIQUE PAS ICI" } else { "COMMANDES" });
-            it.raccourci = d.raccourci;
+            it.raccourci = raccourci_element(d.commande);
             it.grise = raison.is_some();
             v.push((sc, it));
         }
         // Les commandes qui s'appliquent d'abord, dans l'ordre de la table sans requête, par score avec une requête
         let ordre = |it: &Item| it.grise;
         if q.is_empty() {
-            v.sort_by_key(|x| ordre(&x.1));
+            crate::tri::trier_par_cle(&mut v, |x| ordre(&x.1));
         } else {
-            v.sort_by(|a, b| ordre(&a.1).cmp(&ordre(&b.1)).then(b.0.cmp(&a.0)));
+            crate::tri::trier_par(&mut v, |a, b| ordre(&a.1).cmp(&ordre(&b.1)).then(b.0.cmp(&a.0)));
         }
         v.into_iter().map(|x| x.1).collect()
     }
@@ -1664,7 +2099,7 @@ impl Palette {
 
     /// L'opération est partie : la palette montre l'avancement
     pub fn en_cours(&mut self, verbe: &str, tache: bool, annulation: bool) {
-        self.attente = Some(Attente { verbe: verbe.to_string(), tache, annulation });
+        self.attente = Some(Attente { verbe: verbe.to_string(), tache, numero_tache: 0, annulation });
         self.progression = 0.0;
         self.resultat = None;
         self.repartir(Etape::Progression);
@@ -1677,7 +2112,7 @@ impl Palette {
         // Déplacé ou jeté : l'élément n'est plus au chemin du sujet. Renommage défait (« Annulé ») : il a repris son ancien nom. Un
         // échec ne change rien, sauf pour un déplacement ou une corbeille, qui ont pu aboutir en partie.
         self.sujet_perime = match self.commande {
-            Some(CommandeEl::DeplacerVers | CommandeEl::Corbeille) => true,
+            Some(CommandeEl::DeplacerVers | CommandeEl::Corbeille | CommandeEl::SupprimerDefinitivement) => true,
             Some(CommandeEl::Renommer) => !r.erreur && !r.annulable,
             _ => false,
         };
@@ -1785,7 +2220,7 @@ impl Palette {
                 };
                 let art = match c {
                     CommandeEl::CopierVers | CommandeEl::DeplacerVers => Art::Copier,
-                    CommandeEl::Corbeille => Art::Supprimer,
+                    CommandeEl::Corbeille | CommandeEl::SupprimerDefinitivement => Art::Supprimer,
                     CommandeEl::NouveauDossier => Art::NouveauDossier,
                     _ => Art::Aucun,
                 };
@@ -1817,7 +2252,7 @@ impl Palette {
                         let description = etat.raison().map_or("Le nom est libre : Entrée pour valider.".to_string(), |r| r.to_lowercase());
                         Some(ApercuPalette { titre: titre.to_string(), description, art: Art::Nom { avant, apres: saisi.trim().to_string(), raison: etat.raison() } })
                     }
-                    _ => Some(ApercuPalette { titre: assistant::def(c).libelle.to_string(), description: format!("Agit sur {nom}."), art: Art::Phrase { texte: assistant::phrase_effet(c, sujet, ""), avertissement: false } }),
+                    _ => Some(ApercuPalette { titre: assistant::def(c).libelle.to_string(), description: format!("Agit sur {nom}."), art: Art::Phrase { texte: assistant::phrase_effet(c, sujet, ""), avertissement: c == CommandeEl::SupprimerDefinitivement } }),
                 }
             }
             Etape::Progression => {
@@ -1927,7 +2362,157 @@ mod tests {
     }
 
     fn sources_vides() -> Sources<'static> {
-        Sources { epingles: &[], recents: &[], recents_elements: Vec::new(), fichiers: Vec::new(), groupes: &[], sessions: &[], selection: Vec::new(), dossier_ouvert: None, volet: Vec::new(), autre_panneau: None }
+        Sources { epingles: &[], recents: &[], recents_elements: Vec::new(), fichiers: Vec::new(), groupes: &[], sessions: &[], selection: Vec::new(), documents: true, dossier_ouvert: None, volet: Vec::new(), autre_panneau: None, onglets: Vec::new(), onglet_actif: 0, frequents: Vec::new(), programmes: crate::idees::PROGRAMMES.to_vec(), unc: true }
+    }
+
+    /// Lot 1 des idées N : « ouvrir ici dans » ne montre que les programmes présents, UNC seulement pour un chemin réseau,
+    /// et les deux saisies (empreinte, motif) ne valident que ce qui est complet
+    #[test]
+    fn idees_n_lot_3_dans_la_palette() {
+        let mut s = sources_vides();
+        let lignes = ["COMPTA|C:\\a|@vues=1".to_string(), "PHOTOS|C:\\b".to_string()];
+        s.sessions = &lignes;
+        let ouvrir = |mode: Mode, q: &str| {
+            let mut p = Palette::demande(mode, q);
+            p.remplir(&s);
+            p.items
+        };
+        let seule = |mode: Mode, q: &str| ouvrir(mode, q).into_iter().next().unwrap();
+        for (q, c) in [("espace de travail", Commande::Sessions), ("modele creer", Commande::CreerDepuisModele), ("modele sauver", Commande::EnregistrerModele), ("tail", Commande::SuivreJournal)] {
+            let mut p = Palette::nouvelle();
+            p.saisie = Edition::champ(q);
+            p.remplir(&s);
+            assert!(p.items.iter().any(|i| matches!(i.action, Action::Commande(x) if x == c)), "{q}");
+        }
+        // N11 : le séparateur est retiré du nom ; renommer n'écrase pas un autre espace
+        assert!(seule(Mode::Session(2), "").grise && matches!(seule(Mode::Session(2), "").action, Action::Rien));
+        assert!(matches!(seule(Mode::Session(2), "a|b").action, Action::EnregistrerSession(n) if n == "A B"));
+        assert!(matches!(seule(Mode::RenommerEspace("COMPTA".into()), "paie").action, Action::RenommerEspace(a, n) if a == "COMPTA" && n == "PAIE"));
+        for q in ["photos", "compta", " "] {
+            assert!(seule(Mode::RenommerEspace("COMPTA".into()), q).grise, "{q}");
+        }
+        assert!(matches!(seule(Mode::OublierEspace("COMPTA".into()), "").action, Action::OublierEspace(n) if n == "COMPTA"));
+        // N12 : un nom dangereux ne s'enregistre pas ; remplacer un modèle est dit
+        let noms = vec!["Client".to_string()];
+        assert!(seule(Mode::NouveauModele("C:\\x".into(), noms.clone()), "..\\y").grise);
+        assert!(seule(Mode::NouveauModele("C:\\x".into(), noms.clone()), "client").libelle.starts_with("REMPLACER"));
+        assert!(matches!(seule(Mode::Modeles("C:\\x".into(), noms), "cli").action, Action::CreerDepuisModele(..)));
+        assert!(seule(Mode::Modeles("C:\\x".into(), Vec::new()), "").grise);
+        // N20 : la saisie est le filtre ; l'arrêt n'est proposé que si un suivi tourne
+        assert!(matches!(seule(Mode::Suivi("a.log".into(), false), "erreur").action, Action::Suivre(_, f) if f == "erreur"));
+        assert_eq!(ouvrir(Mode::Suivi("a.log".into(), false), "").len(), 1);
+        assert!(matches!(ouvrir(Mode::Suivi("a.log".into(), true), "")[1].action, Action::ArreterSuivi));
+    }
+
+    /// N29, N5, N6 : commandes trouvables ; un lien au nom refusé ne se lance pas ; un constat dit qu'il travaille
+    #[test]
+    fn idees_n_niveau_2_dans_la_palette() {
+        let s = sources_vides();
+        let ouvrir = |mode: Mode, q: &str| {
+            let mut p = Palette::demande(mode, q);
+            p.remplir(&s);
+            p.items
+        };
+        for (q, c) in [("jonction", Commande::VoirLiens), ("mklink", Commande::CreerLien), ("permissions", Commande::DroitsEcriture), ("smb", Commande::Partages)] {
+            let mut p = Palette::nouvelle();
+            p.saisie = Edition::champ(q);
+            p.remplir(&s);
+            assert!(p.items.iter().any(|i| matches!(i.action, Action::Commande(x) if x == c)), "{q}");
+        }
+        let fichier = ouvrir(Mode::Lien("C:\\a\\f.txt".into(), false, "C:\\a".into()), "g.txt");
+        assert!(matches!(&fichier[0].action, Action::CreerLien(crate::liens::Sorte::Dur, _, l) if l == "C:\\a\\g.txt"));
+        assert!(matches!(fichier[1].action, Action::CreerLien(crate::liens::Sorte::Symbolique, ..)));
+        assert!(ouvrir(Mode::Lien("C:\\a\\d".into(), true, "C:\\a".into()), "x|y").iter().all(|i| i.grise && matches!(i.action, Action::Rien)));
+        let constat = crate::constat::lancer(0, "ESSAI", |_| vec![crate::constat::Ligne { titre: "C:\\a".into(), detail: "D".into(), aller: Some("C:\\a".into()) }]);
+        while constat.lignes().is_none() {
+            std::thread::yield_now();
+        }
+        assert!(matches!(ouvrir(Mode::Constat(constat), "")[0].action, Action::Aller(_)));
+    }
+
+    #[test]
+    fn idees_n_lot_1_dans_la_palette() {
+        use crate::idees::Programme;
+        let trouvees = |s: &Sources, q: &str| {
+            let mut p = Palette::nouvelle();
+            p.saisie = Edition::champ(q);
+            p.remplir(s);
+            p.items.iter().filter_map(|i| if let Action::Commande(c) = i.action { Some(c) } else { None }).collect::<Vec<_>>()
+        };
+        let mut s = sources_vides();
+        s.programmes = vec![Programme::PowerShell];
+        s.unc = false;
+        let ici = trouvees(&s, "ouvrir ici dans");
+        assert!(ici.contains(&Commande::OuvrirIci(Programme::PowerShell)));
+        assert!(!ici.iter().any(|c| matches!(c, Commande::OuvrirIci(p) if *p != Programme::PowerShell)), "{}", ici.len());
+        assert!(!trouvees(&s, "chemin unc").contains(&Commande::CheminUnc));
+        assert!(trouvees(&sources_vides(), "chemin unc").contains(&Commande::CheminUnc));
+        for (q, c) in [("vérifier une empreinte", Commande::VerifierEmpreinte), ("sélectionner par motif", Commande::SelectionMotif), ("chemin file", Commande::CheminUrl)] {
+            assert!(trouvees(&sources_vides(), q).contains(&c), "{q}");
+        }
+
+        let h = "a".repeat(64);
+        let premiere = |mut p: Palette, q: &str| {
+            p.saisie = Edition::champ(q);
+            p.remplir(&sources_vides());
+            (p.items[0].action.clone(), p.items[0].grise)
+        };
+        let vide = premiere(Palette::empreinte("C:\\a.iso".into(), "a.iso".into(), Some("pas une empreinte")), "");
+        assert!(matches!(vide, (Action::Rien, true)));
+        let presse = premiere(Palette::empreinte("C:\\a.iso".into(), "a.iso".into(), Some(&format!("{h}  a.iso"))), "");
+        assert!(matches!(presse, (Action::VerifierEmpreinte(_, _, ref a), false) if *a == h));
+        let fausse = premiere(Palette::empreinte("C:\\a.iso".into(), "a.iso".into(), Some(&h)), "abc");
+        assert!(matches!(fausse, (Action::Rien, true)), "une saisie incomplète ne retombe pas sur le presse-papiers");
+        let tapee = premiere(Palette::empreinte("C:\\a.iso".into(), "a.iso".into(), None), &h.to_uppercase());
+        assert!(matches!(tapee, (Action::VerifierEmpreinte(_, _, ref a), false) if *a == h));
+
+        let noms = || vec!["a.jpg".to_string(), "b.txt".to_string()];
+        assert!(matches!(premiere(Palette::motif(noms()), "*.jpg"), (Action::SelectionnerMotif(ref m), false) if m == "*.jpg"));
+        assert!(matches!(premiere(Palette::motif(noms()), "*.zip"), (Action::Rien, true)));
+        // Dossier relu palette ouverte : le nombre annoncé porte sur les nouveaux noms
+        let mut p = Palette::motif(noms());
+        assert!(p.rafraichir_motif(noms().into_iter().chain(["c.jpg".to_string()])));
+        p.saisie = Edition::champ("*.jpg");
+        p.remplir(&sources_vides());
+        assert!(p.items[0].libelle.starts_with("SÉLECTIONNER 2 ÉLÉMENTS"), "{}", p.items[0].libelle);
+        assert!(!Palette::nouvelle().rafraichir_motif(noms().into_iter()));
+    }
+
+    /// Section « Santé du PC » : chaque entrée se trouve par chacun de ses mots, avec ou sans accent, annonce le titre de
+    /// la page qu'elle ouvre et vise le bon rang ; toutes restent visibles en profil Simple et n'ont pas de raccourci
+    #[test]
+    fn les_entrees_de_sante_du_pc_se_trouvent_et_visent_la_bonne_page() {
+        use crate::espace::{PAGES, PAGE_ANALYSE, PAGE_AUTOMATIQUE, PAGE_NETTOYAGE, PAGE_VUE, TITRES};
+        let entrees: [(Commande, usize, &[&str]); 4] = [
+            (Commande::Espace, PAGE_VUE, &["santé", "sante", "SANTÉ DU PC", "pc", "processeur", "mémoire", "memoire", "disque", "réseau", "reseau", "espace", "place"]),
+            (Commande::PageSante(PAGE_NETTOYAGE), PAGE_NETTOYAGE, &["santé", "sante", "nettoyage", "nettoyer", "place", "espace", "caches"]),
+            (Commande::PageSante(PAGE_AUTOMATIQUE), PAGE_AUTOMATIQUE, &["santé", "sante", "automatique", "règles", "regles", "installateurs", "doublons", "caches", "nettoyer"]),
+            (Commande::PageSante(PAGE_ANALYSE), PAGE_ANALYSE, &["santé", "sante", "analyse", "place", "espace", "stockage", "disque", "gros dossiers"]),
+        ];
+        for (commande, page, mots) in entrees {
+            for mot in mots {
+                let mut p = Palette::nouvelle();
+                p.saisie = Edition::champ(mot);
+                p.remplir(&sources_vides());
+                assert!(p.items.iter().any(|i| matches!(i.action, Action::Commande(c) if c == commande)), "« {mot} » ne trouve pas {commande:?}");
+            }
+            let mut p = Palette::nouvelle();
+            p.saisie = Edition::champ("santé");
+            p.remplir(&sources_vides());
+            let item = p.items.iter().find(|i| matches!(i.action, Action::Commande(c) if c == commande)).expect("trouvée par « santé »");
+            assert!(item.libelle.starts_with(crate::espace::NOM_CAPITALES), "{}", item.libelle);
+            if page != PAGE_VUE {
+                assert!(item.libelle.ends_with(&PAGES[page].to_uppercase()), "{} ne nomme pas la page {}", item.libelle, PAGES[page]);
+            }
+            assert_eq!(apercu_de(item).description, TITRES[page]);
+            assert_eq!(item.raccourci, "");
+            assert!(crate::profil::commande_visible(crate::profil::Profil::Simple, commande), "{commande:?} cachée en Simple");
+        }
+        // « santé » tapé : la section elle-même vient en tête
+        let mut p = Palette::nouvelle();
+        p.saisie = Edition::champ("santé");
+        p.remplir(&sources_vides());
+        assert!(matches!(p.items[0].action, Action::Commande(Commande::Espace)), "{}", p.items[0].libelle);
     }
 
     /// Un dossier ouvert avec trois éléments, dont rapport.pdf choisi
@@ -2006,10 +2591,33 @@ mod tests {
     /// Ce que la palette montre : réglage faux, aucune commande gelée ; réglage vrai, la table d'avant le gel
     #[test]
     fn table_de_la_palette_filtree() {
+        // La liste des formats audio est lue sans détecter : faite d'abord, sinon elle pourrait changer entre deux comptes
+        crate::audio::detecter();
         let visibles = |exp: bool| COMMANDES.iter().filter(|(c, ..)| commande_permise(exp, *c)).count();
-        assert_eq!(visibles(true), COMMANDES.len());
-        assert_eq!(visibles(false), COMMANDES.len() - 5);
+        // Les conversions vers un format que WIC ne sait pas écrire sur ce PC ne sont jamais proposées
+        let absentes = COMMANDES.iter().filter(|(c, ..)| matches!(c, Commande::ImageVers(k) if crate::images::format_propose(*k).is_none()) || matches!(c, Commande::AudioVers(k) if !crate::audio::format_propose(*k))).count();
+        // ffmpeg absent et aucun téléchargement : SUPPRIMER et ANNULER ne sont pas proposées
+        let absentes = absentes + 2;
+        assert_eq!(visibles(true), COMMANDES.len() - absentes);
+        assert_eq!(visibles(false), COMMANDES.len() - 5 - absentes);
         assert!(COMMANDES.iter().filter(|(c, ..)| commande_permise(false, *c)).all(|(c, ..)| commande_experimentale(*c).is_none()));
+    }
+
+    /// « CONVERTIR … » d'un document : seulement si la sélection s'y prête
+    #[test]
+    fn conversions_de_documents_selon_la_selection() {
+        use crate::documents::{Doc, TOUS};
+        let proposees = |s: &Sources| {
+            let mut p = Palette::nouvelle();
+            p.saisie = Edition::champ("convertir");
+            p.remplir(s);
+            TOUS.into_iter().filter(|d| p.items.iter().any(|i| matches!(i.action, Action::Commande(Commande::Document(x)) if x == *d))).collect::<Vec<_>>()
+        };
+        // La table n'est filtrée par le profil que hors Expert, profil des tests
+        assert_eq!(proposees(&sources_vides()), []);
+        assert_eq!(proposees(&avec_selection()), [Doc::PdfPng, Doc::PdfJpg, Doc::SeptZ]);
+        // Archive, SFTP, vue des disques
+        assert_eq!(proposees(&Sources { documents: false, ..avec_selection() }), []);
     }
 
     /// Sessions et commandes générales sont toujours proposées, sous « Partout »
@@ -2078,7 +2686,7 @@ mod tests {
         let reglages = score("RÉGLAGES", "regl").unwrap();
         assert!(reglages >= 900, "sous-chaîne exacte sans tenir compte de l'accent : {reglages}");
         assert!(reglages > score("AJOUTER À UN GROUPE…", "regl").unwrap_or(-9999));
-        assert_eq!(score("REGLES", "règl"), score("REGLES", "regl"), "l'accent de la requête ne change rien");
+        assert_eq!(score("RÈGLES", "règl"), score("RÈGLES", "regl"), "l'accent de la requête ne change rien");
     }
 
     // ── Étape 1 : l'élément ──
@@ -2140,6 +2748,66 @@ mod tests {
         v.saisie = Edition::champ("vue g");
         v.remplir(&s);
         assert!(v.items.iter().any(|i| matches!(i.action, Action::Commande(Commande::VueGrille))));
+    }
+
+    /// F1 (`docs/ui/mesure-des-gestes.md`) : chacune des 15 tâches types a une entrée de palette. Une requête courte, sans rien
+    /// d'ouvert, met la commande dans les trois premières lignes (« Ctrl+K, saisie, Entrée » = 3 gestes). Les trois tâches sans
+    /// commande propre sont nommées ici et testées par leur entrée de remplacement : si l'une gagne une vraie entrée, ce test le dit.
+    #[test]
+    fn f1_chaque_tache_type_a_une_entree_de_palette_dans_les_trois_premieres_lignes() {
+        let s = sources_vides();
+        let taches: [(&str, &str, Commande); 9] = [
+            ("ouvrir ESPACE", "sante du pc", Commande::Espace),
+            ("ouvrir le terminal", "terminal", Commande::Terminal),
+            ("changer de vue", "vue grille", Commande::VueGrille),
+            ("renommer par lot", "renommer par lot", Commande::RenommerLot),
+            ("trouver les doublons", "doublons", Commande::Doublons),
+            ("rechercher dans tout le PC", "tout le pc", Commande::RechercheGlobale),
+            ("ouvrir les réglages", "reglages", Commande::Reglages),
+            // Remplacements des trois tâches sans commande propre (voir la table F1) : la page AUTOMATIQUE de ESPACE, la recherche
+            // d'un réglage (thème). « Fermer l'app » n'a aucun remplacement : elle est dans la liste des manques du document.
+            ("nettoyer Téléchargements (page AUTOMATIQUE)", "sante du pc : automatique", Commande::PageSante(crate::espace::PAGE_AUTOMATIQUE)),
+            ("changer de thème (chercher un réglage)", "chercher un reglage", Commande::ChercherReglage),
+        ];
+        for (tache, requete, attendue) in taches {
+            let mut p = Palette::nouvelle();
+            p.saisie = Edition::champ(requete);
+            p.remplir(&s);
+            let rang = p.items.iter().position(|i| matches!(i.action, Action::Commande(c) if c == attendue));
+            assert!(matches!(rang, Some(r) if r < 3), "« {tache} » : requête « {requete} », rang {rang:?} (attendu 0 à 2)");
+        }
+        // Les commandes que `commande_pour_element` écarte de « Partout » (copier vers l'autre panneau, compresser, créer un dossier,
+        // propriétés) s'atteignent par la commande d'élément correspondante : sélection, puis commande, puis paramètre s'il y en a un
+        // (destination ou nom) : plus de 3 gestes, voir la table F1
+        for attendue in [CommandeEl::CopierVers, CommandeEl::CompresserVers, CommandeEl::Proprietes] {
+            // `jusqu_a` échoue (« commande proposée ») si l'étape Commande de la sélection ne la propose pas
+            jusqu_a(attendue, &avec_selection());
+        }
+    }
+
+    /// T13 : `>` en tête, une seule ligne : la commande telle qu'elle sera posée dans le terminal, `{fichier}` cité
+    #[test]
+    fn chevron_pose_une_commande_dans_le_terminal() {
+        let s = Sources { selection: vec![(r"C:\Mes Docs\Été\rapport.pdf".into(), false, Icone::Pdf)], ..avec_selection() };
+        let mut p = Palette::nouvelle();
+        p.saisie = Edition::champ(">  code {fichier}");
+        p.remplir(&s);
+        assert_eq!(p.items.len(), 1, "aucun élément ni commande de la palette");
+        let it = &p.items[0];
+        assert!(!it.grise && it.groupe == "TERMINAL");
+        assert_eq!(it.detail, r#"code "C:\Mes Docs\Été\rapport.pdf""#);
+        // Le modèle brut part : `{fichier}` sera remplacé par la sélection au moment de poser la ligne
+        assert!(matches!(&it.action, Action::ExecuterTerminal(m) if m == "code {fichier}"));
+        assert_eq!(p.entrer(false), Suite::Lancer);
+        // Sans sélection, `{fichier}` est refusé ; rien tapé après `>` aussi : la ligne est grisée, Entrée ne fait rien
+        for (requete, raison) in [(">type {fichier}", "{FICHIER} : AUCUN ÉLÉMENT CHOISI"), (">", "TAPEZ UNE COMMANDE APRÈS >")] {
+            let mut p = Palette::nouvelle();
+            p.saisie = Edition::champ(requete);
+            p.remplir(&sources_vides());
+            assert_eq!(p.items.len(), 1);
+            assert!(p.items[0].grise && p.items[0].detail == raison, "{requete}");
+            assert_eq!(p.entrer(false), Suite::Rien);
+        }
     }
 
     #[test]
@@ -2207,7 +2875,7 @@ mod tests {
         let copier = p.items.iter().find(|i| i.libelle == "COPIER VERS…").unwrap();
         assert_eq!(copier.detail, "DESTINATION ›");
         let renommer = p.items.iter().find(|i| i.libelle == "RENOMMER…").unwrap();
-        assert_eq!((renommer.detail.as_str(), renommer.raccourci), ("NOM ›", "F2"));
+        assert_eq!((renommer.detail.as_str(), renommer.raccourci.as_str()), ("NOM ›", "F2"));
         // Entrée sur une commande grisée ne fait rien
         p.choix = p.items.iter().position(|i| i.grise).unwrap();
         assert_eq!((p.entrer(false), p.etape), (Suite::Rien, Etape::Commande));
@@ -2497,6 +3165,38 @@ mod tests {
         assert!(matches!(q.entrer(false), Suite::Executer(e) if e.commande == CommandeEl::Corbeille && e.sujet.libelle() == "rapport.pdf"));
     }
 
+    #[test]
+    fn maj_suppr_ouvre_une_carte_qui_confirme_ou_annule() {
+        let s = avec_selection();
+        let mut p = Palette::suppression_definitive(Sujet::plusieurs(vec![r"C:\Docs\a.txt".into(), r"C:\Docs\b.txt".into()]));
+        p.remplir(&s);
+        assert_eq!(p.etape, Etape::Parametre);
+        assert_eq!(p.items[0].libelle, "SUPPRIMER DÉFINITIVEMENT · 2 ÉLÉMENTS");
+        let a = p.apercu().unwrap();
+        assert_eq!(a.art, Art::Phrase { texte: "SUPPRIMER DÉFINITIVEMENT 2 ÉLÉMENTS : a.txt, b.txt. Rien n'ira à la corbeille : Annuler sera impossible.".into(), avertissement: true });
+        // « Non, revenir » ne lance rien
+        p.choix = 1;
+        assert!(!matches!(p.entrer(false), Suite::Executer(_)));
+        let mut q = Palette::suppression_definitive(Sujet::un(r"C:\Docs\a.txt".into(), false, Icone::Fichier));
+        q.remplir(&s);
+        assert!(matches!(q.entrer(false), Suite::Executer(e) if e.commande == CommandeEl::SupprimerDefinitivement && e.sujet.libelle() == "a.txt"));
+    }
+
+    /// N1 : Suppr sur un orphelin ouvre la carte de la Corbeille ; rien ne part sans « oui »
+    #[test]
+    fn les_orphelins_vont_a_la_corbeille_apres_confirmation() {
+        let s = avec_selection();
+        let sujet = || Sujet::un(r"C:\Docs\vide.txt".into(), false, Icone::Fichier);
+        let mut p = Palette::mise_a_la_corbeille(sujet());
+        p.remplir(&s);
+        assert_eq!(p.etape, Etape::Parametre);
+        p.choix = 1;
+        assert!(!matches!(p.entrer(false), Suite::Executer(_)), "« Non, revenir » ne lance rien");
+        let mut q = Palette::mise_a_la_corbeille(sujet());
+        q.remplir(&s);
+        assert!(matches!(q.entrer(false), Suite::Executer(e) if e.commande == CommandeEl::Corbeille));
+    }
+
     // ── Progression, résultat, annulation ──
 
     #[test]
@@ -2560,6 +3260,85 @@ mod tests {
 
     // ── Liste, défilement, aperçu ──
 
+    fn avec_onglets() -> Sources<'static> {
+        Sources {
+            onglets: vec![
+                (0, "Docs".into(), r"C:\Travail\Docs".into()),
+                (1, "Photos".into(), r"D:\Images\Photos".into()),
+                (2, "Ce PC".into(), String::new()),
+                (3, "Docs".into(), r"E:\Archives\Docs".into()),
+            ],
+            onglet_actif: 0,
+            ..sources_vides()
+        }
+    }
+
+    #[test]
+    fn saisir_le_nom_ou_le_chemin_d_un_onglet_propose_d_y_aller() {
+        let s = avec_onglets();
+        let mut p = Palette::nouvelle();
+        p.saisie = Edition::champ("photos");
+        p.remplir(&s);
+        let it = p.items.iter().find(|i| matches!(i.action, Action::AllerOnglet(_))).expect("onglet proposé");
+        assert_eq!(it.libelle, "ALLER À L'ONGLET : PHOTOS");
+        assert_eq!(it.groupe, "ONGLETS");
+        assert!(matches!(it.action, Action::AllerOnglet(1)));
+        assert!(it.detail.contains(r"D:\Images\Photos"));
+        // Par le chemin : « archives » vise l'onglet 3 dont le nom ne le dit pas
+        p.saisie = Edition::champ("archives");
+        p.remplir(&s);
+        assert!(p.items.iter().any(|i| matches!(i.action, Action::AllerOnglet(3))));
+        // Entrée active l'onglet : la palette rend la main à `executer_palette`
+        let k = p.items.iter().position(|i| matches!(i.action, Action::AllerOnglet(3))).unwrap();
+        p.choix = k;
+        assert_eq!(p.entrer(false), Suite::Lancer);
+    }
+
+    #[test]
+    fn l_onglet_affiche_n_est_pas_propose_et_rien_sans_saisie() {
+        let s = avec_onglets();
+        let mut p = Palette::nouvelle();
+        p.saisie = Edition::champ("docs");
+        p.remplir(&s);
+        let rangs: Vec<usize> = p.items.iter().filter_map(|i| if let Action::AllerOnglet(k) = i.action { Some(k) } else { None }).collect();
+        assert_eq!(rangs, vec![3], "l'onglet 0 est déjà affiché, l'autre « Docs » reste");
+        let mut q = Palette::nouvelle();
+        q.remplir(&s);
+        assert!(!q.items.iter().any(|i| matches!(i.action, Action::AllerOnglet(_))), "champ vide : pas d'onglets");
+    }
+
+    #[test]
+    fn les_onglets_sont_classes_par_score_le_nom_avant_le_chemin() {
+        let s = Sources {
+            onglets: vec![(1, "Travail".into(), r"C:\Perso\Photos".into()), (2, "Photos".into(), r"C:\Perso\Autre".into())],
+            onglet_actif: 0,
+            ..sources_vides()
+        };
+        let mut p = Palette::nouvelle();
+        p.saisie = Edition::champ("photos");
+        p.remplir(&s);
+        let rangs: Vec<usize> = p.items.iter().filter_map(|i| if let Action::AllerOnglet(k) = i.action { Some(k) } else { None }).collect();
+        assert_eq!(rangs, vec![2, 1]);
+    }
+
+    #[test]
+    fn les_frequents_ouvrent_la_liste_vide_et_se_filtrent_a_la_saisie() {
+        let f: Vec<String> = (1..=10).map(|i| format!(r"C:\Dossier{i}")).collect();
+        let s = Sources { frequents: f.clone(), ..sources_vides() };
+        let mut p = Palette::nouvelle();
+        p.remplir(&s);
+        let n = p.items.iter().filter(|i| i.groupe == "FRÉQUENTS").count();
+        assert_eq!(n, FREQUENTS_AFFICHES, "8 au plus");
+        assert!(matches!(&p.items[0].action, Action::Aller(Emplacement::Dossier(d)) if d == r"C:\Dossier1"), "le plus visité en tête");
+        assert_eq!(p.items[0].libelle, "DOSSIER1");
+        p.saisie = Edition::champ("dossier7");
+        p.remplir(&s);
+        let it = p.items.iter().find(|i| i.groupe == "FRÉQUENTS").expect("fréquent trouvé par saisie");
+        assert!(matches!(&it.action, Action::Aller(Emplacement::Dossier(d)) if d == r"C:\Dossier7"));
+        p.choix = p.items.iter().position(|i| i.groupe == "FRÉQUENTS").unwrap();
+        assert_eq!(p.entrer(false), Suite::Lancer, "Entrée y va");
+    }
+
     #[test]
     fn lignes_un_titre_a_chaque_changement_de_groupe() {
         let s = avec_selection();
@@ -2598,6 +3377,16 @@ mod tests {
     }
 
     #[test]
+    fn plages_palette_reporte_les_positions_du_texte_affiche() {
+        // `Œ` se plie en `oe` : « uvre » commence à la 2e lettre affichée, pas à la 3e
+        assert_eq!(plages_palette("Œuvre.pdf", "uvre"), [(1, 5)]);
+        assert_eq!(plages_palette("Œuvre.pdf", "oe"), [(0, 1)]);
+        // NFD : l'accent séparé n'est pas une lettre du texte plié, mais il suit sa lettre
+        assert_eq!(plages_palette("Cafe\u{301} noir", "cafe"), [(0, 5)]);
+        assert_eq!(plages_palette("Cafe\u{301} noir", "noir"), [(6, 10)]);
+    }
+
+    #[test]
     fn geometrie_de_la_liste_et_defilement() {
         let lignes = [LignePal::Titre("A"), LignePal::Ligne(0), LignePal::Ligne(1), LignePal::Titre("B"), LignePal::Ligne(2)];
         let g = geometrie(&lignes);
@@ -2618,12 +3407,34 @@ mod tests {
         assert_eq!(defilement_visible(50.0, 0.0, 46.0, 330.0, 200.0), 0.0);
     }
 
+    /// Défaut d'accès n° 2 : la touche réaffectée est celle qu'on montre ; sans choix, celle de la table
+    #[test]
+    fn la_touche_montree_est_celle_qui_est_choisie() {
+        assert_eq!(raccourci_ou("CTRL+D", Some("CTRL+MAJ+D".into())), "CTRL+MAJ+D");
+        assert_eq!(raccourci_ou("CTRL+D", None), "CTRL+D");
+        // Sans réaffectation, la ligne de palette garde la touche de la table (aucun réglage lu ici : liste vide)
+        let (c, _, defaut, _) = COMMANDES.iter().find(|x| x.0 == Commande::Renommer).copied().unwrap();
+        assert_eq!(raccourci_ou(defaut, None), "F2");
+        // `touche_effective` (page Raccourcis) et l'affichage disent la même chose pour une commande réaffectée
+        let i = COMMANDES.iter().position(|x| x.0 == c).unwrap();
+        let choix = vec!["CTRL+MAJ+R=Renommer".to_string()];
+        assert_eq!(raccourci_ou(defaut, Some(touche_effective(i, &choix))), "CTRL+MAJ+R");
+    }
+
+    /// Défaut d'accès n° 10 : « glyphe » s'écrit en français, la recherche garde « glyph »
+    #[test]
+    fn le_glyphe_du_dossier_est_en_francais() {
+        let (_, libelle, _, mots) = COMMANDES.iter().find(|x| x.0 == Commande::GlyphDossier).copied().unwrap();
+        assert_eq!(libelle, "GLYPHE DU DOSSIER…");
+        assert!(mots.contains("glyph"));
+    }
+
     #[test]
     fn apercu_d_une_commande_generale() {
         let item = |c: Commande| {
             let (_, libelle, raccourci, _) = COMMANDES.iter().find(|x| x.0 == c).copied().unwrap();
             let mut it = Item::nouveau(libelle, "", Icone::Fichier, Action::Commande(c), "PARTOUT");
-            it.raccourci = raccourci;
+            it.raccourci = raccourci.to_string();
             it
         };
         for (c, art) in [
@@ -2643,7 +3454,7 @@ mod tests {
         }
         // Une commande sans dessin : titre et description (son raccourci, sinon ses mots-clés)
         let a = apercu_de(&item(Commande::Ouvrir));
-        assert_eq!((a.art, a.description.as_str()), (Art::Aucun, "Raccourci : ENTREE"));
+        assert_eq!((a.art, a.description.as_str()), (Art::Aucun, "Raccourci : ENTRÉE"));
         assert!(apercu_de(&item(Commande::Partager)).description.starts_with("Mots-clés : share"));
     }
 
@@ -3054,5 +3865,263 @@ mod tests {
         assert_eq!(crate::app::age_court(5), "IL Y A 5 S");
         assert_eq!(crate::app::age_court(125), "IL Y A 2 MIN");
         assert_eq!(crate::app::age_court(7300), "IL Y A 2 H");
+    }
+
+    /// Noms des variantes de l'énumération `Commande`, lus dans le texte de ce fichier (une variante ajoutée sans ligne dans
+    /// `COMMANDES` doit faire échouer le test, sans liste à tenir à la main)
+    fn variantes_declarees() -> Vec<String> {
+        let source = include_str!("palette.rs");
+        let entete = format!("pub enum {} {{", "Commande");
+        let debut = source.find(&entete).expect("énumération des commandes") + entete.len();
+        let fin = debut + source[debut..].find("\n}").expect("fin de l'énumération");
+        source[debut..fin]
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("//"))
+            .map(|l| l.split(['(', ',']).next().unwrap_or("").trim().to_string())
+            .collect()
+    }
+
+    /// F4, exceptions nommées : commandes dont la touche de la table n'est volontairement PAS montrée sur la ligne que la palette
+    /// propose à l'étape « élément » (la ligne vient de `assistant::TABLE`, qui n'a pas la même portée que la commande générale).
+    /// Une exception qui ne sert plus fait échouer le test : la liste ne grossit pas en silence.
+    const RACCOURCI_NON_MONTRE_A_L_ETAPE_ELEMENT: [(&str, &str); 3] = [
+        ("Zip", "Ctrl+Alt+Z compresse sur place ; la ligne « COMPRESSER VERS… (ZIP) » demande une destination : montrer la même touche serait faux"),
+        ("NouveauDossier", "Ctrl+Maj+N crée dans le dossier ouvert ; la ligne « NOUVEAU DOSSIER DEDANS… » crée dans l'élément choisi et demande un nom"),
+        ("CopierVersAutre", "F5 copie vers l'autre panneau sans rien demander ; la ligne « COPIER VERS… » demande la destination"),
+    ];
+
+    /// Mots de libellé écrits sans leur accent, et mots anglais : un libellé de la palette n'en contient aucun (règle de l'auteur
+    /// du 28/11 : les capitales gardent leurs accents ; tout est en français). Les mots sont coupés en deux pour que ce fichier
+    /// ne se détecte pas lui-même.
+    const MOTS_FAUTIFS: [(&str, &str); 36] = [
+        ("DECROIS", "SANT"), ("MELAN", "GES"), ("SELEC", "TION"), ("SELEC", "TIONNER"), ("PROPRI", "ETES"), ("REGL", "AGES"), ("REGL", "ES"),
+        ("SAN", "TE"), ("APER", "CU"), ("ELEM", "ENT"), ("ELEM", "ENTS"), ("ETIQ", "UETTE"), ("ECA", "RTS"), ("EJEC", "TER"), ("TELEPH", "ONES"),
+        ("REDU", "IRE"), ("DESAC", "TIVER"), ("DEBLO", "QUER"), ("OPERA", "TIONS"), ("PREPA", "RER"), ("PROBL", "EME"), ("ENTR", "EE"),
+        ("EPIN", "GLER"), ("FENE", "TRE"), ("DEPLA", "CER"), ("TELECH", "ARGER"), ("METADO", "NNEES"), ("RESUL", "TAT"),
+        ("OPE", "N"), ("COP", "Y"), ("PAS", "TE"), ("DELE", "TE"), ("SETT", "INGS"), ("FOL", "DER"), ("UN", "DO"), ("CLO", "SE"),
+    ];
+
+    /// (commande, touche affichée, ligne de `fenetre/messages/clavier.rs` qui la câble) pour les touches traitées hors de
+    /// `commande_par_defaut` : gestes de la liste et des onglets
+    const CABLEES_AILLEURS: &[(Commande, &str, &str)] = &[
+        (Commande::Ouvrir, "ENTRÉE", "app.ouvrir(hwnd, i);"),
+        (Commande::Couper, "CTRL+X", "VK_X if ctrl => app.copier(hwnd, true)"),
+        (Commande::Copier, "CTRL+C", "VK_C if ctrl => app.copier(hwnd, false)"),
+        (Commande::Coller, "CTRL+V", "VK_V if ctrl => app.coller(hwnd)"),
+        (Commande::Renommer, "F2", "VK_F2 => app.commencer_renommage()"),
+        (Commande::Supprimer, "SUPPR", "VK_DELETE => crate::commandes::supprimer(hwnd, f)"),
+        (Commande::TaillesDossiers, "ESPACE · DOSSIER", "f.app.calculer_tailles(hwnd)"),
+        (Commande::Palette, "CTRL+K", "bascule_palette(vk, ctrl, alt, maj)"),
+        (Commande::PaletteSecondaire, "CTRL+MAJ+P", "bascule_palette(vk, ctrl, alt, maj)"),
+        (Commande::SaisirChemin, "CTRL+L", "vk == VK_L && ctrl && !alt && !maj"),
+        (Commande::SaisirCheminSecondaire, "ALT+D", "vk == VK_D && alt && !ctrl"),
+        (Commande::BasculerPanneau, "TAB", "f.basculer_panneau();"),
+        (Commande::Arbre, "CTRL+MAJ+B", "VK_B if ctrl && maj && !alt"),
+        (Commande::ToutChoisir, "CTRL+A", "VK_A if ctrl => app.tout_choisir()"),
+        (Commande::CopierChemin, "CTRL+MAJ+C", "VK_C if ctrl && maj => app.copier_chemin(hwnd)"),
+        (Commande::RenommerLot, "F2 · PLUSIEURS", "VK_F2 if f.app.marques.len() > 1"),
+        (Commande::DoublePanneau, "F6", "f.double_panneau(hwnd);"),
+        (Commande::CopierVersAutre, "F5", "VK_F5 if action_f5(f.second.is_some(), maj, ctrl, alt) == ActionF5::Copier"),
+        (Commande::Galerie, "ESPACE", "ouvrir_galerie(hwnd, f);"),
+        (Commande::NouvelOnglet, "CTRL+T", "VK_T if ctrl && !alt"),
+        (Commande::FermerOnglet, "CTRL+W", "VK_W if ctrl"),
+        (Commande::RouvrirOnglet, "CTRL+MAJ+T", "VK_T if ctrl && maj && !alt"),
+        (Commande::NouveauDossier, "CTRL+MAJ+N", "VK_N if ctrl && maj => app.nouveau_dossier()"),
+        (Commande::Caches, "CTRL+H", "VK_H if ctrl =>"),
+        (Commande::Apercu, "ALT+P", "VK_P if alt"),
+        (Commande::Actualiser, "F5", "VK_F5 => app.charger(hwnd)"),
+        (Commande::Annuler, "CTRL+Z", "f.app.annuler_derniere(hwnd);"),
+        (Commande::Refaire, "CTRL+Y", "f.app.refaire(hwnd);"),
+        (Commande::Sons, "CTRL+M", "VK_M if ctrl =>"),
+        (Commande::Reglages, "CTRL+,", "VK_OEM_COMMA if ctrl"),
+    ];
+
+    /// « CTRL+MAJ+1 » -> (code virtuel, Ctrl, Alt, Maj), pour les noms de touches que `commande_par_defaut` connaît
+    fn touche_lue(t: &str) -> Option<(windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY, bool, bool, bool)> {
+        let mut parts: Vec<&str> = t.split('+').collect();
+        let nom = parts.pop()?;
+        let code = match nom {
+            "ENTRÉE" => 0x0D,
+            _ if nom.len() == 1 && nom.as_bytes()[0].is_ascii_alphanumeric() => u16::from(nom.as_bytes()[0]),
+            _ => 0x6F + nom.strip_prefix('F')?.parse::<u16>().ok()?,
+        };
+        Some((windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(code), parts.contains(&"CTRL"), parts.contains(&"ALT"), parts.contains(&"MAJ")))
+    }
+
+    #[test]
+    fn f2_tout_raccourci_affiche_par_la_palette_est_celui_qui_est_cable() {
+        let source = include_str!("fenetre/messages/clavier.rs");
+        let mut fautes = Vec::new();
+        for (_, c) in COMMANDES.iter().enumerate().filter(|(i, _)| a_une_touche(*i)) {
+            let par_defaut = touche_lue(c.2).and_then(|(vk, ctrl, alt, maj)| crate::fenetre::messages::clavier::commande_par_defaut(vk, ctrl, alt, maj, ctrl && alt));
+            if par_defaut == Some(c.0) {
+                continue;
+            }
+            match CABLEES_AILLEURS.iter().find(|x| x.0 == c.0) {
+                Some((_, touche, motif)) if *touche == c.2 && source.contains(motif) => {}
+                _ => fautes.push(format!("{:?} affiche « {} » sans câblage vérifié", c.0, c.2)),
+            }
+        }
+        for (c, touche, _) in CABLEES_AILLEURS {
+            if !COMMANDES.iter().any(|x| x.0 == *c && x.2 == *touche) {
+                fautes.push(format!("{c:?} : entrée de câblage « {touche} » périmée"));
+            }
+        }
+        assert!(fautes.is_empty(), "{fautes:#?}");
+        assert_eq!(raccourci_element(CommandeEl::OuvrirOnglet), "CLIC MILIEU");
+        assert_eq!(raccourci_element(CommandeEl::CompresserVers), "");
+        assert!(crate::table_raccourcis::geste_hors_table(TOUCHE_SUPPRIMER_DEFINITIVEMENT), "MAJ+SUPPR doit être au recensement des gestes");
+    }
+
+    /// F4 (étape 11, lot a) : toute commande déclarée est dans `COMMANDES`, se trouve dans la palette avec un libellé en français
+    /// (capitales accentuées) et y montre le raccourci qu'elle a. Même principe que `aucune_commande_de_l_ancienne_palette_n_a_disparu`,
+    /// mais pour TOUTES les variantes de l'énumération, pas pour une liste figée.
+    #[test]
+    fn f4_toute_commande_declaree_est_dans_la_palette_en_francais_avec_son_raccourci() {
+        // Formats audio détectés d'abord : la palette lit la liste sans la remplir
+        crate::audio::detecter();
+        let mut fautes: Vec<String> = Vec::new();
+        // 1. Déclarée = dans la table (variantes lues dans le texte de l'énumération)
+        let dans_la_table: Vec<String> = COMMANDES.iter().map(|x| format!("{:?}", x.0).split('(').next().unwrap_or("").to_string()).collect();
+        let declarees = variantes_declarees();
+        assert!(declarees.len() > 100, "énumération mal lue : {} variantes", declarees.len());
+        for v in &declarees {
+            if !dans_la_table.contains(v) {
+                fautes.push(format!("{v} : déclarée mais absente de COMMANDES, donc de la palette"));
+            }
+        }
+        // 2. Chaque ligne de la table : libellé français, raccourci lisible, trouvée dans la palette, raccourci montré
+        let mut exceptions_servies: Vec<&str> = Vec::new();
+        let avec = |selection| Sources { selection, dossier_ouvert: Some(r"C:\Docs".into()), ..sources_vides() };
+        let dossier: (String, bool, Icone) = (r"C:\Docs\Factures".into(), true, Icone::Dossier);
+        let s = avec(vec![dossier.clone()]);
+        // Les conversions de documents ne sont proposées que sur une sélection qui s'y prête
+        let fichiers: Vec<(String, bool, Icone)> = ["a.pdf", "b.png", "c.csv", "d.md"].iter().map(|n| (format!(r"C:\Docs\{n}"), false, Icone::Texte)).collect();
+        let s_documents = avec(std::iter::once(dossier).chain(fichiers).collect());
+        for &(c, libelle, raccourci, _) in COMMANDES {
+            let s = if matches!(c, Commande::Document(_)) { &s_documents } else { &s };
+            let nom = format!("{c:?}");
+            let court = nom.split('(').next().unwrap_or("");
+            if libelle != libelle.to_uppercase() {
+                fautes.push(format!("{nom} : libellé « {libelle} » pas en capitales"));
+            }
+            let mots: Vec<&str> = libelle.split(|ch: char| !ch.is_alphanumeric()).filter(|m| !m.is_empty()).collect();
+            for (a, b) in MOTS_FAUTIFS {
+                let faux = format!("{a}{b}");
+                if mots.contains(&faux.as_str()) {
+                    fautes.push(format!("{nom} : « {libelle} » contient « {faux} » (accent manquant ou mot anglais)"));
+                }
+            }
+            if mots.contains(&"A") {
+                fautes.push(format!("{nom} : « {libelle} » : « A » seul doit s'écrire « À »"));
+            }
+            for t in raccourci.split(['+', ' ', '·']).filter(|t| !t.is_empty()) {
+                let connu = t.chars().count() == 1 || (t.starts_with('F') && t[1..].parse::<u8>().is_ok()) || ["CTRL", "ALT", "MAJ", "ENTRÉE", "SUPPR", "ESPACE", "TAB", "CLIC", "MILIEU", "DOSSIER", "PLUSIEURS"].contains(&t);
+                if !connu {
+                    fautes.push(format!("{nom} : raccourci « {raccourci} » : « {t} » n'est pas un nom de touche français connu"));
+                }
+            }
+            // Format d'image que WIC ne sait pas écrire ici : jamais proposé (palette ni menu)
+            if matches!(c, Commande::ImageVers(k) if crate::images::format_propose(k).is_none()) {
+                if commande_permise(true, c) {
+                    fautes.push(format!("{nom} : proposée sans encodeur WIC"));
+                }
+                continue;
+            }
+            // Format audio sans encodeur ici : même règle
+            if matches!(c, Commande::AudioVers(k) if !crate::audio::format_propose(k)) {
+                if commande_permise(true, c) {
+                    fautes.push(format!("{nom} : proposée sans encodeur Media Foundation"));
+                }
+                continue;
+            }
+            // ffmpeg : selon qu'il est installé ou en cours de téléchargement (`ffmpeg_propose_selon_son_etat`)
+            if matches!(c, Commande::FfmpegSupprimer | Commande::FfmpegAnnuler) && !commande_permise(true, c) {
+                continue;
+            }
+            // Fermée par « expérimental » : le test de l'ancienne palette tient déjà qu'elle s'ouvre avec le réglage
+            if commande_experimentale(c).is_some() {
+                if commande_permise(false, c) || !commande_permise(true, c) {
+                    fautes.push(format!("{nom} : porte expérimentale mal tenue"));
+                }
+                continue;
+            }
+            if let Some(el) = commande_el_de(c) {
+                let d = assistant::def(el);
+                // Étape « élément » : tapée par le nom de sa ligne, sur la sélection
+                let mut p = Palette::nouvelle();
+                p.saisie = Edition::champ(d.libelle.trim_end_matches('…').trim_end_matches(" (ZIP)"));
+                p.remplir(s);
+                match p.items.iter().find(|i| matches!(&i.action, Action::CommandeSur(_, x) if *x == el)) {
+                    None => fautes.push(format!("{nom} : introuvable dans la palette sous « {} »", d.libelle)),
+                    Some(i) => {
+                        if i.raccourci != raccourci {
+                            match RACCOURCI_NON_MONTRE_A_L_ETAPE_ELEMENT.iter().find(|(n, _)| *n == court) {
+                                Some((n, _)) => exceptions_servies.push(n),
+                                None => fautes.push(format!("{nom} : la table dit « {raccourci} », la ligne de la palette montre « {} »", i.raccourci)),
+                            }
+                        } else if RACCOURCI_NON_MONTRE_A_L_ETAPE_ELEMENT.iter().any(|(n, _)| *n == court) {
+                            fautes.push(format!("{nom} : exception devenue inutile (la ligne montre « {raccourci} »), la retirer"));
+                        }
+                    }
+                }
+            } else {
+                // « Partout » : tapée par son libellé
+                let mut p = Palette::nouvelle();
+                p.saisie = Edition::champ(libelle);
+                let vides = sources_vides();
+                p.remplir(if matches!(c, Commande::Document(_)) { s } else { &vides });
+                match p.items.iter().find(|i| matches!(i.action, Action::Commande(x) if x == c)) {
+                    None => fautes.push(format!("{nom} : introuvable dans la palette sous « {libelle} »")),
+                    Some(i) if i.libelle != libelle => fautes.push(format!("{nom} : la palette écrit « {} » au lieu de « {libelle} »", i.libelle)),
+                    Some(i) if i.raccourci != raccourci => fautes.push(format!("{nom} : raccourci « {raccourci} » non affiché (la ligne montre « {} »)", i.raccourci)),
+                    Some(_) => {}
+                }
+            }
+        }
+        for (n, _) in RACCOURCI_NON_MONTRE_A_L_ETAPE_ELEMENT {
+            if !exceptions_servies.contains(&n) {
+                fautes.push(format!("{n} : exception nommée qui ne sert plus, la retirer"));
+            }
+        }
+        assert!(fautes.is_empty(), "F4 : {} faute(s) :\n{}", fautes.len(), fautes.join("\n"));
+    }
+
+    /// C4 : TÉLÉCHARGER FFMPEG absente s'il est installé, SUPPRIMER FFMPEG seulement s'il l'est, ANNULER pendant le téléchargement
+    #[test]
+    fn ffmpeg_propose_selon_son_etat() {
+        use Commande::{FfmpegAnnuler as A, FfmpegSupprimer as S, FfmpegTelecharger as T};
+        for (situation, attendue, libelle) in [
+            ((false, false), T, "TÉLÉCHARGER FFMPEG"),
+            ((true, false), S, "SUPPRIMER FFMPEG"),
+            ((false, true), A, "ANNULER LE TÉLÉCHARGEMENT DE FFMPEG"),
+        ] {
+            crate::ffmpeg::SIMULER.with(|s| s.set(situation));
+            for c in [T, S, A] {
+                assert_eq!(commande_permise(false, c), c == attendue, "{c:?} avec {situation:?}");
+            }
+            let mut p = Palette::nouvelle();
+            p.saisie = Edition::champ(libelle);
+            p.remplir(&sources_vides());
+            assert!(matches!(p.items.first().map(|i| &i.action), Some(Action::Commande(c)) if *c == attendue), "{libelle}");
+        }
+        crate::ffmpeg::SIMULER.with(|s| s.set((false, false)));
+    }
+
+    /// C3 : « convertir en png » et « convertir en mp3 », tapés en minuscules, mènent à la commande qui ouvre la carte
+    #[test]
+    fn convertir_en_png_et_en_mp3_se_trouvent_au_clavier() {
+        crate::audio::detecter();
+        for (saisie, attendue) in [("convertir en png", Commande::ImagePng), ("convertir en mp3", Commande::AudioVers(1))] {
+            // PC sans encodeur MP3 : la commande n'est pas proposée
+            if matches!(attendue, Commande::AudioVers(k) if !crate::audio::format_propose(k)) {
+                continue;
+            }
+            let mut p = Palette::nouvelle();
+            p.saisie = Edition::champ(saisie);
+            p.remplir(&sources_vides());
+            assert!(matches!(p.items.first().map(|i| &i.action), Some(Action::Commande(c)) if *c == attendue), "« {saisie} » ne mène pas en premier à {attendue:?}");
+        }
     }
 }

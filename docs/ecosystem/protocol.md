@@ -23,8 +23,10 @@ Tout ce qui n'est pas dans le plan est marqué **[à décider]** ; chaque ajout 
 
 ## Transport
 
-Tube nommé (named pipe), un par application : `\\.\pipe\Eco.<app>.<utilisateur>`, accessible au seul utilisateur courant
-(`CurrentUserOnly`). Pas de port réseau, pas d'HTTP local. `WM_COPYDATA` reste interne à l'Explorateur (transfert
+Tube nommé (named pipe), un par application : `\\.\pipe\Eco.<app>.<SID>` (QA1-04 : le SID de l'utilisateur, seul, sans
+identifiant de session), accessible au seul utilisateur courant (`CurrentUserOnly`). **Transition** : l'ancien nom
+`Eco.<app>.<utilisateur>` (`USERNAME` assaini) est écouté en même temps que le nouveau, voir « Nom du tube : transition »
+plus bas. Pas de port réseau, pas d'HTTP local. `WM_COPYDATA` reste interne à l'Explorateur (transfert
 d'onglets). Le schéma d'URL (`spacefiles://`, ancien `nothingexplorer://` gardé en alias une version) sert aux liens
 profonds à sens unique (« ouvre ceci »).
 
@@ -63,8 +65,19 @@ supérieur à celui qu'on parle reçoit `error.code = "version"`.
 | `v` = 0, négatif, fractionnaire, ou pas un nombre | `invalide` |
 | champ inconnu (n'importe où) | ignoré |
 | `name` inconnu | `inconnu` |
-| `kind` autre que `call` (côté serveur de SpaceFiles : un appel est attendu) | `invalide` |
-| un `hello` reçu par un client annonçant `protocol` > 1, ou sans `protocol` | le client se dégrade (`Protocole`) : il n'envoie rien d'autre à cette application |
+| `kind` `event` ou `reply` (côté serveur de SpaceFiles : un appel est attendu) | `invalide` |
+| `kind` textuel inconnu (autre que `call`, `event`, `reply`) | **ignoré, aucune réponse**, une ligne AVERT au plus par connexion ; la connexion reste utilisable (QA1-02) |
+| un `hello` reçu par un client sans `versions` annonçant `protocol` > 1, ou sans `protocol` | le client se dégrade (`Protocole`) : il n'envoie rien d'autre à cette application |
+| un `hello` avec `versions` | la plus haute version commune est retenue (sans `protocol` : on lit `versions`) ; intersection vide ou `versions` mal formé : `Protocole` (QA1-01) |
+
+**`versions` (QA1-01, fait côté SpaceFiles le 12/12/2026).** Liste d'entiers ≥ 1 (aujourd'hui `[1]` : la v2 n'existe pas, le
+mécanisme est posé sans rien négocier). Elle figure **seulement** dans le `result` du `hello` et dans l'`error` de code
+`version` (`{"code":"version","message":"…","versions":[1]}`), et dans les `args` du `hello` que SpaceFiles envoie
+(`{"versions":[1]}`) ; **jamais dans le manifeste**. Lecteur tolérant : un pair sans `versions` est en v1 (s'il annonce
+`protocol:1`) ; avec `versions`, la liste prime sur `protocol` (qui peut manquer ou être plus haut) ; la version retenue est
+gardée avec la réponse du `hello` dans le cache de 60 s ; un élément qui n'est pas un entier ≥ 1, ou une valeur qui n'est
+pas une liste, rend la liste **mal formée** : pas de repli sur `protocol`, on se dégrade (`Protocole`). Une réponse dont `v`
+dépasse 1 n'est lue (côté client SpaceFiles) que si son corps annonce `versions` avec une version que nous parlons.
 
 ## Appels et événements de la version 1
 
@@ -74,15 +87,27 @@ supérieur à celui qu'on parle reçoit `error.code = "version"`.
 | `search.query` | appel vers le résident SpaceFiles | `{q, limit?}` : cherche dans l'index de fichiers (voir plus bas) |
 | `explorer.open` | appel vers le résident SpaceFiles | `{path, newTab?, reveal?, reuse?}` : ouvre un dossier, dans une fenêtre déjà ouverte si `reuse` (voir plus bas) |
 | `progress` | événement de SpaceFiles vers SpaceNotch | `{op, state, done, total}` : avancement d'une opération de fichiers |
+| `terminal.done` | événement de SpaceFiles vers SpaceNotch | `{durationMs, exitCode, folder}` : une commande longue du terminal intégré vient de finir (T19, voir plus bas) |
 
 Capacités annoncées par le `hello` de SpaceFiles (implémentées et testées) : `search.query`, `explorer.open`. `progress`
 est un événement que SpaceFiles *émet* : il n'est pas une capacité de SpaceFiles ; SpaceNotch dira dans son propre
-`hello` s'il le reçoit : le `hello` de SpaceNotch annonce `["progress"]` (lot B). Les capacités du Hub restent **[à décider]**.
+`hello` s'il le reçoit : le `hello` de SpaceNotch annonce `["progress"]` (lot B), puis `["progress","terminal.done"]` (T19). `terminal.done` est de même un événement émis par SpaceFiles. Les capacités du Hub restent **[à décider]**.
 
 ## Découverte
 
 Chaque application écrit son manifeste `%LOCALAPPDATA%\Eco\apps\<id>.json` au démarrage (schéma :
 `manifest.schema.json`, ici même). Un manifeste dont le processus a disparu est affiché « arrêté », pas supprimé.
+
+**`pid` et `startedAt` (QA1-05, facultatifs, fait côté SpaceFiles le 12/12/2026).** `pid` : entier ≥ 1, le processus qui sert
+le tube. `startedAt` : chaîne ISO 8601 **UTC** `AAAA-MM-JJThh:mm:ssZ` (fraction de seconde permise, ignorée), l'heure de
+**création de ce processus**. Un manifeste sans l'un ou l'autre (ou avec un champ mal formé) reste valide : ce sont des indices.
+Un lecteur ne tient le `pid` pour vivant que si le processus existe **et** que son heure de création colle à `startedAt` :
+la création peut précéder `startedAt` de 120 s au plus (écrit un peu après le démarrage) et ne le suit pas de plus de 5 s ;
+un processus plus récent derrière le même pid est un pid réutilisé. Mort ou réutilisé : le manifeste est **ignoré** (le
+client SpaceFiles ne reconnaît alors aucun exe : `NonFiable`). Un lecteur ne **supprime jamais** le manifeste d'une autre
+application : le Hub peut proposer le nettoyage, chaque application ne retire que le sien. Le contrôle du processus serveur
+(`serveur_fiable` : SID, intégrité, exe) reste l'autorité ; le `pid` ne l'élargit jamais. Accès refusé en interrogeant le
+processus : on ne conclut pas (le manifeste n'est pas ignoré).
 
 **Manifeste de SpaceFiles** (implémenté, **à relire par l'auteur**) : le résident écrit `%LOCALAPPDATA%\Eco\apps\spacefiles.json`
 à son démarrage, **une fois le tube créé** (s'il n'a pas pu le créer, il n'annonce rien). Champs : `id:"spacefiles"`,
@@ -182,7 +207,8 @@ Convention proposée le 01/11/2026, à confirmer par l'auteur (implémentée par
 ## Service de recherche du résident : `search.query` (implémenté, **à relire par l'auteur**)
 
 Le résident (`spacefiles.exe --resident`, jamais une fenêtre normale) sert le tube
-`\\.\pipe\Eco.spacefiles.<utilisateur>` (nom d'utilisateur Windows, tout caractère hors `A-Za-z0-9._-` remplacé par `_`).
+`\\.\pipe\Eco.spacefiles.<SID>` et, pendant la transition, `\\.\pipe\Eco.spacefiles.<utilisateur>` (nom d'utilisateur
+Windows, tout caractère hors `A-Za-z0-9._-` remplacé par `_`).
 **Plusieurs clients à la fois** (lot A, **à relire par l'auteur** ; l'ancienne limite « un seul client à la fois » est
 levée) : **4 instances** du tube attendent en même temps, chacune servie par son propre fil (4 fils au repos, tous bloqués
 en attente de connexion ; le lot 3 en avait 1). Un client lent ou muet n'occupe qu'une instance. Au-delà de 4 clients
@@ -201,9 +227,27 @@ trois autres instances rejoignent le nom que nous tenons déjà). La DACL est su
 étroit (`0x12019b`, sans le droit de créer une instance) a été essayé et **abandonné** : la DACL du tube existant s'applique
 aussi au résident, qui ne pouvait plus créer ses instances 2 à 4 (essai : 1 instance sur 4, clients refusés).
 
-**Limite connue : le nom du tube.** `<utilisateur>` est la variable `USERNAME`, pas le SID. Deux comptes dont les noms
+**Nom du tube : transition (QA1-04, lot B de l'étape 14, 12/12/2026).** Le nom normal est `Eco.<app>.<SID>` (le SID de
+l'utilisateur en texte, `S-1-5-21-…`, **sans identifiant de session** : une seconde session du même utilisateur n'obtient
+pas de tube, déjà journalisé). L'ancien nom `Eco.<app>.<utilisateur>` (`USERNAME`, caractères hors `A-Za-z0-9._-` remplacés
+par `_`) reste écouté pendant la transition. Le retrait de l'ancien nom est **hors de ce lot** (condition de fin à fixer par
+l'auteur, question 7 de `plan-qa1.md`).
+- **Serveur** (SpaceFiles : `eco/mod.rs`, `eco/serveur.rs`) : écoute les deux noms, **4 instances par nom (8 au total)**,
+  chacun avec sa propre première instance `FILE_FLAG_FIRST_PIPE_INSTANCE`. Si un nom est déjà pris par un autre processus,
+  il est laissé et l'autre reste utilisable (une seule ligne AVERT, sans le nom) ; les deux pris : le service ne démarre pas
+  (ERREUR, comme avant). La DACL est celle du SID, l'intégrité moyenne, `PIPE_REJECT_REMOTE_CLIENTS` et le contrôle de
+  l'exe du serveur côté client sont **inchangés**, identiques sur les deux noms. Mode essai (`SPACEFILES_PIPE`) : un seul
+  nom, celui d'essai, jamais le nom au SID.
+- **Manifeste** : le champ `pipe` annonce **l'ancien nom** pendant la transition (un Hub N−1 qui lit `pipe` n'est pas
+  surpris) ; il basculera à la fin de la transition.
+- **Client** : essaie le **nouveau** nom puis l'**ancien**, sur le même budget (300 ms). L'absence d'un tube n'est pas une
+  faute (on passe au suivant, sans répit de 5 s). Un serveur non fiable (imposteur) sur un nom est refusé sans rien lui
+  envoyer, et l'autre nom est encore essayé ; si aucun ne répond, `NonFiable` si l'un l'était, sinon `Absent`. Le cache du
+  `hello` (60 s) mémorise **le nom qui a répondu**.
+
+**Limite connue de l'ancien nom.** `<utilisateur>` est la variable `USERNAME`, pas le SID. Deux comptes dont les noms
 deviennent identiques après nettoyage, ou une variable modifiée, donnent le même nom ; la DACL (SID) reste, elle, exacte.
-Le journal du résident le rappelle au démarrage du service.
+C'est la raison du nouveau nom.
 
 **Règle côté client (appliquée par `eco::client` de SpaceFiles, lot A, et par `EcoClient` de SpaceNotch, lot B).** La DACL
 protège le *serveur* (qui peut se connecter), pas le *client* : un autre compte local peut créer avant le résident un tube
@@ -379,19 +423,45 @@ octets ; pour un état final sans chiffres connus, les derniers vus, `done = tot
 - L'opération de fichiers ne dépend jamais de l'émission : un échec est jeté, sans trace à l'écran. Le fil s'arrête après 30 s
   sans événement.
 
+**`terminal.done` (événement, T19, décision D-T10 de l'auteur, à relire).** Quand une commande du terminal intégré de SpaceFiles
+dure **au moins 30 s** (réglage `terminal_notif_secondes` de `reglages.toml`, 0 = jamais), SpaceFiles envoie à
+`\\.\pipe\Eco.spacenotch.<utilisateur>` un événement `kind:"event"`, `name:"terminal.done"`,
+`args: {"durationMs":N,"exitCode":N|null,"folder":"<nom>"}`. SpaceNotch affiche « Terminé en 42 s · code 0 » (ou « échec · code N »
+si `exitCode` n'est pas 0) et le nom du dossier. Aucune réponse n'est attendue.
+- **Confidentialité** : jamais la ligne de commande (elle peut contenir un mot de passe ou une clé). `folder` est le **nom** du
+  dossier courant (dernier élément du chemin, 64 caractères au plus, sans caractère de contrôle), pas le chemin entier.
+  `exitCode` vaut `null` quand le shell ne l'a pas annoncé.
+- Mêmes garde-fous que `progress` : sans tube `Eco.spacenotch.*`, rien n'est lancé ; sinon un fil court, borné à 300 ms, envoie
+  l'événement puis s'arrête ; une notification perdue ne gêne jamais le terminal et ne laisse aucune trace à l'écran.
+- Côté SpaceNotch : champs inconnus ignorés, `durationMs` borné à 0–86 400 000, `folder` tronqué à 64 caractères, au plus une
+  notification par seconde, un événement mal formé est jeté sans erreur.
+
+**`disk.low` (événement, E16, validé par l'auteur le 23/11/2026).** Après une analyse automatique de SpaceFiles (au plus une par
+24 h), si le lecteur système dépasse le seuil du réglage `disque_alerte_pourcent` de `reglages.toml` (90 par défaut, 0 = jamais),
+SpaceFiles envoie à `\\.\pipe\Eco.spacenotch.<utilisateur>` un événement `kind:"event"`, `name:"disk.low"`,
+`args: {"drive":"C:","usedPercent":92,"reclaimableBytes":15032385536}`. SpaceNotch affiche « C: 92 % plein, 14 Go récupérables ».
+- `drive` : lettre et `:` (2 caractères) ; `usedPercent` : entier 0–100 ; `reclaimableBytes` : entier ≥ 0, **absent** si rien
+  n'est récupérable ou si NETTOYAGE n'a pas mesuré. Il vient de la dernière mesure de NETTOYAGE, jamais d'un parcours lancé pour l'alerte.
+- **Confidentialité** : aucun chemin, aucun nom de fichier.
+- Fréquence : une fois par analyse automatique, donc au plus une par 24 h ; pas de fichier d'état.
+- Mêmes garde-fous que `terminal.done` : sans tube `Eco.spacenotch.*`, rien n'est lancé ; fil court borné à 300 ms.
+- Côté SpaceNotch (**dépôt `dynamic iland windows`, pas encore fait**) : champs inconnus ignorés, `usedPercent` borné à 0–100, `drive`
+  contrôlé (`^[A-Z]:$`), événement mal formé jeté sans erreur. Le clic ouvrira `spacefiles://espace` (point d'entrée fait côté
+  SpaceFiles : navigation seule vers la page ESPACE). Comme `terminal.done`, l'événement n'est pas listé dans `capabilities` du `hello`.
+
 ## Erreurs
 
 **Erreurs** : `error: {"code","message"}`, la connexion reste utilisable sauf `trop_long`.
 
 | `code` | Cas |
 |---|---|
-| `invalide` | JSON invalide, imbrication au-delà de 8 niveaux, clé en double dans un objet, type de champ faux (`reuse` compris), `id` de plus de 64 octets, `kind` autre que `call` |
+| `invalide` | JSON invalide, imbrication au-delà de 8 niveaux, clé en double dans un objet, type de champ faux (`reuse` compris), `id` de plus de 64 octets, `kind` `event`, `reply` ou qui n'est pas du texte (un `kind` textuel inconnu n'a **aucune** réponse) |
 | `champ_manquant` | `name`, `args`, `args.q` ou `args.path` absent |
 | `hors_bornes` | `limit` hors de 1 à 30 ; `path` de 32 000 caractères ou plus |
 | `inconnu` | `name` inconnu |
 | `trop_vite` | `explorer.open` : plus de 5 ouvertures dans la dernière seconde (ou file pleine) |
 | `interne` | le résident ne peut pas traiter la demande maintenant (fenêtre cachée absente) |
-| `version` | `v` supérieur à 1 |
+| `version` | `v` supérieur à 1 ; l'erreur porte `versions` (liste prise en charge) |
 | `non_supporte` | `contenu:` dans `q` |
 | `index` | index illisible |
 | `index_efface` | « Supprimer l'index » a été demandé : le service ne le recrée pas de lui-même (le prochain usage d'une fenêtre de l'Explorateur le reconstruit, le service le reprend alors) |
@@ -400,3 +470,40 @@ octets ; pour un état final sans chiffres connus, les derniers vus, `done = tot
 **Journal.** Le journal ne reçoit jamais le texte cherché ni un chemin de résultat : seulement les états (service démarré
 ou arrêté, premier « loading » d'un chargement, libération, client inactif déconnecté) et, pour les seules requêtes de plus
 de 100 ms, la durée et le nombre de résultats.
+
+## Décisions du 28/11/2026 (audit S4, QA1) : état au 12/12/2026
+
+Décidées par l'auteur ; l'ordre d'implémentation est « contrat (ce fichier) → côté lecteur tolérant → côté émetteur »,
+pour qu'une version N reste compatible avec N−1 pendant le déploiement. Plan : `plan-qa1.md`. **État : lot A fait côté
+SpaceFiles le 12/12/2026 (points 1, 2, 4 ; lot B : point 3 ; point 5 : Hub) ; rien n'est fait dans
+`..\dynamic iland windows` (SpaceNotch, Hub), qui reste à faire comme ci-dessous.**
+
+1. **Version (QA1-01)** : l'erreur `version` et le `hello` portent la liste des versions prises en charge
+   (`versions: [1, ...]`). Chaque côté se replie sur la plus haute version commune, v1 au minimum, au lieu de se
+   taire. Un pair qui ne connaît pas `versions` est traité comme v1. Un `hello` avec `versions` mais sans `protocol` : on lit
+   `versions`. *SpaceFiles : fait (lecteur tolérant puis émetteur, tests N / N−1). SpaceNotch/Hub : lecteur tolérant d'abord
+   (`EcoProtocol.cs`, `EcoClient.cs` `HelloAsync`, qui coupe aujourd'hui tout envoi sur `protocol` > 1), puis émetteur
+   (`EcoServer.cs` : `hello` et erreur `version` portent `versions:[1]`) ; ne rien émettre autre que `[1]` avant que les deux
+   lecteurs soient livrés.*
+2. **`kind` inconnu (QA1-02)** : ignoré sans réponse d'erreur, une ligne AVERT au plus par connexion (jamais ERREUR : le Hub
+   lit ces lignes). `event` et `reply` restent traités comme avant (`invalide`). *SpaceFiles : fait. SpaceNotch/Hub :
+   `EcoProtocol.cs` et `EcoServer.cs` répondent encore `invalide` à un `kind` inconnu : à changer.*
+3. **Nom du tube (QA1-03, QA1-04)** : `Eco.<app>.<SID de l'utilisateur>` au lieu du `USERNAME` assaini (SID seul, pas
+   d'identifiant de session). Période de transition où l'ancien et le nouveau nom sont écoutés (4 instances par nom) ; le champ
+   `pipe` du manifeste annonce **l'ancien nom seul** pendant la transition, la bascule se fait à sa fin. *SpaceFiles : fait (lot B de
+   l'étape 14, 12/12/2026) : serveur à deux noms, client nouveau puis ancien, `pipe` du manifeste = ancien nom. SpaceNotch/Hub :
+   à faire (`EcoProtocol.cs`, `EcoServer.cs`, `EcoHost.cs`, `EcoClient.cs`, `SpaceFilesProtocol.cs` ; vérifier que `IsPipeName`
+   de `EcoManifestParser.cs` accepte un SID avant de le mettre dans `pipe`).*
+4. **Manifeste (QA1-05)** : `pid` et `startedAt` (ISO 8601 UTC) ajoutés, facultatifs ; retiré par le désinstalleur de l'app
+   (SpaceFiles retire déjà `apps\spacefiles.json`, QIN-04) ; un lecteur qui trouve un `pid` mort ou réutilisé ignore le manifeste ;
+   le Hub propose le nettoyage, chaque application ne retire que son propre manifeste. *SpaceFiles : fait (écrit après le
+   tube ; lecteur côté client). SpaceNotch/Hub : écrire `pid` et `startedAt` (`EcoHost.cs`, écrit avant le tube : écart connu,
+   ne pas changer), les lire (`EcoManifestParser.cs`, `EcoManifest.cs`, `EcoAppCatalog.cs` : pid mort = arrêtée, sans sonder),
+   vérifier si le MSIX de SpaceNotch retire `spacenotch.json` (question 5 du plan, ouverte).*
+5. **`shared.json` (QA1-06)** : fusion par clé (relire juste avant d'écrire, ne changer que sa propre clé) et
+   écriture atomique (fichier temporaire puis renommage). Pas de verrou : un verrou resté posé après un plantage
+   bloquerait tout. Limite : sans verrou, deux écrivains à quelques millisecondes d'écart peuvent encore perdre une écriture.
+   *SpaceFiles n'écrit pas `shared.json` en usage : rien à faire ici. Hub : `EcoSharedWriter.cs`, à faire.*
+6. **Contrats de fait que le Hub lit** : le journal, la valeur Run `SpaceFilesWinE` et la classe de fenêtre
+   `SpaceFilesResident`. Toute modification de l'installeur, du démarrage ou de la fenêtre résidente qui les touche
+   casse le Hub sans test : la dire à l'auteur avant.

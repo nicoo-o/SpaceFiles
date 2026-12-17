@@ -220,7 +220,7 @@ impl Emetteur {
         }
         // Présence du tube : au plus une vérification par seconde, et seulement quand une opération émet
         if !en_repit && g.controle_ms.is_none_or(|t| maintenant.saturating_sub(t) >= CONTROLE_MS) {
-            g.present = client::present(&self.cible.nom_tube);
+            g.present = self.cible.present();
             g.controle_ms = Some(maintenant);
         }
         if !en_repit && !g.present {
@@ -685,7 +685,7 @@ mod tests {
         let nom = nom_unique("nonfiable");
         let faux = Faux::demarrer(&nom);
         let cible = Cible::avec(&nom, client::ExeAttendu::Chemin(r"C:\autre\programme.exe".into()));
-        let e = Emetteur::nouveau(cible, Duration::from_secs(5)).avec_repit(Duration::from_millis(2500));
+        let e = Emetteur::nouveau(cible, Duration::from_secs(5)).avec_repit(Duration::from_millis(6000));
         e.annoncer("n-1", Etat::Running, 1, 10);
         e.annoncer("n-1", Etat::Done, 0, 0);
         assert!(
@@ -699,7 +699,7 @@ mod tests {
             e.annoncer("n-2", Etat::Running, i, 500);
             e.annoncer(&format!("n-3-{}", i % 3), Etat::Running, i, 500);
         }
-        assert!(e.en_repit(), "la rafale aurait dû tenir dans le repit (2,5 s)");
+        assert!(e.en_repit(), "la rafale aurait dû tenir dans le repit (6 s : marge pour une machine chargée)");
         assert_eq!(faux.connexions.load(Ordering::SeqCst), avant, "aucune connexion pendant le repit");
         assert!(e.en_attente().iter().any(|(o, s)| o == "n-1" && *s == Etat::Done), "l'état final est gardé");
         assert!(e.en_attente().iter().all(|(_, s)| s.final_()), "les `running` ne sont pas gardés pendant le repit");

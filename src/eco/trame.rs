@@ -15,6 +15,11 @@ const LIMITE_DEFAUT: usize = 30;
 const ID_MAX: usize = 64;
 /// Version du protocole que nous parlons
 pub const PROTOCOLE: u32 = 1;
+/// Versions que nous savons parler, de la plus basse à la plus haute (QA1-01). v2 n'existe pas : la liste ne fait que
+/// poser le mécanisme. Annoncée dans `hello` (envoyé et répondu) et dans l'erreur `version`, jamais dans le manifeste.
+pub const VERSIONS: [u32; 1] = [1];
+/// `args` du `hello` que SpaceFiles envoie : un pair qui ne connaît pas `versions` l'ignore (champ inconnu)
+pub const ARGS_HELLO: &str = "{\"versions\":[1]}";
 /// Ce que `hello` annonce : l'ordre est celui de `manifeste.rs`
 pub const CAPACITES: [&str; 2] = ["search.query", "explorer.open"];
 
@@ -35,6 +40,9 @@ pub enum Erreur {
     HorsBornes(&'static str),
     Version,
     Inconnu(String),
+    /// `kind` textuel que nous ne connaissons pas (QA1-02) : ignoré, aucune réponse (le serveur journalise une ligne AVERT
+    /// par connexion). `event` et `reply` restent `Invalide` : ce sont des genres connus, mais pas des appels.
+    KindInconnu,
     /// Trop d'ouvertures de fenêtre en peu de temps (`explorer.open`)
     TropVite,
     /// Le résident ne peut pas traiter la demande maintenant (fenêtre cachée absente, message non posté)
@@ -50,6 +58,8 @@ impl Erreur {
             Erreur::HorsBornes(_) => "hors_bornes",
             Erreur::Version => "version",
             Erreur::Inconnu(_) => "inconnu",
+            // Jamais écrit sur le fil (aucune réponse) ; le code ne sert qu'aux traces et aux tests
+            Erreur::KindInconnu => "kind_inconnu",
             Erreur::TropVite => "trop_vite",
             Erreur::Interne => "interne",
         }
@@ -64,6 +74,7 @@ impl Erreur {
             Erreur::Version => "version du protocole non prise en charge".to_string(),
             // Le nom est borné par la trame (4 096 octets) et échappé à l'écriture
             Erreur::Inconnu(n) => format!("appel inconnu : {}", n.chars().take(40).collect::<String>()),
+            Erreur::KindInconnu => "genre de trame inconnu".to_string(),
             Erreur::TropVite => "trop d'ouvertures de fenetre, reessayer plus tard".to_string(),
             Erreur::Interne => "service indisponible".to_string(),
         }
@@ -106,6 +117,9 @@ pub fn analyser_trame(ligne: &str) -> (String, Result<Appel, Erreur>) {
         match champ(&o, "kind") {
             None => {}
             Some(Json::Texte(k)) if k == "call" => {}
+            // Genres connus mais qui ne sont pas des appels : `invalide`, comme avant
+            Some(Json::Texte(k)) if k == "event" || k == "reply" => return Err(Erreur::Invalide),
+            Some(Json::Texte(_)) => return Err(Erreur::KindInconnu),
             Some(_) => return Err(Erreur::Invalide),
         }
         let nom = match champ(&o, "name") {
@@ -181,7 +195,15 @@ fn enveloppe(id: &str, corps: &str) -> String {
 }
 
 pub fn reponse_erreur(id: &str, e: &Erreur) -> String {
+    if matches!(e, Erreur::Version) {
+        // QA1-01 : l'erreur `version` dit ce que nous parlons, pour que l'autre se replie au lieu de se taire
+        return enveloppe(id, &format!("\"error\":{{\"code\":\"version\",\"message\":{},\"versions\":{}}}", echapper(&e.message()), versions_json()));
+    }
     reponse_code(id, e.code(), &e.message())
+}
+
+fn versions_json() -> String {
+    format!("[{}]", VERSIONS.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(","))
 }
 
 pub fn reponse_code(id: &str, code: &str, message: &str) -> String {
@@ -192,7 +214,7 @@ pub fn reponse_hello(id: &str) -> String {
     let capacites: Vec<String> = CAPACITES.iter().map(|c| echapper(c)).collect();
     enveloppe(
         id,
-        &format!("\"result\":{{\"app\":\"spacefiles\",\"version\":{},\"protocol\":{PROTOCOLE},\"capabilities\":[{}]}}", echapper(env!("CARGO_PKG_VERSION")), capacites.join(",")),
+        &format!("\"result\":{{\"app\":\"spacefiles\",\"version\":{},\"protocol\":{PROTOCOLE},\"versions\":{},\"capabilities\":[{}]}}", echapper(env!("CARGO_PKG_VERSION")), versions_json(), capacites.join(",")),
     )
 }
 
@@ -240,14 +262,39 @@ pub enum Corps {
     Erreur(String),
 }
 
-/// Lit une réponse (`kind:"reply"`, `v` absent ou 1). None : pas une réponse du protocole que nous parlons.
+/// Version retenue d'après le corps d'un `hello` (`result`) ou d'une erreur `version` : la plus haute commune avec `VERSIONS`.
+/// Lecteur tolérant (QA1-01) : sans `versions`, le pair est en v1 s'il annonce `protocol` 1 (sans `protocol` ni `versions` :
+/// rien à négocier, `None`) ; avec `versions`, c'est la liste qui compte, même sans `protocol` ou avec un `protocol` plus haut.
+/// `None` : intersection vide, liste mal formée (un élément qui n'est pas un entier ≥ 1, ou pas une liste), protocole inconnu.
+pub fn version_commune(corps: &[(String, Json)]) -> Option<u32> {
+    match champ(corps, "versions") {
+        None => match champ(corps, "protocol") {
+            Some(Json::Nombre(n)) if n.fract() == 0.0 && *n >= 1.0 && *n <= PROTOCOLE as f64 => Some(*n as u32),
+            _ => None,
+        },
+        Some(Json::Liste(l)) => {
+            let mut commune: Option<u32> = None;
+            for e in l {
+                match e {
+                    Json::Nombre(n) if n.fract() == 0.0 && *n >= 1.0 && *n <= u32::MAX as f64 => {
+                        let v = *n as u32;
+                        if VERSIONS.contains(&v) {
+                            commune = Some(commune.map_or(v, |c| c.max(v)));
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            commune
+        }
+        Some(_) => None,
+    }
+}
+
+/// Lit une réponse (`kind:"reply"`, `v` absent ou 1). None : pas une réponse du protocole que nous parlons. Un `v` plus haut
+/// est toléré si le corps de la réponse annonce `versions` avec une version que nous parlons (le pair nous le dit lui-même).
 pub fn analyser_reponse(ligne: &str) -> Option<(String, Corps)> {
     let Some(Json::Objet(o)) = analyser_json(ligne.trim_end_matches(['\r', '\n'])) else { return None };
-    match champ(&o, "v") {
-        None => {}
-        Some(Json::Nombre(n)) if *n == PROTOCOLE as f64 => {}
-        Some(_) => return None,
-    }
     if champ(&o, "kind") != Some(&Json::Texte("reply".to_string())) {
         return None;
     }
@@ -256,14 +303,21 @@ pub fn analyser_reponse(ligne: &str) -> Option<(String, Corps)> {
         None => String::new(),
         Some(_) => return None,
     };
-    match (champ(&o, "result"), champ(&o, "error")) {
-        (Some(Json::Objet(r)), None) => Some((id, Corps::Resultat(r.clone()))),
+    let corps = match (champ(&o, "result"), champ(&o, "error")) {
+        (Some(Json::Objet(r)), None) => (Corps::Resultat(r.clone()), r),
         (None, Some(Json::Objet(e))) => match champ(e, "code") {
-            Some(Json::Texte(c)) => Some((id, Corps::Erreur(c.chars().take(40).collect()))),
-            _ => None,
+            Some(Json::Texte(c)) => (Corps::Erreur(c.chars().take(40).collect()), e),
+            _ => return None,
         },
-        _ => None,
-    }
+        _ => return None,
+    };
+    let v_ok = match champ(&o, "v") {
+        None => true,
+        Some(Json::Nombre(n)) if *n == PROTOCOLE as f64 => true,
+        Some(Json::Nombre(n)) if n.fract() == 0.0 && *n > PROTOCOLE as f64 => champ(corps.1, "versions").is_some() && version_commune(corps.1).is_some(),
+        Some(_) => false,
+    };
+    v_ok.then_some((id, corps.0))
 }
 
 #[cfg(test)]
@@ -389,7 +443,14 @@ mod tests {
         // Champ inconnu ignoré, `name` inconnu -> inconnu, `kind` inconnu -> invalide
         assert_eq!(analyser_trame("{\"name\":\"hello\",\"futur\":{\"a\":[1]},\"x\":null}").1, Ok(Appel::Hello));
         assert_eq!(analyser_trame("{\"id\":\"9\",\"name\":\"zzz.yyy\"}"), ("9".to_string(), Err(Erreur::Inconnu("zzz.yyy".into()))));
-        assert_eq!(analyser_trame("{\"name\":\"hello\",\"kind\":\"zzz\"}").1, Err(Erreur::Invalide));
+        // `kind` textuel inconnu : ignoré sans réponse (QA1-02) ; `event` et `reply` : connus mais pas des appels, `invalide` ;
+        // un `kind` qui n'est pas du texte : `invalide`
+        assert_eq!(analyser_trame("{\"id\":\"k\",\"name\":\"hello\",\"kind\":\"zzz\"}"), ("k".to_string(), Err(Erreur::KindInconnu)));
+        assert_eq!(analyser_trame("{\"name\":\"hello\",\"kind\":\"\"}").1, Err(Erreur::KindInconnu));
+        assert_eq!(analyser_trame("{\"name\":\"hello\",\"kind\":\"reply\"}").1, Err(Erreur::Invalide));
+        assert_eq!(analyser_trame("{\"name\":\"hello\",\"kind\":3}").1, Err(Erreur::Invalide));
+        // La version prime sur le genre, comme sur le nom
+        assert_eq!(analyser_trame("{\"v\":2,\"name\":\"hello\",\"kind\":\"zzz\"}").1, Err(Erreur::Version));
         assert_eq!(analyser_trame("{\"name\":\"hello\",\"kind\":\"call\"}").1, Ok(Appel::Hello));
         let r = reponse_erreur("9", &Erreur::Inconnu("zzz.yyy".into()));
         assert!(r.contains("\"code\":\"inconnu\"") && r.contains("\"id\":\"9\""));
@@ -502,5 +563,69 @@ mod tests {
         assert_eq!(analyser_trame(&t), ("c1".to_string(), Ok(Appel::Recherche { q: "abc".into(), limite: 30 })));
         // Un événement n'est pas un appel : notre serveur le refuse (aucun événement entrant en version 1)
         assert_eq!(analyser_trame(&trame_sortante("event", "e", "progress", "{}")).1, Err(Erreur::Invalide));
+    }
+
+    fn corps(json: &str) -> Vec<(String, Json)> {
+        match analyser_json(json) {
+            Some(Json::Objet(o)) => o,
+            _ => panic!("json illisible : {json}"),
+        }
+    }
+
+    /// Négociation N / N-1 : pair sans `versions` (v1), listes avec ou sans notre version, `versions` sans `protocol`, mal formé
+    #[test]
+    fn versions_du_pair_tolerees() {
+        // Pair N-1 : pas de `versions`, `protocol` 1 = v1 ; sans `protocol` non plus : rien à négocier
+        assert_eq!(version_commune(&corps("{\"protocol\":1}")), Some(1));
+        assert_eq!(version_commune(&corps("{\"protocol\":2}")), None);
+        assert_eq!(version_commune(&corps("{\"app\":\"x\"}")), None);
+        assert_eq!(version_commune(&corps("{\"protocol\":\"1\"}")), None);
+        // Avec `versions` : la plus haute commune, `protocol` ignoré (absent ou plus haut)
+        assert_eq!(version_commune(&corps("{\"versions\":[1]}")), Some(1));
+        assert_eq!(version_commune(&corps("{\"protocol\":1,\"versions\":[1,2]}")), Some(1));
+        assert_eq!(version_commune(&corps("{\"protocol\":2,\"versions\":[2,1]}")), Some(1), "protocol plus haut mais v1 listée");
+        assert_eq!(version_commune(&corps("{\"versions\":[1.0]}")), Some(1));
+        // Intersection vide
+        assert_eq!(version_commune(&corps("{\"protocol\":2,\"versions\":[2,3]}")), None);
+        assert_eq!(version_commune(&corps("{\"versions\":[]}")), None);
+        // Mal formé : refusé tel quel (pas de repli sur `protocol`)
+        for mauvais in ["\"1\"", "1", "null", "{}", "[\"1\"]", "[1,\"x\"]", "[0]", "[-1]", "[1.5]", "[[1]]"] {
+            assert_eq!(version_commune(&corps(&format!("{{\"protocol\":1,\"versions\":{mauvais}}}"))), None, "versions = {mauvais}");
+        }
+    }
+
+    #[test]
+    fn emetteurs_annoncent_les_versions() {
+        let h = reponse_hello("1");
+        assert!(h.contains("\"versions\":[1]") && h.contains("\"protocol\":1"), "{h}");
+        let Some((_, Corps::Resultat(r))) = analyser_reponse(&h) else { panic!("hello illisible") };
+        assert_eq!(version_commune(&r), Some(1));
+        let e = reponse_erreur("2", &Erreur::Version);
+        assert!(e.contains("\"code\":\"version\"") && e.contains("\"versions\":[1]") && analyser_json(&e).is_some(), "{e}");
+        assert_eq!(analyser_reponse(&e), Some(("2".to_string(), Corps::Erreur("version".into()))));
+        // Les autres erreurs n'ont pas de `versions`
+        assert!(!reponse_erreur("3", &Erreur::Invalide).contains("versions"));
+        // Le hello envoyé porte `versions` et notre serveur le lit
+        let t = trame_sortante("call", "h", "hello", ARGS_HELLO);
+        assert!(t.contains("\"versions\":[1]"));
+        assert_eq!(analyser_trame(&t), ("h".to_string(), Ok(Appel::Hello)));
+    }
+
+    /// Une réponse d'un pair N+1 (`v` plus haut) n'est lue que s'il annonce lui-même qu'il parle v1
+    #[test]
+    fn reponse_d_un_pair_plus_recent() {
+        let ok = "{\"v\":2,\"id\":\"a\",\"kind\":\"reply\",\"result\":{\"versions\":[1,2]}}";
+        assert!(matches!(analyser_reponse(ok), Some((_, Corps::Resultat(_)))));
+        let err = "{\"v\":2,\"id\":\"a\",\"kind\":\"reply\",\"error\":{\"code\":\"version\",\"versions\":[1,2]}}";
+        assert_eq!(analyser_reponse(err), Some(("a".to_string(), Corps::Erreur("version".into()))));
+        for t in [
+            "{\"v\":2,\"id\":\"a\",\"kind\":\"reply\",\"result\":{}}",
+            "{\"v\":2,\"id\":\"a\",\"kind\":\"reply\",\"result\":{\"versions\":[2,3]}}",
+            "{\"v\":2,\"id\":\"a\",\"kind\":\"reply\",\"result\":{\"versions\":\"1\"}}",
+            "{\"v\":0,\"id\":\"a\",\"kind\":\"reply\",\"result\":{\"versions\":[1]}}",
+            "{\"v\":\"2\",\"id\":\"a\",\"kind\":\"reply\",\"result\":{\"versions\":[1]}}",
+        ] {
+            assert_eq!(analyser_reponse(t), None, "{t}");
+        }
     }
 }

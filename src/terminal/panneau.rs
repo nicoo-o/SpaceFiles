@@ -6,8 +6,10 @@
 //! Cycle de vie : le panneau est créé à l'ouverture et détruit à la fermeture (aucune session tant qu'il est fermé) ;
 //! sa destruction ferme la pseudo-console et tue le shell et ses descendants (voir `session`).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use super::blocs::{Bloc, Blocs};
 use super::session::{Session, Shell};
 use super::souris::{self, Evenement};
 use super::vt::{Cellule, Modes, Terminal, HISTORIQUE_DEFAUT};
@@ -43,6 +45,9 @@ pub enum Defil {
     Fin,
 }
 
+/// T8 : la boîte où le fil d'aide dépose le résultat de la lecture de l'aide réelle
+pub(crate) type BoiteAide = Arc<Mutex<Option<Result<Vec<String>, String>>>>;
+
 pub struct Panneau {
     session: Option<Session>,
     vt: Terminal,
@@ -60,6 +65,8 @@ pub struct Panneau {
     /// Dossier où l'on sait que le shell se trouve : celui du lancement, puis le dernier annoncé par lui (OSC 9;9) ou
     /// demandé par `aller_dans`. Sert à ne réagir qu'aux vrais changements de dossier.
     dossier_connu: String,
+    /// T17 : la ligne dont l'aperçu de suppression est affiché ; un second Entrée sur la même ligne l'envoie
+    confirmation: Option<String>,
     /// Annonces de dossier déjà comptées (`Terminal::annonces_dossier`) : une de plus = une invite vient de s'afficher
     annonces_vues: u64,
     /// Le shell attend une commande (invite affichée, rien envoyé depuis) : seul moment où l'on peut lui taper un `cd`
@@ -75,6 +82,15 @@ pub struct Panneau {
     derniere_case_souris: Option<(usize, usize)>,
     /// La ligne en cours de saisie, tenue ici tant que `saisie_prete()` ; envoyée au shell à Entrée (ou déléguée à lui)
     ligne: ligne::EtatLigne,
+    /// T8 : la lecture de l'aide réelle en cours (F1 deux fois) ; son résultat est repris par `pomper`
+    aide_attendue: Option<BoiteAide>,
+    /// T8 : réveille la fenêtre quand l'aide réelle est arrivée (la même fonction que celle de la session)
+    notifier: Arc<dyn Fn() + Send + Sync>,
+    /// T12 : les blocs de commandes (bornes, code, durée, repli) lus dans la sortie du shell
+    blocs: Blocs,
+    /// T13 : une commande de la palette ou du menu d'un fichier, posée sur la ligne dès que le shell montre son invite (un
+    /// terminal qu'on vient d'ouvrir n'est pas encore prêt)
+    a_poser: Option<String>,
 }
 
 /// Deux chemins désignent le même dossier (casse et barre finale ignorées : Windows ne les distingue pas)
@@ -123,6 +139,7 @@ impl Panneau {
             substitut: None,
             dossier: dossier.to_string(),
             dossier_connu: dossier.to_string(),
+            confirmation: None,
             annonces_vues: 0,
             invite_prete: false,
             frappe: false,
@@ -130,6 +147,10 @@ impl Panneau {
             shell,
             derniere_case_souris: None,
             ligne: ligne::EtatLigne::default(),
+            aide_attendue: None,
+            notifier: notifier.clone(),
+            blocs: Blocs::default(),
+            a_poser: None,
         };
         p.demarrer(colonnes, lignes, notifier);
         p
@@ -165,6 +186,9 @@ impl Panneau {
         self.frappe = false;
         self.en_attente = false;
         self.ligne = ligne::EtatLigne::default();
+        self.aide_attendue = None;
+        self.notifier = notifier.clone();
+        self.blocs = Blocs::default();
         self.demarrer(c, l, notifier);
     }
 
@@ -201,20 +225,42 @@ impl Panneau {
         self.decalage
     }
 
+    /// T19 : une commande finie depuis plus que le seuil des réglages est annoncée à SpaceNotch (durée, code, nom du dossier ;
+    /// jamais la ligne). Les blocs finis sont toujours relevés, même sans notification, pour que la file reste vide. Les
+    /// tests n'émettent rien : ils ne doivent jamais atteindre le vrai tube de SpaceNotch.
+    fn annoncer_commandes_longues(finies: Vec<(Duration, Option<i32>)>, dossier: &str) {
+        #[cfg(not(test))]
+        if !finies.is_empty() {
+            let seuil = crate::reglages::actuels().terminal_notif_secondes;
+            for (duree, code) in finies {
+                if crate::eco::terminal::doit_annoncer(duree, seuil) {
+                    crate::eco::terminal::annoncer(duree, code, dossier);
+                }
+            }
+        }
+        #[cfg(test)]
+        let _ = (finies, dossier);
+    }
+
     /// Prend ce que le shell a écrit, le passe à l'émulateur, renvoie au shell les réponses que celui-ci attend
     /// (position du curseur, etc.) et note la fin du shell. Rend `true` si l'affichage a changé.
     pub fn pomper(&mut self) -> bool {
-        let Some(session) = self.session.as_ref() else { return false };
+        // T8 : l'aide réelle lue en arrière-plan se montre même si le shell n'écrit rien
+        let aide = self.recevoir_aide();
+        let Some(session) = self.session.as_ref() else { return aide };
         let octets = session.prendre_sortie();
-        let mut change = false;
+        let mut change = aide;
         if !octets.is_empty() {
             let avant = self.vt.lignes_ecoulees() + self.vt.historique_len() as u64;
             self.vt.ecrire(&octets);
             let apres = self.vt.lignes_ecoulees() + self.vt.historique_len() as u64;
             // Une vue remontée dans l'historique reste sur les mêmes lignes quand il en arrive de nouvelles
+            // T12 : avant de recaler la vue, car un bloc qui se ferme peut changer les lignes cachées (repli)
+            self.blocs.observer(&self.vt, Instant::now());
+            Self::annoncer_commandes_longues(self.blocs.prendre_terminees(), self.dossier_connu());
             if self.decalage > 0 {
                 let nouvelles = apres.saturating_sub(avant) as usize;
-                self.decalage = (self.decalage + nouvelles).min(self.vt.historique_len());
+                self.decalage = (self.decalage + nouvelles).min(self.decalage_max());
             }
             if self.vt.ecran_alterne() {
                 self.decalage = 0;
@@ -244,14 +290,23 @@ impl Panneau {
     }
 
     /// Envoie des octets au shell et revient en bas (taper fait toujours revoir ce qu'on tape)
-    pub fn envoyer(&mut self, octets: &[u8]) {
+    /// Rend `false` si la file d'écriture du shell est pleine : rien n'est alors envoyé (ni la grille touchée) et l'appelant
+    /// l'annonce.
+    pub fn envoyer(&mut self, octets: &[u8]) -> bool {
         if octets.is_empty() || !self.actif() {
-            return;
+            return true;
         }
         if let Some(s) = self.session.as_ref() {
-            s.ecrire(octets);
+            if !s.ecrire(octets) {
+                return false;
+            }
         }
         self.decalage = 0;
+        self.blocs.oublier_choix();
+        // T12 : la première Entrée d'un bloc lance sa commande (ligne déléguée au shell : texte inconnu)
+        if octets.contains(&b'\r') && !self.vt.ecran_alterne() {
+            self.blocs.commande_envoyee(None, Instant::now());
+        }
         // Entrée : une commande part, l'invite reviendra avec une nouvelle annonce ; sinon une ligne se compose
         if octets.contains(&b'\r') {
             self.invite_prete = false;
@@ -262,6 +317,7 @@ impl Panneau {
             Some(i) => i + 1 < octets.len(),
             None => true,
         };
+        true
     }
 
     /// Dossier que le shell vient d'annoncer (OSC 9;9) et qui n'est pas celui qu'on lui connaissait : un `cd` tapé dans le
@@ -292,6 +348,8 @@ impl Panneau {
         if let Some(s) = self.session.as_ref() {
             s.ecrire(&octets);
         }
+        let texte = String::from_utf8_lossy(&octets);
+        self.blocs.commande_envoyee(Some(texte.trim_end_matches('\r')), Instant::now());
         self.decalage = 0;
         self.dossier_connu = dossier.to_string();
         self.invite_prete = false;
@@ -356,19 +414,24 @@ impl Panneau {
         sortie
     }
 
-    /// Change la taille de la grille (et de la pseudo-console). Sans effet si elle ne change pas.
-    pub fn redimensionner(&mut self, colonnes: usize, lignes: usize) {
+    /// Change la taille de la grille (et de la pseudo-console). Sans effet si elle ne change pas. Rend `false` si Windows a
+    /// refusé le redimensionnement de la pseudo-console : la grille garde alors l'ancienne taille, pour rester d'accord avec
+    /// ce que le shell croit (QFN8-q).
+    pub fn redimensionner(&mut self, colonnes: usize, lignes: usize) -> bool {
         let colonnes = colonnes.clamp(COLONNES_MIN, 1_000);
         let lignes = lignes.clamp(LIGNES_MIN, 500);
         if colonnes == self.vt.colonnes() && lignes == self.vt.lignes() {
-            return;
+            return true;
         }
         if let Some(s) = self.session.as_mut() {
-            s.redimensionner(colonnes as u16, lignes as u16);
+            if !s.redimensionner(colonnes as u16, lignes as u16) {
+                return false;
+            }
         }
         self.vt.redimensionner(colonnes, lignes);
         self.decalage = self.decalage.min(self.vt.historique_len());
         self.effacer_selection();
+        true
     }
 
     // ---------------------------------------------------------------- souris vers le programme (T3)
@@ -459,7 +522,7 @@ impl Panneau {
         if self.vt.ecran_alterne() {
             return false;
         }
-        let max = self.vt.historique_len();
+        let max = self.decalage_max();
         let nouveau = (self.decalage as isize + delta).clamp(0, max as isize) as usize;
         let change = nouveau != self.decalage;
         self.decalage = nouveau;
@@ -476,33 +539,158 @@ impl Panneau {
         }
     }
 
-    /// La ligne de la grille affichée à la rangée `i` (0 = haut du panneau), compte tenu du défilement.
+    /// T12 : la vue compte en lignes affichées, sorties repliées sautées. Rend `(bas, haut, premiere)` : les lignes absolues
+    /// tenues par l'émulateur `[bas, haut)` et le rang affiché de la rangée 0. Sans repli, `premiere` vaut
+    /// `historique - decalage`, comme avant T12.
+    fn vue(&self) -> (u64, u64, u64) {
+        let bas = self.vt.lignes_ecoulees();
+        let h = self.vt.historique_len() as u64;
+        let haut = bas + h + self.vt.lignes() as u64;
+        if self.vt.ecran_alterne() {
+            return (bas, haut, h);
+        }
+        let premiere = (self.decalage_max() as u64).saturating_sub(self.decalage as u64);
+        (bas, haut, premiere)
+    }
+
+    /// Le plus grand défilement possible : la première ligne affichée arrive en haut du panneau
+    fn decalage_max(&self) -> usize {
+        let bas = self.vt.lignes_ecoulees();
+        let haut = bas + self.vt.historique_len() as u64 + self.vt.lignes() as u64;
+        let affichees = (haut - bas).saturating_sub(self.blocs.nb_cachees(bas, haut));
+        affichees.saturating_sub(self.vt.lignes() as u64) as usize
+    }
+
+    /// Les cellules de la ligne absolue `abs`, si l'émulateur la tient encore
+    fn cellules_absolues(&self, abs: u64) -> Option<&[Cellule]> {
+        let idx = abs.checked_sub(self.vt.lignes_ecoulees())? as usize;
+        let h = self.vt.historique_len();
+        if idx < h {
+            self.vt.ligne_historique(idx)
+        } else {
+            self.vt.ligne(idx - h)
+        }
+    }
+
+    /// La ligne de la grille affichée à la rangée `i` (0 = haut du panneau), compte tenu du défilement et des blocs repliés.
     /// Elle peut être plus courte que la grille : le rendu complète par des blancs.
     pub fn ligne_visible(&self, i: usize) -> Option<&[Cellule]> {
-        let h = self.vt.historique_len();
-        let decalage = if self.vt.ecran_alterne() { 0 } else { self.decalage.min(h) };
-        let v = h - decalage + i;
-        if v < h {
-            self.vt.ligne_historique(v)
-        } else {
-            self.vt.ligne(v - h)
-        }
+        self.cellules_absolues(self.ligne_absolue(i))
     }
 
     /// Ligne absolue de la rangée visible `i`
     pub fn ligne_absolue(&self, i: usize) -> u64 {
-        let h = self.vt.historique_len();
-        let decalage = if self.vt.ecran_alterne() { 0 } else { self.decalage.min(h) };
-        self.vt.lignes_ecoulees() + (h - decalage + i) as u64
+        let (bas, haut, premiere) = self.vue();
+        if self.vt.ecran_alterne() {
+            return bas + premiere + i as u64;
+        }
+        self.blocs.absolue_de_visuelle(premiere + i as u64, bas, haut)
     }
 
     /// Le curseur est-il dans la zone visible ? Rend sa rangée si oui (il disparaît quand on regarde l'historique)
     pub fn rangee_du_curseur(&self) -> Option<usize> {
-        if self.decalage > 0 && !self.vt.ecran_alterne() {
+        let (_, l) = self.vt.curseur();
+        if self.vt.ecran_alterne() {
+            return (l < self.vt.lignes()).then_some(l);
+        }
+        if self.decalage > 0 || l >= self.vt.lignes() {
             return None;
         }
-        let (_, l) = self.vt.curseur();
-        (l < self.vt.lignes()).then_some(l)
+        let (bas, haut, premiere) = self.vue();
+        let abs = bas + self.vt.historique_len() as u64 + l as u64;
+        let rang = self.blocs.visuelle_de_absolue(abs, bas, haut)?.checked_sub(premiere)? as usize;
+        (rang < self.vt.lignes()).then_some(rang)
+    }
+
+    // ---------------------------------------------------------------- blocs (T12)
+
+    #[allow(dead_code)] // lu par les tests ; T15, T16 et T19 s'en serviront
+    pub fn blocs(&self) -> &Blocs {
+        &self.blocs
+    }
+
+    /// T15 : la sortie du dernier bloc terminé en échec (code non nul, ou code inconnu en repli dégradé), sans l'invite ni la
+    /// commande ; au plus 200 lignes. `None` si la dernière commande a réussi, tourne encore ou n'a rien affiché.
+    pub fn sortie_derniere_erreur(&self) -> Option<String> {
+        let bloc = self.blocs.liste().iter().rev().find(|b| b.lance() && b.fin.is_some())?;
+        if bloc.code == Some(0) {
+            return None;
+        }
+        let fin = bloc.fin?;
+        let mut texte = String::new();
+        for abs in (bloc.saisie + 1)..fin.min(bloc.saisie + 201) {
+            let Some(cellules) = self.cellules_absolues(abs) else { continue };
+            let ligne: String = cellules.iter().filter(|c| c.largeur != 0).map(|c| c.c).collect();
+            texte.push_str(ligne.trim_end());
+            texte.push('\n');
+        }
+        (!texte.trim().is_empty()).then_some(texte)
+    }
+
+    /// Ctrl+Maj+↑ / ↓ : choisit le bloc précédent ou suivant, le sélectionne (Ctrl+C le copie) et le fait voir. Descendre
+    /// sous le dernier bloc rend la main à la saisie. Rend `true` si l'affichage change.
+    pub fn choisir_bloc(&mut self, vers_le_haut: bool) -> bool {
+        if self.vt.ecran_alterne() {
+            return false;
+        }
+        let avant = self.blocs.choisi();
+        let Some(debut) = self.blocs.choisir(vers_le_haut) else {
+            if avant.is_some() {
+                self.effacer_selection();
+                self.decalage = 0;
+            }
+            return avant.is_some();
+        };
+        let Some(bloc) = self.blocs.bloc(debut).cloned() else { return false };
+        self.selectionner_bloc(&bloc);
+        self.montrer_ligne(bloc.debut);
+        true
+    }
+
+    /// Ctrl+Maj+Espace : replie ou déplie le bloc choisi (à défaut le dernier). Rend `true` si l'affichage change.
+    pub fn basculer_repli_bloc(&mut self) -> bool {
+        if self.vt.ecran_alterne() || !self.blocs.basculer_repli() {
+            return false;
+        }
+        self.decalage = self.decalage.min(self.decalage_max());
+        if let Some(c) = self.blocs.choisi() {
+            if let Some(bloc) = self.blocs.bloc(c).cloned() {
+                self.selectionner_bloc(&bloc);
+            }
+            self.montrer_ligne(c);
+        }
+        true
+    }
+
+    /// Sélectionne tout le bloc, de son invite à la fin de sa sortie (repliée comprise : la copie la contient)
+    fn selectionner_bloc(&mut self, bloc: &Bloc) {
+        let fin = bloc.fin.unwrap_or(bloc.saisie + 1).max(bloc.debut + 1);
+        self.ancre = Some(Pos { ligne: bloc.debut, col: 0 });
+        self.fin_selection = Some(Pos { ligne: fin - 1, col: self.vt.colonnes() });
+    }
+
+    /// Défile juste assez pour que la ligne absolue `abs` soit affichée (en haut du panneau si elle était hors de vue)
+    fn montrer_ligne(&mut self, abs: u64) {
+        let (bas, haut, premiere) = self.vue();
+        let Some(rang) = self.blocs.visuelle_de_absolue(abs, bas, haut) else { return };
+        if rang >= premiere && rang < premiere + self.vt.lignes() as u64 {
+            return;
+        }
+        // `premiere = max - decalage` : la ligne voulue passe en haut
+        self.decalage = (self.decalage_max() as u64).saturating_sub(rang) as usize;
+    }
+
+    /// Décor de la rangée visible `i` : un trait au-dessus si un bloc y commence (sauf le premier), et le badge du bloc
+    /// (lignes repliées, code, durée ; `true` = en erreur) sur la ligne de sa commande
+    pub fn decor_rangee(&self, i: usize) -> (bool, Option<(String, bool)>) {
+        if self.vt.ecran_alterne() || self.blocs.liste().is_empty() {
+            return (false, None);
+        }
+        let abs = self.ligne_absolue(i);
+        let liste = self.blocs.liste();
+        let trait_haut = liste.iter().skip(1).any(|b| b.debut == abs);
+        let badge = liste.iter().rev().find(|b| b.saisie == abs).and_then(|b| b.etiquette().map(|e| (e, b.en_erreur())));
+        (trait_haut, badge)
     }
 
     // ---------------------------------------------------------------- sélection
@@ -575,6 +763,82 @@ impl Panneau {
             }
         }
         (!sortie.trim().is_empty()).then_some(sortie)
+    }
+
+    /// T9 : le chemin écrit sous la case (rangée visible `i`, colonne `col`), s'il désigne un fichier ou un dossier qui existe.
+    /// Rend le chemin absolu (un chemin relatif part du dossier annoncé par le shell) et la ligne visée (`fichier:42`).
+    /// Lit le disque : à n'appeler que sur un clic, jamais au survol. Un chemin coupé par le retour à la ligne du terminal
+    /// n'est pas reconnu (la grille ne dit pas qu'une ligne en continue une autre).
+    pub fn lien_sous_case(&self, i: usize, col: usize) -> Option<(String, Option<u32>)> {
+        let abs = self.ligne_absolue(i);
+        let (texte, rang_de_col) = self.texte_de_ligne(abs)?;
+        let rang = *rang_de_col.get(col)?;
+        // T16 : une ligne de `dir` / `Get-ChildItem` : le nom listé (et lui seul) est un fichier du dossier de la liste
+        if let Some(e) = crate::terminal::listage::entree_de_ligne(&texte) {
+            if (e.debut..e.fin).contains(&rang) {
+                let base = self.dossier_de_liste(abs);
+                if base.is_empty() {
+                    return None;
+                }
+                let complet = std::path::Path::new(&base).join(&e.nom).to_string_lossy().replace('/', "\\");
+                std::fs::metadata(&complet).ok()?;
+                return Some((complet, None));
+            }
+            return None;
+        }
+        let lien = crate::terminal::liens::lien_sous(&texte, rang)?;
+        let chemin = std::path::Path::new(&lien.chemin);
+        let complet = if chemin.is_absolute() {
+            chemin.to_path_buf()
+        } else {
+            let base = self.dossier_connu.as_str();
+            if base.is_empty() {
+                return None;
+            }
+            std::path::Path::new(base).join(chemin)
+        };
+        // Le chemin cité par le shell peut mêler `/` et `\` : on le normalise pour SpaceFiles
+        let complet = complet.to_string_lossy().replace('/', "\\");
+        std::fs::metadata(&complet).ok()?;
+        Some((complet, lien.ligne))
+    }
+
+    /// Texte de la ligne absolue `abs` et, pour chaque colonne, le rang du caractère qui l'occupe (la moitié droite d'un
+    /// caractère large et les cases vides n'ont pas de caractère à elles)
+    fn texte_de_ligne(&self, abs: u64) -> Option<(String, Vec<usize>)> {
+        let cellules = self.cellules_absolues(abs)?;
+        let mut texte = String::new();
+        let mut rang_de_col: Vec<usize> = Vec::with_capacity(cellules.len());
+        let mut n = 0usize;
+        for c in cellules {
+            if c.largeur != 0 {
+                texte.push(c.c);
+                n += 1;
+            }
+            rang_de_col.push(n.saturating_sub(1));
+        }
+        Some((texte, rang_de_col))
+    }
+
+    /// T16 : le dossier auquel se rapportent les noms d'une liste qui contient la ligne `abs`. On remonte (au plus 2 000
+    /// lignes) jusqu'à l'en-tête `Répertoire de …` / `Répertoire : …` du groupe ; sans en-tête (défilé hors de l'historique),
+    /// c'est le dossier du shell, ce qui est faux si on a fait `cd` depuis la commande : l'existence du fichier est alors
+    /// la seule garde.
+    fn dossier_de_liste(&self, abs: u64) -> String {
+        let plus_ancienne = self.vt.lignes_ecoulees();
+        let mut a = abs;
+        for _ in 0..2000 {
+            if a <= plus_ancienne {
+                break;
+            }
+            a -= 1;
+            if let Some((t, _)) = self.texte_de_ligne(a) {
+                if let Some(d) = crate::terminal::listage::dossier_annonce(&t) {
+                    return d;
+                }
+            }
+        }
+        self.dossier_connu.clone()
     }
 
     pub fn modes(&self) -> Modes {

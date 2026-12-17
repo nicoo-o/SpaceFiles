@@ -23,32 +23,75 @@ pub struct VueTerminal<'a> {
     pub ligne: Option<crate::terminal::panneau::ligne::VueLigne>,
 }
 
-/// Taille du texte du terminal en DIP, avant « Taille du texte » (JetBrains Mono, décision D-T1)
-const TAILLE_TERMINAL: f32 = 13.0;
+/// Taille du texte du terminal en DIP, avant « Taille du texte » (JetBrains Mono, décision D-T1) : le jeton `TAILLE_TEXTE`
+const TAILLE_TERMINAL: f32 = TAILLE_TEXTE;
 
 const FG_DEFAUT: D2D1_COLOR_F = rgba(0xE6, 0xE6, 0xE6, 1.0);
 const FG_GRAS: D2D1_COLOR_F = rgba(255, 255, 255, 1.0);
 /// Fond d'une cellule vidéo inverse sans fond propre : le noir du panneau
 const FOND_TERMINAL: D2D1_COLOR_F = VOILE;
-const SELECTION: D2D1_COLOR_F = rgba(0xE8, 0xA6, 0x6B, 0.32);
+/// Fond de la sélection de texte, peint sous le texte : alpha de rôle « sélection de texte » (comme `ACCENT_VISE`, 0,5), sinon
+/// le Contraste élevé le prendrait pour un trait et peindrait `COLOR_HOTLIGHT` opaque sous les lettres. Passé de 0,32 à 0,5 :
+/// fond un peu plus marqué, texte `FG_DEFAUT` toujours lisible dessus.
+const SELECTION: D2D1_COLOR_F = rgba(0xE8, 0xA6, 0x6B, 0.5);
 const CURSEUR: D2D1_COLOR_F = rgba(255, 255, 255, 0.85);
-/// La suggestion tirée de l'historique : un gris moyen, lisible sur le fond noir comme sur le fond clair
+/// La suggestion tirée de l'historique (texte lu : 4,5:1) : un gris moyen, 5,32:1 sur le noir. Sur le fond clair le même gris
+/// ne faisait que 3,69:1 (audit S7-02) : `SUGGESTION_CLAIR` (#6E6E6E, 4,76:1), choisi par `suggestion()`.
 const SUGGESTION: D2D1_COLOR_F = rgba(0x80, 0x80, 0x80, 1.0);
+const SUGGESTION_CLAIR: D2D1_COLOR_F = rgba(0x6E, 0x6E, 0x6E, 1.0);
+/// T12 : badge d'un bloc en erreur, le rouge ANSI du thème (5,67:1 sur le noir, voir les tests de contraste T10)
+const BADGE_ERREUR: D2D1_COLOR_F = rgba(0xE5, 0x53, 0x4B, 1.0);
+/// `BADGE_ERREUR` en thème clair : le rouge ANSI clair (`ANSI_CLAIR[1]`), 5,0:1 sur #F7F7F8 (l'autre ne faisait que 3,46:1)
+const BADGE_ERREUR_CLAIR: D2D1_COLOR_F = rgba(0xCF, 0x22, 0x2E, 1.0);
+/// T12 : filet entre deux blocs (un trait d'un pixel). #5E5E5E : 3,24:1 sur le noir, le seuil de 3:1 d'un trait (audit S7-02 ;
+/// l'ancien #404040 faisait 2,03:1). Inchangé en clair, où il fait 6,06:1.
+const FILET_BLOC: D2D1_COLOR_F = rgba(0x5E, 0x5E, 0x5E, 1.0);
 
-/// Les 16 couleurs ANSI : lisibles sur fond noir (le « noir » est un gris sombre, sinon il disparaît)
+/// Gris des suggestions et des descriptions, selon le thème effectif
+fn suggestion() -> D2D1_COLOR_F {
+    if crate::theme::clair() { SUGGESTION_CLAIR } else { SUGGESTION }
+}
+
+/// Rouge du badge d'erreur, selon le thème effectif
+fn badge_erreur() -> D2D1_COLOR_F {
+    if crate::theme::clair() { BADGE_ERREUR_CLAIR } else { BADGE_ERREUR }
+}
+
+/// Texte par défaut du panneau : en Contraste élevé de Windows, le blanc pur, que `theme::contraste` envoie sur la couleur de
+/// texte du système (le gris E6E6E6 n'est pas recoloré et serait illisible sur un fond système clair ; audit S7-07).
+fn fg_defaut_pour(clair: bool, contraste_eleve: bool) -> D2D1_COLOR_F {
+    if contraste_eleve {
+        FG_GRAS
+    } else if clair {
+        FG_DEFAUT_CLAIR
+    } else {
+        FG_DEFAUT
+    }
+}
+
+fn fg_defaut() -> D2D1_COLOR_F {
+    fg_defaut_pour(crate::theme::clair(), crate::theme::contraste_windows_actif())
+}
+
+/// Les 16 couleurs ANSI : lisibles sur fond noir (le « noir » est un gris sombre, sinon il disparaît).
+/// Le noir (#2B2B2B, 1,48:1 sur le noir) et le noir vif (#6B6B6B, 3,94:1) restent tels quels EN CONNAISSANCE DE CAUSE (audit
+/// S7-02, décision de l'auteur du 28/11/2026) : c'est la convention des terminaux, un programme qui écrit en « noir » attend
+/// ce rendu ; le relever changerait la sortie des outils. Le noir ANSI n'est donc pas soumis au seuil de 4,5:1.
 const ANSI: [(u8, u8, u8); 16] = [
     (0x2B, 0x2B, 0x2B),
     (0xE5, 0x53, 0x4B),
     (0x7D, 0xBE, 0x6C),
-    (0xE5, 0xC0, 0x7B),
+    // Jaune = l'orange d'accent de Nothing (`theme::ACCENT`), son vif en est l'éclaircie
+    (0xE8, 0xA6, 0x6B),
     (0x5C, 0x9D, 0xED),
     (0xC6, 0x78, 0xDD),
     (0x56, 0xB6, 0xC2),
-    (0xC8, 0xC8, 0xC8),
+    // Blanc = le blanc du texte du panneau (`FG_DEFAUT`)
+    (0xE6, 0xE6, 0xE6),
     (0x6B, 0x6B, 0x6B),
     (0xFF, 0x6B, 0x63),
     (0x98, 0xD9, 0x82),
-    (0xF2, 0xD4, 0x8A),
+    (0xF5, 0xC4, 0x94),
     (0x7B, 0xB2, 0xFF),
     (0xDA, 0x8F, 0xF0),
     (0x73, 0xCF, 0xDB),
@@ -66,7 +109,8 @@ const ANSI_CLAIR: [(u8, u8, u8); 16] = [
     (0x24, 0x29, 0x2E),
     (0xCF, 0x22, 0x2E),
     (0x11, 0x63, 0x29),
-    (0x7D, 0x4E, 0x00),
+    // Jaune = `theme::ACCENT_CLAIR`, l'accent des surfaces claires
+    (0x8A, 0x52, 0x17),
     (0x05, 0x50, 0xAE),
     (0x82, 0x50, 0xDF),
     (0x1B, 0x7C, 0x83),
@@ -120,7 +164,13 @@ pub(super) struct Style {
 /// Traduit les attributs d'une cellule en couleurs. Le gras éclaircit (les 8 premières couleurs passent aux 8 suivantes) :
 /// la police n'a qu'une graisse, on ne la simule jamais. L'inverse échange avant/arrière-plan ; le pâle baisse l'opacité du texte.
 pub(super) fn style_de(a: &Attr) -> Style {
-    style_pour(a, crate::theme::clair())
+    let mut s = style_pour(a, crate::theme::clair());
+    // Contraste élevé : le texte par défaut passe par le blanc pur (voir `fg_defaut_pour`) ; une cellule en vidéo inverse garde
+    // ses couleurs (son fond est la couleur par défaut, le texte reste celui du programme)
+    if crate::theme::contraste_windows_actif() && matches!(a.fg, Couleur::Defaut) && !a.a(Attr::INVERSE) {
+        s.fg = D2D1_COLOR_F { a: s.fg.a, ..fg_defaut_pour(false, true) };
+    }
+    s
 }
 
 /// `style_de` avec le thème passé en paramètre (testable sans état global).
@@ -262,6 +312,29 @@ impl Rendu {
                 self.glyphes_terminal(c, &st, &texte, x_de(k), y, x_de(fin) - x_de(k));
                 k = fin;
             }
+            // 3 ter. T12 : blocs de commandes. Un filet gris au-dessus de chaque bloc (sauf le premier) les sépare sans
+            // prendre de rangée ; le badge (lignes repliées, code, durée) se pose à droite de la ligne de commande, et
+            // seulement s'il reste une case libre entre le texte et lui : il ne cache jamais la sortie.
+            let (trait_haut, badge) = p.decor_rangee(i);
+            if trait_haut {
+                self.couleur(c, &FILET_BLOC);
+                rt.FillRectangle(&rect(zone.left, y, zone.right - zone.left, 1.0), &c.pinceau);
+            }
+            if let Some((texte, erreur)) = badge {
+                let fin_texte = ligne[..colonnes].iter().rposition(|cel| cel.c != ' ' && cel.largeur > 0).map_or(0, |k| k + 1);
+                let n = texte.chars().count();
+                let col_badge = vt.colonnes().saturating_sub(n + 1);
+                if fin_texte + 1 < col_badge {
+                    self.couleur(c, &FOND_TERMINAL);
+                    rt.FillRectangle(&rect(x_de(col_badge), y, x_de(vt.colonnes()) - x_de(col_badge), ch), &c.pinceau);
+                    let st = Style { fg: if erreur { badge_erreur() } else { suggestion() }, bg: None, souligne: false, barre: false, cache: false };
+                    // Case par case : « ▸ » et « · » ne sont pas ASCII, une police de secours décalerait la suite
+                    for (k, car) in texte.chars().enumerate() {
+                        let x = col_badge + k;
+                        self.glyphes_terminal(c, &st, &car.to_string(), x_de(x), y, x_de(x + 1) - x_de(x));
+                    }
+                }
+            }
         }
 
         // 3 bis. T5 : la ligne en cours de saisie, sur la rangée du curseur du shell (qui n'a rien reçu), puis sa suggestion grise
@@ -269,13 +342,13 @@ impl Rendu {
             if rangee < rangees {
                 let y = y_de(rangee);
                 // Le texte par défaut du thème (E6E6E6 serait invisible sur le fond clair, `vers_clair` ne le touche pas)
-                let fg = if crate::theme::clair() { FG_DEFAUT_CLAIR } else { FG_DEFAUT };
+                let fg = fg_defaut();
                 let normal = Style { fg, bg: None, souligne: false, barre: false, cache: false };
                 // Fond propre sous la ligne et sa suggestion : une invite à droite (oh-my-posh…) ne se superpose pas au texte tapé
                 let fin_col = (l.col + l.visibles.len() + l.suggestion.len()).min(vt.colonnes());
                 self.couleur(c, &FOND_TERMINAL);
                 rt.FillRectangle(&rect(x_de(l.col), y, x_de(fin_col) - x_de(l.col), ch), &c.pinceau);
-                let gris = Style { fg: SUGGESTION, ..normal };
+                let gris = Style { fg: suggestion(), ..normal };
                 for (suite, st) in [(&l.visibles, &normal), (&l.suggestion, &gris)] {
                     let debut = if std::ptr::eq(suite, &l.visibles) { l.col } else { l.col + l.visibles.len() };
                     if suite.iter().all(|ch| ch.is_ascii_graphic() || *ch == ' ') {
@@ -289,12 +362,12 @@ impl Rendu {
                     }
                 }
                 // T6 : badge CMD / PS tout à droite de la rangée, seulement s'il reste une case libre entre la ligne et lui
-                let badge = l.badge();
+                let badge = l.badge_affiche();
                 let col_badge = vt.colonnes().saturating_sub(badge.len());
                 if fin_col + 1 < col_badge {
                     self.couleur(c, &FOND_TERMINAL);
                     rt.FillRectangle(&rect(x_de(col_badge), y, x_de(vt.colonnes()) - x_de(col_badge), ch), &c.pinceau);
-                    self.glyphes_terminal(c, &gris, badge, x_de(col_badge), y, x_de(vt.colonnes()) - x_de(col_badge));
+                    self.glyphes_terminal(c, &gris, &badge, x_de(col_badge), y, x_de(vt.colonnes()) - x_de(col_badge));
                 }
             }
         }
@@ -361,34 +434,51 @@ impl Rendu {
         y_de: &dyn Fn(usize) -> f32,
     ) {
         use crate::terminal::completion::Genre;
-        let n = menu.lignes.len();
+        // T8 : la bulle d'explication (F1) prend le cadre du menu : texte seul, collée à gauche, pied gris en dernière rangée
+        let col = if menu.texte { 0 } else { col };
+        let pied = menu.texte && !menu.pied.is_empty();
+        let pied_n = usize::from(pied);
+        let mut n = menu.lignes.len() + pied_n;
         let place = colonnes.saturating_sub(col);
-        if n == 0 || place < 12 {
+        if menu.lignes.is_empty() || place < 12 {
             return;
         }
-        let premiere = if rangee + 1 + n <= rangees {
+        let libre_bas = rangees.saturating_sub(rangee + 1);
+        let premiere = if n <= libre_bas {
             rangee + 1
         } else if rangee >= n {
             rangee - n
         } else {
-            return;
+            // Panneau trop bas pour la bulle entière (constaté à l'écran le 22/11 : une bulle de T15 de 8 rangées dans un panneau
+            // de 10 disparaissait sans rien dire) : on montre ce qui tient dans la plus grande place plutôt que rien
+            let libre = libre_bas.max(rangee);
+            if libre < 1 + pied_n {
+                return;
+            }
+            n = libre;
+            if libre_bas >= rangee { rangee + 1 } else { rangee - n }
         };
+        let nb = n - pied_n;
         let nom_de = |l: &crate::terminal::panneau::ligne::LigneMenu| -> String {
             if l.genre == Genre::Dossier { format!("{}\\", l.nom) } else { l.nom.clone() }
         };
-        let largeur_nom = menu.lignes.iter().map(|l| nom_de(l).chars().count()).max().unwrap_or(0).min(40);
+        let plafond_nom = if menu.texte { 76 } else { 40 };
+        let mut largeur_nom = menu.lignes.iter().map(|l| nom_de(l).chars().count()).max().unwrap_or(0).min(plafond_nom);
+        if pied {
+            largeur_nom = largeur_nom.max(menu.pied.chars().count().min(plafond_nom));
+        }
         let largeur_desc = menu.lignes.iter().map(|l| l.description.chars().count()).max().unwrap_or(0);
         let interieur = largeur_nom + if largeur_desc > 0 { 2 + largeur_desc } else { 0 };
         // Une case de marge de chaque côté
-        let largeur = (interieur + 2).min(place).min(60);
+        let largeur = (interieur + 2).min(place).min(if menu.texte { 80 } else { 60 });
         let (rt, ch) = (&c.rt, self.cellule_terminal.1);
         let (x0, y0) = (x_de(col), y_de(premiere));
         let (w_px, h_px) = (x_de(col + largeur) - x0, ch * n as f32);
         self.couleur(c, &FOND_TERMINAL);
         rt.FillRectangle(&rect(x0, y0, w_px, h_px), &c.pinceau);
-        let fg = if crate::theme::clair() { FG_DEFAUT_CLAIR } else { FG_DEFAUT };
+        let fg = fg_defaut();
         let normal = Style { fg, bg: None, souligne: false, barre: false, cache: false };
-        let gris = Style { fg: SUGGESTION, ..normal };
+        let gris = Style { fg: suggestion(), ..normal };
         let tronquer = |t: &str, max: usize| -> String {
             if t.chars().count() <= max {
                 t.to_string()
@@ -396,9 +486,9 @@ impl Rendu {
                 t.chars().take(max.saturating_sub(1)).chain(std::iter::once('…')).collect()
             }
         };
-        for (k, l) in menu.lignes.iter().enumerate() {
+        for (k, l) in menu.lignes.iter().take(nb).enumerate() {
             let y = y_de(premiere + k);
-            if menu.selection == Some(k) {
+            if menu.selection == Some(k) && !menu.texte {
                 self.couleur(c, &SELECTION);
                 rt.FillRectangle(&rect(x0, y, w_px, ch), &c.pinceau);
             }
@@ -407,13 +497,19 @@ impl Rendu {
             self.glyphes_terminal(c, &normal, &nom, x_de(col + 1), y, x_de(col + 1 + nom.chars().count()) - x_de(col + 1));
             let reste = dispo.saturating_sub(largeur_nom + 2);
             if reste > 3 && !l.description.is_empty() {
-                let desc = tronquer(l.description, reste);
+                let desc = tronquer(&l.description, reste);
                 let cd = col + 1 + largeur_nom + 2;
                 self.glyphes_terminal(c, &gris, &desc, x_de(cd), y, x_de(cd + desc.chars().count()) - x_de(cd));
             }
         }
+        if pied {
+            let dispo = largeur.saturating_sub(2);
+            let t = tronquer(&menu.pied, dispo);
+            let y = y_de(premiere + nb);
+            self.glyphes_terminal(c, &gris, &t, x_de(col + 1), y, x_de(col + 1 + t.chars().count()) - x_de(col + 1));
+        }
         // Un trait fin autour, pour détacher le menu de la grille
-        self.couleur(c, &SUGGESTION);
+        self.couleur(c, &suggestion());
         rt.DrawRectangle(&rect(x0 + 0.5, y0 + 0.5, w_px - 1.0, h_px - 1.0), &c.pinceau, 1.0, None);
     }
 
@@ -443,6 +539,14 @@ impl Rendu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fond_de_selection_hors_zone_interdite_du_contraste_eleve() {
+        // Un fond de sélection sous du texte ne doit pas tomber entre les seuils de `theme.rs` (aplat `COLOR_HOTLIGHT`)
+        assert!(crate::theme::alpha_fond_selection_texte_valide(SELECTION.a), "alpha {} dans la zone interdite", SELECTION.a);
+        assert!(crate::theme::alpha_fond_selection_texte_valide(crate::theme::ACCENT_VISE.a));
+        assert!(!crate::theme::alpha_fond_selection_texte_valide(0.32), "0,32 est l'ancienne valeur fautive");
+    }
 
     /// Les tests sombres ne dépendent pas du thème global (un autre test pourrait le changer)
     fn style_de(a: &Attr) -> Style {
@@ -536,6 +640,74 @@ mod tests {
         assert!(FG_DEFAUT_CLAIR.r > 0.1 && FG_GRAS_CLAIR.r > 0.1);
         // Au-delà de 16, le cube et les gris sont communs aux deux thèmes
         assert_eq!(rvb_du_theme(196, true), rvb_indexe(196));
+    }
+
+    /// T10 : thème sombre, les couleurs ANSI 1 à 15 dépassent 4,5:1 sur le noir du panneau (seuil écrit avant le code) ; le
+    /// « noir » (0) est volontairement un gris sombre et le « noir vif » (8, texte pâle) n'a besoin que de 3:1
+    #[test]
+    fn les_couleurs_ansi_du_theme_sombre_sont_lisibles() {
+        for i in 1..16u8 {
+            let c = rvb_du_theme(i, false);
+            let r = contraste_wcag(c, (0, 0, 0));
+            let seuil = if i == 8 { 3.0 } else { 4.5 };
+            assert!(r >= seuil, "ANSI {i} = {c:?} : {r:.2}:1 sur le noir");
+        }
+    }
+
+    /// T10 : les jetons Nothing portent la palette : le jaune ANSI est l'orange d'accent (`theme::ACCENT`, `ACCENT_CLAIR` en
+    /// clair), le blanc ANSI est le blanc du texte ; et rouge, jaune et vert restent distincts (un `git diff` se lit par ça)
+    #[test]
+    fn la_palette_ansi_est_projetee_sur_les_jetons_nothing() {
+        let rvb = |c: &D2D1_COLOR_F| ((c.r * 255.0).round() as u8, (c.g * 255.0).round() as u8, (c.b * 255.0).round() as u8);
+        assert_eq!(rvb_du_theme(3, false), rvb(&crate::theme::ACCENT));
+        assert_eq!(rvb_du_theme(3, true), rvb(&crate::theme::ACCENT_CLAIR));
+        assert_eq!(rvb_du_theme(7, false), rvb(&FG_DEFAUT));
+        for clair in [false, true] {
+            let d = |a: u8, b: u8| {
+                let (x, y) = (rvb_du_theme(a, clair), rvb_du_theme(b, clair));
+                let e = |p: u8, q: u8| (p as i32 - q as i32).pow(2);
+                ((e(x.0, y.0) + e(x.1, y.1) + e(x.2, y.2)) as f32).sqrt()
+            };
+            // Rouge, jaune, vert, et leurs versions vives : au moins 60 d'écart deux à deux (distance RVB)
+            for (a, b) in [(1, 3), (1, 2), (2, 3), (9, 11), (9, 10), (10, 11)] {
+                assert!(d(a, b) >= 60.0, "ANSI {a} et {b} trop proches (clair = {clair}) : {:.0}", d(a, b));
+            }
+        }
+    }
+
+    /// S7-02 : suggestion et badge d'erreur (texte lu : 4,5:1) et filet de bloc (trait : 3:1) dans les deux thèmes ; le noir ANSI
+    /// (#2B2B2B) reste sous 4,5:1 par convention des terminaux (documenté sur `ANSI`), le test le fige pour qu'un changement soit voulu
+    #[test]
+    fn suggestion_badge_et_filet_tiennent_leur_role() {
+        let (noir, fond_clair) = ((0, 0, 0), (247, 247, 248));
+        let t = |c: &D2D1_COLOR_F| rvb(c);
+        for (theme, fond, sug, badge) in [("sombre", noir, SUGGESTION, BADGE_ERREUR), ("clair", fond_clair, SUGGESTION_CLAIR, BADGE_ERREUR_CLAIR)] {
+            let r = contraste_wcag(t(&sug), fond);
+            assert!(r >= 4.5, "suggestion en {theme} : {r:.2}:1 < 4,5:1");
+            let r = contraste_wcag(t(&badge), fond);
+            assert!(r >= 4.5, "badge d'erreur en {theme} : {r:.2}:1 < 4,5:1");
+            let r = contraste_wcag(t(&FILET_BLOC), fond);
+            assert!(r >= 3.0, "filet de bloc en {theme} : {r:.2}:1 < 3:1");
+        }
+        assert_eq!(t(&BADGE_ERREUR_CLAIR), ANSI_CLAIR[1], "le badge clair est le rouge ANSI clair");
+        assert_eq!(t(&BADGE_ERREUR), ANSI[1], "le badge sombre est le rouge ANSI");
+        // Le noir ANSI : choix assumé (fidélité à la palette des terminaux), pas une régression
+        assert!(contraste_wcag(ANSI[0], noir) < 2.0);
+    }
+
+    /// S7-07 : en Contraste élevé de Windows le texte par défaut est le blanc pur (recoloré par `theme::contraste_avec_palette`
+    /// en couleur de texte du système, lisible sur les palettes noire et blanche) ; hors Contraste élevé, rien ne change
+    #[test]
+    fn texte_par_defaut_du_terminal_en_contraste_eleve() {
+        assert_eq!(rvb(&fg_defaut_pour(false, true)), (255, 255, 255));
+        assert_eq!(rvb(&fg_defaut_pour(true, true)), (255, 255, 255));
+        assert_eq!(rvb(&fg_defaut_pour(false, false)), (0xE6, 0xE6, 0xE6));
+        assert_eq!(rvb(&fg_defaut_pour(true, false)), (0x24, 0x29, 0x2E));
+        for (fenetre, texte) in [(rgba(0, 0, 0, 1.0), rgba(255, 255, 255, 1.0)), (rgba(255, 255, 255, 1.0), rgba(0, 0, 0, 1.0))] {
+            let p = crate::theme::PaletteContraste { fenetre, texte, lien: texte, choix: texte, texte_choix: fenetre };
+            let vu = crate::theme::contraste_avec_palette(&fg_defaut_pour(false, true), &p);
+            assert!(contraste_wcag(rvb(&vu), rvb(&fenetre)) >= 4.5, "texte du terminal sur {:?}", rvb(&fenetre));
+        }
     }
 
     #[test]

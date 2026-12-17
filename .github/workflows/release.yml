@@ -1,0 +1,72 @@
+# Fabrique le Setup.exe sur les serveurs de GitHub et le publie dans les Releases.
+# Se lance à la main (onglet Actions > Release > Run workflow, ou `gh workflow run release.yml`) ou en poussant un tag v*.
+# Le numéro vient de Cargo.toml. Les noms des fichiers comptent : miseajour.ps1 cherche `SpaceFiles-Setup-<version>.exe`
+# dans la dernière release (pas une pré-version), et le README pointe sur `SpaceFiles-Setup.exe` (nom stable).
+name: Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  setup:
+    runs-on: windows-latest
+    env:
+      # Runtime C lié dans l'exe : sans cela, un PC sans « Visual C++ Redistributable » ne lancerait pas l'app
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Numéro de version
+        id: v
+        shell: pwsh
+        run: |
+          $m = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $m) { throw 'version introuvable dans Cargo.toml' }
+          $v = $m.Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$v") {
+            throw "Le tag $env:GITHUB_REF_NAME ne correspond pas à la version $v de Cargo.toml"
+          }
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Compilation (release)
+        run: cargo build --release --locked
+
+      - name: Inno Setup
+        shell: pwsh
+        run: choco install innosetup --version=6.7.1 -y --no-progress --allow-downgrade
+
+      - name: Setup.exe
+        shell: powershell
+        run: ./tools/installeur/construire.ps1
+
+      - name: Fichiers de la release
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          New-Item -ItemType Directory sortie, portable | Out-Null
+          $setup = "dist/SpaceFiles-Setup-$env:VERSION.exe"
+          Copy-Item $setup sortie/
+          Copy-Item $setup sortie/SpaceFiles-Setup.exe
+          Copy-Item target/release/spacefiles.exe, LICENSE, THIRD-PARTY.md portable/
+          Compress-Archive -Path portable/* -DestinationPath "sortie/SpaceFiles-v$env:VERSION-portable.zip"
+          Get-ChildItem sortie -File | ForEach-Object {
+            "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
+          } | Set-Content sortie/SHA256SUMS.txt
+
+      - name: Publication
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          $tag = "v$env:VERSION"
+          $fichiers = (Get-ChildItem sortie -File).FullName
+          gh release create $tag @fichiers --target $env:GITHUB_SHA --title "SpaceFiles $tag" --notes-file docs/release/notes.md --latest
+          if ($LASTEXITCODE -ne 0) { throw "gh release create a échoué (la release $tag existe peut-être déjà : changer la version dans Cargo.toml)" }

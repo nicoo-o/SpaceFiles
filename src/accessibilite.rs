@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use windows::core::{implement, IUnknownImpl, Interface, Result, BSTR, VARIANT};
-use windows::Win32::Foundation::{BOOL, E_FAIL, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, E_FAIL, E_OUTOFMEMORY, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::Com::SAFEARRAY;
 use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayDestroy, SafeArrayPutElement};
 use windows::Win32::System::Variant::{VT_I4, VT_UNKNOWN};
@@ -27,6 +27,7 @@ pub const ACTION_RETIRER: usize = 2;
 pub const ACTION_OUVRIR: usize = 3;
 
 use crate::app::App;
+use crate::arbre_uia::{self, ActionUia, Arbre, Refus, Role};
 use crate::icones;
 use crate::pastilles::{self, Bouton, Pastille};
 use crate::systeme;
@@ -133,6 +134,8 @@ struct Instantane {
     cle: (String, usize, u64),
     /// Nom réel de chaque ligne (sans la description lue) : une action n'est exécutée que si la ligne porte encore ce nom
     noms: Vec<String>,
+    /// Couches interactives (onglets, barre de chemin, palette, menus) : voir `arbre_uia.rs`
+    arbre: Arbre,
 }
 
 static INSTANTANE: Mutex<Option<Instantane>> = Mutex::new(None);
@@ -150,26 +153,120 @@ enum Id {
     Pastille(usize),
     /// Bouton `j` de la pastille `k` (Pause, Annuler, Destination, Fermer…)
     Bouton(usize, usize),
+    /// Nœud d'une couche interactive (rang dans `Arbre::noeuds`, jamais 0)
+    Noeud(usize),
 }
 
-#[implement(IRawElementProviderSimple, IRawElementProviderFragment, IRawElementProviderFragmentRoot, ISelectionProvider, ISelectionItemProvider, IInvokeProvider)]
+#[implement(IRawElementProviderSimple, IRawElementProviderFragment, IRawElementProviderFragmentRoot, ISelectionProvider, ISelectionItemProvider, IInvokeProvider, IValueProvider)]
 struct Fournisseur {
     hwnd: isize,
     id: Id,
+    /// Identité du nœud de couche à la création du fournisseur (0 hors couches) : un rang n'est qu'une place dans l'arbre, qui
+    /// peut revenir à un autre nœud au dessin suivant
+    empreinte: u64,
 }
 
 fn fournisseur(hwnd: isize, id: Id) -> IRawElementProviderFragment {
-    Fournisseur { hwnd, id }.into()
+    let empreinte = match id {
+        Id::Noeud(n) => lire(|i| i.arbre.empreinte(n)).flatten().unwrap_or(0),
+        _ => 0,
+    };
+    Fournisseur { hwnd, id, empreinte }.into()
 }
 
-/// Nombre de pastilles d'opération (0 sans instantané)
-fn nombre_pastilles() -> usize {
-    lire(|i| i.pastilles.len()).unwrap_or(0)
+/// Identifiant d'exécution UIA (sans le préfixe `UiaAppendRuntimeId`) : un nœud de couche y porte son identité, pour que l'ancien et
+/// le nouveau nœud d'un même rang diffèrent
+fn identifiant_execution(id: Id, empreinte: u64) -> Vec<i32> {
+    match id {
+        // La fenêtre prend son identifiant chez son hôte
+        Id::Fenetre => Vec::new(),
+        Id::Liste => vec![1, 0],
+        Id::Statut => vec![2, 0],
+        Id::Ligne(k) => vec![3, k as i32],
+        Id::Pastille(k) => vec![4, k as i32],
+        // Une pastille porte au plus quatre boutons : k * 8 + j reste unique
+        Id::Bouton(k, j) => vec![5, (k * 8 + j) as i32],
+        Id::Noeud(n) => vec![6, n as i32, empreinte as i32, (empreinte >> 32) as i32],
+    }
 }
 
-/// Nombre de lignes de la liste (0 sans instantané)
-fn nombre() -> usize {
-    lire(|i| i.lignes.len()).unwrap_or(0)
+/// Vrai pour les nœuds qui exposent le motif Value : les champs, et tout nœud qui a un contenu (barre de chemin, sortie du
+/// terminal, texte de l'aperçu)
+fn expose_valeur(x: &crate::arbre_uia::Noeud) -> bool {
+    x.role == Role::Champ || !x.valeur.is_empty()
+}
+
+/// Faut-il annoncer le focus de la ligne de la liste ? Pas quand une couche (palette, menu, carte, terminal) garde le focus : la ligne dessous le lui volerait.
+fn lever_focus_ligne(focus_change: bool, focus_rendu: bool, focus_couche: Option<usize>) -> bool {
+    (focus_change || focus_rendu) && focus_couche.is_none()
+}
+
+/// Lit un nœud de l'arbre des couches (None pour la racine virtuelle ou un rang périmé)
+fn noeud<T>(n: usize, f: impl FnOnce(&crate::arbre_uia::Noeud) -> T) -> Option<T> {
+    lire(|i| i.arbre.noeuds.get(n).filter(|_| n > 0).map(f)).flatten()
+}
+
+/// Voisin d'un nœud de couche, ou voisin de la fenêtre qui touche une couche. Les couches viennent après la liste, la barre d'état
+/// et les pastilles parmi les enfants de la fenêtre.
+fn navigue_couches(i: &Instantane, id: Id, d: NavigateDirection) -> Option<Id> {
+    let p = i.pastilles.len();
+    let racines = i.arbre.racines();
+    let (premiere, derniere) = (racines.first().copied()?, racines.last().copied()?);
+    match (id, d) {
+        (Id::Fenetre, NavigateDirection_LastChild) => Some(Id::Noeud(derniere)),
+        (Id::Statut, NavigateDirection_NextSibling) if p == 0 => Some(Id::Noeud(premiere)),
+        (Id::Pastille(k), NavigateDirection_NextSibling) if k + 1 == p => Some(Id::Noeud(premiere)),
+        (Id::Noeud(n), d) => {
+            let x = i.arbre.noeuds.get(n).filter(|_| n > 0)?;
+            let freres = if x.parent == 0 { racines } else { i.arbre.noeuds.get(x.parent)?.enfants.as_slice() };
+            let pos = freres.iter().position(|&e| e == n)?;
+            match d {
+                NavigateDirection_Parent => Some(if x.parent == 0 { Id::Fenetre } else { Id::Noeud(x.parent) }),
+                NavigateDirection_FirstChild => x.enfants.first().map(|&e| Id::Noeud(e)),
+                NavigateDirection_LastChild => x.enfants.last().map(|&e| Id::Noeud(e)),
+                NavigateDirection_NextSibling => freres.get(pos + 1).map(|&e| Id::Noeud(e)),
+                NavigateDirection_PreviousSibling if pos > 0 => Some(Id::Noeud(freres[pos - 1])),
+                NavigateDirection_PreviousSibling if x.parent == 0 => Some(if p > 0 { Id::Pastille(p - 1) } else { Id::Statut }),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Élément voisin dans l'arbre complet. Tout se lit dans le même instantané : un dessin passé entre deux lectures donnait un
+/// voisin d'un autre arbre (relecture UIA, point 7).
+fn voisin(i: &Instantane, id: Id, direction: NavigateDirection) -> Option<Id> {
+    if let Some(cible) = navigue_couches(i, id, direction) {
+        return Some(cible);
+    }
+    let (n, p) = (i.lignes.len(), i.pastilles.len());
+    // Nombre de boutons de la pastille `k` : ce sont ses enfants
+    let nb = |k: usize| i.pastilles.get(k).map_or(0, |p| p.boutons.len());
+    // Enfants de la fenêtre : la liste, la barre d'état, puis les pastilles (chacune porte ses boutons), puis les couches
+    Some(match (id, direction) {
+        (Id::Pastille(k), NavigateDirection_FirstChild) if nb(k) > 0 => Id::Bouton(k, 0),
+        (Id::Pastille(k), NavigateDirection_LastChild) if nb(k) > 0 => Id::Bouton(k, nb(k) - 1),
+        (Id::Bouton(k, _), NavigateDirection_Parent) => Id::Pastille(k),
+        (Id::Bouton(k, j), NavigateDirection_NextSibling) if j + 1 < nb(k) => Id::Bouton(k, j + 1),
+        (Id::Bouton(k, j), NavigateDirection_PreviousSibling) if j > 0 => Id::Bouton(k, j - 1),
+        (Id::Fenetre, NavigateDirection_FirstChild) => Id::Liste,
+        (Id::Fenetre, NavigateDirection_LastChild) if p > 0 => Id::Pastille(p - 1),
+        (Id::Fenetre, NavigateDirection_LastChild) => Id::Statut,
+        (Id::Liste, NavigateDirection_Parent) | (Id::Statut, NavigateDirection_Parent) | (Id::Pastille(_), NavigateDirection_Parent) => Id::Fenetre,
+        (Id::Liste, NavigateDirection_NextSibling) => Id::Statut,
+        (Id::Statut, NavigateDirection_PreviousSibling) => Id::Liste,
+        (Id::Statut, NavigateDirection_NextSibling) if p > 0 => Id::Pastille(0),
+        (Id::Pastille(0), NavigateDirection_PreviousSibling) => Id::Statut,
+        (Id::Pastille(k), NavigateDirection_PreviousSibling) if k > 0 => Id::Pastille(k - 1),
+        (Id::Pastille(k), NavigateDirection_NextSibling) if k + 1 < p => Id::Pastille(k + 1),
+        (Id::Liste, NavigateDirection_FirstChild) if n > 0 => Id::Ligne(0),
+        (Id::Liste, NavigateDirection_LastChild) if n > 0 => Id::Ligne(n - 1),
+        (Id::Ligne(_), NavigateDirection_Parent) => Id::Liste,
+        (Id::Ligne(k), NavigateDirection_NextSibling) if k + 1 < n => Id::Ligne(k + 1),
+        (Id::Ligne(k), NavigateDirection_PreviousSibling) if k > 0 => Id::Ligne(k - 1),
+        _ => return None,
+    })
 }
 
 impl IRawElementProviderSimple_Impl for Fournisseur_Impl {
@@ -183,6 +280,12 @@ impl IRawElementProviderSimple_Impl for Fournisseur_Impl {
             (Id::Liste, UIA_SelectionPatternId) => moi.to_interface::<ISelectionProvider>().cast(),
             (Id::Ligne(_), UIA_SelectionItemPatternId) => moi.to_interface::<ISelectionItemProvider>().cast(),
             (Id::Ligne(_) | Id::Bouton(..), UIA_InvokePatternId) => moi.to_interface::<IInvokeProvider>().cast(),
+            (Id::Noeud(n), UIA_InvokePatternId) if noeud(n, |x| x.invoquer.is_some()) == Some(true) => moi.to_interface::<IInvokeProvider>().cast(),
+            (Id::Noeud(n), UIA_SelectionItemPatternId) if noeud(n, |x| x.choisir.is_some()) == Some(true) => moi.to_interface::<ISelectionItemProvider>().cast(),
+            (Id::Noeud(n), UIA_SelectionPatternId) if matches!(noeud(n, |x| x.role), Some(Role::Liste | Role::BarreOnglets)) => moi.to_interface::<ISelectionProvider>().cast(),
+            (Id::Noeud(n), UIA_ValuePatternId) if noeud(n, expose_valeur) == Some(true) => {
+                moi.to_interface::<IValueProvider>().cast()
+            }
             _ => Err(E_FAIL.into()),
         }
     }
@@ -195,6 +298,7 @@ impl IRawElementProviderSimple_Impl for Fournisseur_Impl {
             Id::Statut => lire(|i| i.statut.clone()).unwrap_or_default(),
             Id::Pastille(k) => lire(|i| i.pastilles.get(k).map(|p| p.nom.clone())).flatten().unwrap_or_default(),
             Id::Bouton(k, j) => lire(|i| i.pastilles.get(k).and_then(|p| p.boutons.get(j)).map(|(_, n)| n.clone())).flatten().unwrap_or_default(),
+            Id::Noeud(n) => noeud(n, |x| x.nom.clone()).unwrap_or_default(),
         };
         let type_ = match self.id {
             Id::Fenetre => UIA_PaneControlTypeId,
@@ -204,15 +308,54 @@ impl IRawElementProviderSimple_Impl for Fournisseur_Impl {
             // Une pastille qui porte des boutons est un groupe nommé, pas un simple texte
             Id::Pastille(_) => UIA_GroupControlTypeId,
             Id::Bouton(..) => UIA_ButtonControlTypeId,
+            Id::Noeud(n) => match noeud(n, |x| x.role) {
+                Some(Role::Champ) => UIA_EditControlTypeId,
+                Some(Role::Liste) => UIA_ListControlTypeId,
+                Some(Role::ElementListe) => UIA_ListItemControlTypeId,
+                Some(Role::Menu) => UIA_MenuControlTypeId,
+                Some(Role::ElementMenu) => UIA_MenuItemControlTypeId,
+                Some(Role::BarreOnglets) => UIA_TabControlTypeId,
+                Some(Role::Onglet) => UIA_TabItemControlTypeId,
+                Some(Role::Bouton) => UIA_ButtonControlTypeId,
+                Some(Role::Texte) => UIA_TextControlTypeId,
+                _ => UIA_GroupControlTypeId,
+            },
         };
         Ok(match propriete {
             UIA_NamePropertyId => VARIANT::from(BSTR::from(nom())),
             UIA_ControlTypePropertyId => VARIANT::from(type_.0),
-            UIA_IsControlElementPropertyId | UIA_IsContentElementPropertyId | UIA_IsEnabledPropertyId => VARIANT::from(true),
+            UIA_IsEnabledPropertyId => VARIANT::from(match self.id {
+                Id::Noeud(n) => noeud(n, |x| x.actif).unwrap_or(false),
+                _ => true,
+            }),
+            UIA_IsControlElementPropertyId | UIA_IsContentElementPropertyId => VARIANT::from(true),
+            UIA_AcceleratorKeyPropertyId => VARIANT::from(BSTR::from(match self.id { Id::Noeud(n) => noeud(n, |x| x.touche.clone()).unwrap_or_default(), _ => String::new() })),
+            UIA_HelpTextPropertyId => VARIANT::from(BSTR::from(match self.id { Id::Noeud(n) => noeud(n, |x| x.aide.clone()).unwrap_or_default(), _ => String::new() })),
+            UIA_ValueValuePropertyId => match self.id {
+                Id::Noeud(n) if noeud(n, expose_valeur) == Some(true) => VARIANT::from(BSTR::from(noeud(n, |x| x.valeur.clone()).unwrap_or_default())),
+                _ => VARIANT::default(),
+            },
+            UIA_ValueIsReadOnlyPropertyId => match self.id {
+                Id::Noeud(n) if noeud(n, expose_valeur) == Some(true) => VARIANT::from(true),
+                _ => VARIANT::default(),
+            },
             UIA_IsOffscreenPropertyId => VARIANT::from(matches!(self.id, Id::Ligne(k) if lire(|i| i.rects.get(k).is_some_and(|r| r.right <= r.left)) == Some(true))),
-            UIA_IsKeyboardFocusablePropertyId => VARIANT::from(matches!(self.id, Id::Ligne(_))),
-            UIA_HasKeyboardFocusPropertyId => VARIANT::from(matches!(self.id, Id::Ligne(k) if lire(|i| i.focus == Some(k)) == Some(true))),
-            UIA_SelectionItemIsSelectedPropertyId => VARIANT::from(matches!(self.id, Id::Ligne(k) if lire(|i| i.choisies.contains(&k)) == Some(true))),
+            UIA_IsKeyboardFocusablePropertyId => VARIANT::from(match self.id {
+                Id::Ligne(_) => true,
+                // Un texte n'est atteignable au clavier que s'il porte le focus (comparaison d'un conflit, coup d'œil)
+                Id::Noeud(n) => matches!(noeud(n, |x| x.role), Some(Role::Champ | Role::ElementMenu | Role::Bouton)) || lire(|i| i.arbre.focus == Some(n)) == Some(true),
+                _ => false,
+            }),
+            UIA_HasKeyboardFocusPropertyId => VARIANT::from(match self.id {
+                Id::Ligne(k) => lire(|i| i.focus == Some(k) && i.arbre.focus.is_none()) == Some(true),
+                Id::Noeud(n) => lire(|i| i.arbre.focus == Some(n)) == Some(true),
+                _ => false,
+            }),
+            UIA_SelectionItemIsSelectedPropertyId => VARIANT::from(match self.id {
+                Id::Ligne(k) => lire(|i| i.choisies.contains(&k)) == Some(true),
+                Id::Noeud(n) => noeud(n, |x| x.selectionne) == Some(true),
+                _ => false,
+            }),
             UIA_AutomationIdPropertyId => VARIANT::from(BSTR::from(format!("{:?}", self.id))),
             _ => VARIANT::default(),
         })
@@ -230,54 +373,47 @@ impl IRawElementProviderSimple_Impl for Fournisseur_Impl {
 
 impl IRawElementProviderFragment_Impl for Fournisseur_Impl {
     fn Navigate(&self, direction: NavigateDirection) -> Result<IRawElementProviderFragment> {
-        let h = self.hwnd;
-        let n = nombre();
-        let p = nombre_pastilles();
-        let autre = |id| Ok(fournisseur(h, id));
-        // Nombre de boutons de la pastille `k` : ce sont ses enfants
-        let nb = |k: usize| lire(|i| i.pastilles.get(k).map_or(0, |p| p.boutons.len())).unwrap_or(0);
-        // Enfants de la fenêtre : la liste, la barre d'état, puis les pastilles (chacune porte ses boutons)
-        match (self.id, direction) {
-            (Id::Pastille(k), NavigateDirection_FirstChild) if nb(k) > 0 => autre(Id::Bouton(k, 0)),
-            (Id::Pastille(k), NavigateDirection_LastChild) if nb(k) > 0 => autre(Id::Bouton(k, nb(k) - 1)),
-            (Id::Bouton(k, _), NavigateDirection_Parent) => autre(Id::Pastille(k)),
-            (Id::Bouton(k, j), NavigateDirection_NextSibling) if j + 1 < nb(k) => autre(Id::Bouton(k, j + 1)),
-            (Id::Bouton(k, j), NavigateDirection_PreviousSibling) if j > 0 => autre(Id::Bouton(k, j - 1)),
-            (Id::Fenetre, NavigateDirection_FirstChild) => autre(Id::Liste),
-            (Id::Fenetre, NavigateDirection_LastChild) if p > 0 => autre(Id::Pastille(p - 1)),
-            (Id::Fenetre, NavigateDirection_LastChild) => autre(Id::Statut),
-            (Id::Liste, NavigateDirection_Parent) | (Id::Statut, NavigateDirection_Parent) | (Id::Pastille(_), NavigateDirection_Parent) => autre(Id::Fenetre),
-            (Id::Liste, NavigateDirection_NextSibling) => autre(Id::Statut),
-            (Id::Statut, NavigateDirection_PreviousSibling) => autre(Id::Liste),
-            (Id::Statut, NavigateDirection_NextSibling) if p > 0 => autre(Id::Pastille(0)),
-            (Id::Pastille(0), NavigateDirection_PreviousSibling) => autre(Id::Statut),
-            (Id::Pastille(k), NavigateDirection_PreviousSibling) if k > 0 => autre(Id::Pastille(k - 1)),
-            (Id::Pastille(k), NavigateDirection_NextSibling) if k + 1 < p => autre(Id::Pastille(k + 1)),
-            (Id::Liste, NavigateDirection_FirstChild) if n > 0 => autre(Id::Ligne(0)),
-            (Id::Liste, NavigateDirection_LastChild) if n > 0 => autre(Id::Ligne(n - 1)),
-            (Id::Ligne(_), NavigateDirection_Parent) => autre(Id::Liste),
-            (Id::Ligne(k), NavigateDirection_NextSibling) if k + 1 < n => autre(Id::Ligne(k + 1)),
-            (Id::Ligne(k), NavigateDirection_PreviousSibling) if k > 0 => autre(Id::Ligne(k - 1)),
-            _ => Err(E_FAIL.into()),
-        }
+        // Cible et empreinte sous un seul verrou ; sans instantané, l'arbre vide (liste et barre d'état)
+        let cible = {
+            let g = INSTANTANE.lock().unwrap_or_else(|e| e.into_inner());
+            let vide;
+            let i = match g.as_ref() {
+                Some(i) => i,
+                None => {
+                    vide = Instantane::default();
+                    &vide
+                }
+            };
+            voisin(i, self.id, direction).map(|id| {
+                let empreinte = match id {
+                    Id::Noeud(n) => i.arbre.empreinte(n).unwrap_or(0),
+                    _ => 0,
+                };
+                (id, empreinte)
+            })
+        };
+        let (id, empreinte) = cible.ok_or(windows::core::Error::from(E_FAIL))?;
+        Ok(Fournisseur { hwnd: self.hwnd, id, empreinte }.into())
     }
 
     fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> {
-        let (genre, k) = match self.id {
-            // La fenêtre prend son identifiant chez son hôte
-            Id::Fenetre => return Ok(std::ptr::null_mut()),
-            Id::Liste => (1, 0),
-            Id::Statut => (2, 0),
-            Id::Ligne(k) => (3, k as i32),
-            Id::Pastille(k) => (4, k as i32),
-            // Une pastille porte au plus quatre boutons : k * 8 + j reste unique
-            Id::Bouton(k, j) => (5, (k * 8 + j) as i32),
-        };
-        // SAFETY: tableau de 3 entiers créé puis rempli ; sa propriété passe à UI Automation
+        let corps = identifiant_execution(self.id, self.empreinte);
+        if corps.is_empty() {
+            return Ok(std::ptr::null_mut());
+        }
+        let valeurs: Vec<i32> = std::iter::once(UiaAppendRuntimeId as i32).chain(corps).collect();
+        // SAFETY: tableau d'entiers créé puis rempli ; sa propriété passe à UI Automation
         unsafe {
-            let a = SafeArrayCreateVector(VT_I4, 0, 3);
-            for (i, v) in [UiaAppendRuntimeId as i32, genre, k].iter().enumerate() {
-                SafeArrayPutElement(a, &(i as i32), v as *const i32 as *const _)?;
+            let a = SafeArrayCreateVector(VT_I4, 0, valeurs.len() as u32);
+            if a.is_null() {
+                return Err(E_OUTOFMEMORY.into());
+            }
+            for (i, v) in valeurs.iter().enumerate() {
+                if let Err(e) = SafeArrayPutElement(a, &(i as i32), v as *const i32 as *const _) {
+                    // UI Automation ne recevra pas le tableau : il serait perdu
+                    let _ = SafeArrayDestroy(a);
+                    return Err(e);
+                }
             }
             Ok(a)
         }
@@ -313,6 +449,9 @@ impl IRawElementProviderFragmentRoot_Impl for Fournisseur_Impl {
     }
 
     fn GetFocus(&self) -> Result<IRawElementProviderFragment> {
+        if let Some(Some(n)) = lire(|i| i.arbre.focus) {
+            return Ok(fournisseur(self.hwnd, Id::Noeud(n)));
+        }
         match lire(|i| i.focus) {
             Some(Some(k)) => Ok(fournisseur(self.hwnd, Id::Ligne(k))),
             _ => Err(E_FAIL.into()),
@@ -320,7 +459,25 @@ impl IRawElementProviderFragmentRoot_Impl for Fournisseur_Impl {
     }
 }
 
-/// Demande une action à la fenêtre (exécutée sur le fil d'interface)
+/// Empile l'action puis prévient la fenêtre ; si le message ne part pas, l'action est retirée. La file reste verrouillée du début à
+/// la fin : sinon l'action poussée entre-temps par un autre fil était retirée à la place de la sienne (relecture UIA, point 4).
+/// `PostMessageW` ne bloque pas, le fil d'interface n'attend que le temps d'un empilement.
+fn deposer<T>(file: &Mutex<std::collections::VecDeque<T>>, action: T, poster: impl FnOnce() -> Result<()>) -> Result<()> {
+    let mut f = file.lock().unwrap_or_else(|e| e.into_inner());
+    f.push_back(action);
+    let r = poster();
+    if r.is_err() {
+        f.pop_back();
+    }
+    r
+}
+
+/// `WM_UIA_ACTION` à la fenêtre
+fn prevenir(hwnd: isize) -> Result<()> {
+    // SAFETY: `PostMessageW` accepte n'importe quel fil ; une fenêtre détruite renvoie simplement une erreur
+    unsafe { PostMessageW(HWND(hwnd as *mut _), WM_UIA_ACTION, WPARAM(0), LPARAM(0)) }
+}
+
 /// Actions demandées par UI Automation, lues par la fenêtre dans l'ordre : (action, ligne, nom de la ligne quand le lecteur l'a vue)
 static ACTIONS: Mutex<std::collections::VecDeque<(usize, usize, String)>> = Mutex::new(std::collections::VecDeque::new());
 
@@ -336,13 +493,7 @@ fn demander(hwnd: isize, action: usize, ligne: usize) -> Result<()> {
     }
     // La ligne que le lecteur a lue : si l'ordre ou le contenu du dossier a changé depuis, la fenêtre ne fait rien
     let Some(nom) = lire(|i| i.noms.get(ligne).cloned()).flatten() else { return Err(windows::core::HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32).into()) };
-    ACTIONS.lock().unwrap_or_else(|e| e.into_inner()).push_back((action, ligne, nom));
-    // SAFETY: `PostMessageW` accepte n'importe quel fil ; une fenêtre détruite renvoie simplement une erreur
-    let r = unsafe { PostMessageW(HWND(hwnd as *mut _), WM_UIA_ACTION, WPARAM(0), LPARAM(0)) };
-    if r.is_err() {
-        ACTIONS.lock().unwrap_or_else(|e| e.into_inner()).pop_back();
-    }
-    r
+    deposer(&ACTIONS, (action, ligne, nom), || prevenir(hwnd))
 }
 
 /// Clics de lecteur d'écran sur un bouton de pastille, lus par la fenêtre dans l'ordre : (clé, libellé, occurrence, bouton). La
@@ -378,23 +529,49 @@ fn demander_bouton(hwnd: isize, k: usize, j: usize) -> Result<()> {
     else {
         return Err(windows::core::HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32).into());
     };
-    ACTIONS_PASTILLES.lock().unwrap_or_else(|e| e.into_inner()).push_back((cle, libelle, occurrence, bouton));
-    // SAFETY: `PostMessageW` accepte n'importe quel fil ; une fenêtre détruite renvoie simplement une erreur
-    let r = unsafe { PostMessageW(HWND(hwnd as *mut _), WM_UIA_ACTION, WPARAM(0), LPARAM(0)) };
-    if r.is_err() {
-        ACTIONS_PASTILLES.lock().unwrap_or_else(|e| e.into_inner()).pop_back();
+    deposer(&ACTIONS_PASTILLES, (cle, libelle, occurrence, bouton), || prevenir(hwnd))
+}
+
+/// Actions demandées sur les couches (palette, menus, onglets), lues par la fenêtre dans l'ordre : (action, identité lue du nœud)
+static ACTIONS_COUCHES: Mutex<std::collections::VecDeque<(ActionUia, String)>> = Mutex::new(std::collections::VecDeque::new());
+
+/// Prochaine action de couche en attente (fil d'interface)
+pub fn prendre_action_couche() -> Option<(ActionUia, String)> {
+    ACTIONS_COUCHES.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
+}
+
+/// `Invoke` ou `Select` sur un nœud de couche : refusé si une autre modale est au premier plan ou si le nœud n'existe plus
+fn demander_couche(hwnd: isize, n: usize, empreinte: u64, choisir: bool) -> Result<()> {
+    if crate::fenetre::modale_en_cours() {
+        return Err(windows::core::HRESULT(UIA_E_ELEMENTNOTENABLED as i32).into());
     }
-    r
+    // Le rang `n` peut désigner un autre nœud qu'à la création du fournisseur : on n'agit que sur celui que le lecteur a lu
+    let permis = lire(|i| if i.arbre.empreinte(n) == Some(empreinte) { i.arbre.action_permise(n, choisir) } else { Err(Refus::Absent) }).unwrap_or(Err(Refus::Absent));
+    let (action, identite) = permis.map_err(|r| {
+        windows::core::Error::from(windows::core::HRESULT(match r {
+            Refus::Autre => UIA_E_ELEMENTNOTENABLED,
+            Refus::Absent => UIA_E_ELEMENTNOTAVAILABLE,
+        } as i32))
+    })?;
+    deposer(&ACTIONS_COUCHES, (action, identite), || prevenir(hwnd))
 }
 
 impl ISelectionProvider_Impl for Fournisseur_Impl {
     fn GetSelection(&self) -> Result<*mut SAFEARRAY> {
-        let choisies = lire(|i| i.choisies.clone()).unwrap_or_default();
+        let choisies = match self.id {
+            // Liste de la palette ou barre d'onglets : les enfants marqués choisis
+            Id::Noeud(n) => lire(|i| i.arbre.noeuds.get(n).map(|x| x.enfants.iter().copied().filter(|&e| i.arbre.noeuds[e].selectionne).collect::<Vec<_>>())).flatten().unwrap_or_default(),
+            _ => lire(|i| i.choisies.clone()).unwrap_or_default(),
+        };
+        let nouveau = |k: usize| fournisseur(self.hwnd, if matches!(self.id, Id::Noeud(_)) { Id::Noeud(k) } else { Id::Ligne(k) });
         // SAFETY: tableau d'interfaces créé puis rempli ; `SafeArrayPutElement` prend sa propre référence, la sienne passe à UIA
         unsafe {
             let a = SafeArrayCreateVector(VT_UNKNOWN, 0, choisies.len() as u32);
+            if a.is_null() {
+                return Err(E_OUTOFMEMORY.into());
+            }
             for (i, k) in choisies.iter().enumerate() {
-                let mis = fournisseur(self.hwnd, Id::Ligne(*k)).cast::<IRawElementProviderSimple>().and_then(|p| SafeArrayPutElement(a, &(i as i32), p.as_raw()));
+                let mis = nouveau(*k).cast::<IRawElementProviderSimple>().and_then(|p| SafeArrayPutElement(a, &(i as i32), p.as_raw()));
                 if let Err(e) = mis {
                     // Le tableau et les références déjà posées seraient perdus
                     let _ = SafeArrayDestroy(a);
@@ -406,7 +583,7 @@ impl ISelectionProvider_Impl for Fournisseur_Impl {
     }
 
     fn CanSelectMultiple(&self) -> Result<BOOL> {
-        Ok(true.into())
+        Ok(matches!(self.id, Id::Liste).into())
     }
 
     fn IsSelectionRequired(&self) -> Result<BOOL> {
@@ -418,6 +595,7 @@ impl ISelectionItemProvider_Impl for Fournisseur_Impl {
     fn Select(&self) -> Result<()> {
         match self.id {
             Id::Ligne(k) => demander(self.hwnd, ACTION_CHOISIR, k),
+            Id::Noeud(n) => demander_couche(self.hwnd, n, self.empreinte, true),
             _ => Err(E_FAIL.into()),
         }
     }
@@ -437,10 +615,19 @@ impl ISelectionItemProvider_Impl for Fournisseur_Impl {
     }
 
     fn IsSelected(&self) -> Result<BOOL> {
-        Ok(matches!(self.id, Id::Ligne(k) if lire(|i| i.choisies.contains(&k)) == Some(true)).into())
+        Ok(match self.id {
+            Id::Ligne(k) => lire(|i| i.choisies.contains(&k)) == Some(true),
+            Id::Noeud(n) => noeud(n, |x| x.selectionne) == Some(true),
+            _ => false,
+        }
+        .into())
     }
 
     fn SelectionContainer(&self) -> Result<IRawElementProviderSimple> {
+        if let Id::Noeud(n) = self.id {
+            let parent = noeud(n, |x| x.parent).filter(|&p| p > 0).ok_or(windows::core::Error::from(E_FAIL))?;
+            return fournisseur(self.hwnd, Id::Noeud(parent)).cast();
+        }
         fournisseur(self.hwnd, Id::Liste).cast()
     }
 }
@@ -450,8 +637,27 @@ impl IInvokeProvider_Impl for Fournisseur_Impl {
         match self.id {
             Id::Ligne(k) => demander(self.hwnd, ACTION_OUVRIR, k),
             Id::Bouton(k, j) => demander_bouton(self.hwnd, k, j),
+            Id::Noeud(n) => demander_couche(self.hwnd, n, self.empreinte, false),
             _ => Err(E_FAIL.into()),
         }
+    }
+}
+
+impl IValueProvider_Impl for Fournisseur_Impl {
+    fn SetValue(&self, _val: &windows::core::PCWSTR) -> Result<()> {
+        // Lecture seule : la saisie de la palette se fait au clavier, un lecteur d'écran ne l'écrase pas
+        Err(windows::core::HRESULT(UIA_E_ELEMENTNOTENABLED as i32).into())
+    }
+
+    fn Value(&self) -> Result<BSTR> {
+        match self.id {
+            Id::Noeud(n) => Ok(BSTR::from(noeud(n, |x| x.valeur.clone()).unwrap_or_default())),
+            _ => Err(E_FAIL.into()),
+        }
+    }
+
+    fn IsReadOnly(&self) -> Result<BOOL> {
+        Ok(true.into())
     }
 }
 
@@ -565,7 +771,22 @@ fn decrire(e: &crate::dossier::Entree) -> String {
 fn statut(app: &App) -> String {
     match app.annonce.as_ref().filter(|a| a.2.elapsed() < crate::app::DUREE_ANNONCE) {
         Some((t, _, _)) => t.clone(),
-        None => format!("{} ELEMENTS", systeme::nombre(app.entrees.len())),
+        None => match LECTURE_VUE.lock().ok().and_then(|l| l.clone()) {
+            // Page « Vue d'ensemble » : la tuile choisie, en une ligne (« CPU 23 %, utilisateur 15, système 8 »)
+            Some(ligne) => ligne,
+            None => format!("{} ÉLÉMENTS", systeme::nombre(app.entrees.len())),
+        },
+    }
+}
+
+/// Ligne lue de la tuile choisie de la Vue d'ensemble (None hors de cette page). Rafraîchie toutes les 10 s par la page : un
+/// relevé par seconde noierait le lecteur d'écran.
+static LECTURE_VUE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Pose (ou retire, avec `None`) la ligne lue de la Vue d'ensemble ; à appeler avant `maj`
+pub fn poser_lecture_vue(ligne: Option<String>) {
+    if let Ok(mut l) = LECTURE_VUE.lock() {
+        *l = ligne;
     }
 }
 
@@ -578,9 +799,73 @@ pub struct PageLue {
     pub focus: Option<usize>,
 }
 
+/// Un message a pu changer l'état depuis la dernière lecture des couches (voir `change_l_etat`)
+static ETAT_CHANGE: AtomicBool = AtomicBool::new(true);
+
+/// Le dessin, les images d'animation et les demandes d'un lecteur d'écran ne changent rien à ce que montrent les couches
+fn change_l_etat(msg: u32, wparam: usize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{WM_GETOBJECT, WM_PAINT, WM_TIMER};
+    !(matches!(msg, WM_PAINT | WM_GETOBJECT | crate::minuteries::WM_IMAGE_ANIMATION) || (msg == WM_TIMER && wparam == crate::minuteries::MINUTERIE_DEFILEMENT))
+}
+
+/// Appelée par la procédure de fenêtre pour chaque message (un simple drapeau : aucun état emprunté)
+pub fn noter_message(msg: u32, wparam: usize) {
+    if change_l_etat(msg, wparam) {
+        ETAT_CHANGE.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Pendant une animation : faut-il quand même relire les couches à cette image ?
+pub fn a_relire() -> bool {
+    let change = ETAT_CHANGE.swap(false, Ordering::Relaxed);
+    change || INSTANTANE_PERIME.load(Ordering::Relaxed) || INSTANTANE.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+}
+
+/// Sortie du terminal : annoncée après ce silence, ou au plus tard après cet intervalle quand elle ne s'arrête pas
+const SILENCE_MS: u64 = 400;
+const INTERVALLE_MS: u64 = 2000;
+/// Dernier texte en attente et instant du premier retenu
+static ANNONCE_TERMINAL: Mutex<Option<(String, u64)>> = Mutex::new(None);
+
+/// Retient `texte` à la place du précédent et rend le délai avant de l'annoncer (0 : l'intervalle est écoulé, le dire maintenant)
+fn retenir_annonce(en_attente: &mut Option<(String, u64)>, texte: String, maintenant: u64) -> u32 {
+    let depuis = en_attente.as_ref().map_or(maintenant, |a| a.1);
+    *en_attente = Some((texte, depuis));
+    SILENCE_MS.min((depuis + INTERVALLE_MS).saturating_sub(maintenant)) as u32
+}
+
+/// Dit le texte du terminal en attente, si le terminal a toujours le focus
+pub fn dire_terminal(hwnd: HWND) {
+    let Some((texte, _)) = ANNONCE_TERMINAL.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    let n = lire(|i| i.arbre.focus.filter(|&n| i.arbre.noeuds.get(n).is_some_and(|x| x.couche == arbre_uia::Couche::Terminal))).flatten();
+    // SAFETY: lecture d'un compteur global de UI Automation ; le fournisseur est créé pour l'appel et libéré après
+    unsafe {
+        if let (true, Some(n)) = (UiaClientsAreListening().as_bool(), n) {
+            if let Ok(p) = fournisseur(hwnd.0 as isize, Id::Noeud(n)).cast::<IRawElementProviderSimple>() {
+                let _ = UiaRaiseNotificationEvent(&p, NotificationKind_Other, NotificationProcessing_ImportantMostRecent, &BSTR::from(texte), &BSTR::from("terminal"));
+            }
+        }
+    }
+}
+
+/// `WM_GETOBJECT` peut arriver pendant un événement levé par `maj` : il remplit seulement un instantané absent ou périmé, sans rien
+/// lever. Un instantané à jour n'est pas touché, pour que le dessin suivant annonce bien ce qui a changé.
+pub fn remplir(hwnd: HWND, app: &App, pastilles: &[PastilleLue], page: Option<&PageLue>, geo: Option<Geo>, couches: &dyn Fn() -> Arbre) {
+    if !INSTANTANE_PERIME.load(Ordering::Relaxed) && INSTANTANE.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        return;
+    }
+    actualiser(hwnd, app, pastilles, page, geo, &|| Some(couches()), false);
+}
+
 /// À appeler à chaque dessin : met l'instantané à jour et prévient le lecteur d'écran de ce qui a changé.
 /// `page` : la page des réglages quand elle est affichée (elle remplace alors la liste du dossier).
-pub fn maj(hwnd: HWND, app: &App, pastilles: &[PastilleLue], page: Option<&PageLue>, geo: Option<Geo>) {
+/// `couches` n'est appelée que si un lecteur d'écran écoute (palette, menus, onglets : voir `arbre_uia.rs`) et rend None quand rien
+/// n'a pu changer (image d'animation).
+pub fn maj(hwnd: HWND, app: &App, pastilles: &[PastilleLue], page: Option<&PageLue>, geo: Option<Geo>, couches: &dyn Fn() -> Option<Arbre>) {
+    actualiser(hwnd, app, pastilles, page, geo, couches, true);
+}
+
+fn actualiser(hwnd: HWND, app: &App, pastilles: &[PastilleLue], page: Option<&PageLue>, geo: Option<Geo>, couches: &dyn Fn() -> Option<Arbre>, lever: bool) {
     // `geo` : géométrie du panneau actif quand les rectangles de lignes sont calculables
     // SAFETY: lecture d'un compteur global de UI Automation
     if !unsafe { UiaClientsAreListening() }.as_bool() {
@@ -611,6 +896,9 @@ pub fn maj(hwnd: HWND, app: &App, pastilles: &[PastilleLue], page: Option<&PageL
         None => app.selection.filter(|&k| k < MAX_LIGNES),
     };
     let texte = statut(app);
+    let nouvel_arbre = couches();
+    // Changements des couches (voir `arbre_uia::evenements`)
+    let couche;
     let (focus_change, statut_change, liste_change);
     // Pastilles apparues, changées d'état ou disparues depuis le dessin précédent : (changements, noms lus de la nouvelle liste)
     let pastilles_vues;
@@ -652,6 +940,14 @@ pub fn maj(hwnd: HWND, app: &App, pastilles: &[PastilleLue], page: Option<&PageL
             changements(&i.pastilles, pastilles)
         };
         i.pastilles = pastilles.to_vec();
+        couche = match nouvel_arbre {
+            Some(a) => {
+                let e = arbre_uia::evenements(&i.arbre, &a);
+                i.arbre = a;
+                e
+            }
+            None => arbre_uia::Evenements::default(),
+        };
         let mut r = RECT::default();
         // SAFETY: `r` est valide pour l'écriture
         let _ = unsafe { GetWindowRect(hwnd, &mut r) };
@@ -662,10 +958,54 @@ pub fn maj(hwnd: HWND, app: &App, pastilles: &[PastilleLue], page: Option<&PageL
             _ => Vec::new(),
         };
     }
+    if !lever {
+        return;
+    }
     let h = hwnd.0 as isize;
     // SAFETY: les fournisseurs sont créés pour l'appel et libérés après ; les chaînes vivent jusqu'au retour
     unsafe {
-        if focus_change {
+        // Une couche s'ouvre ou se ferme : structure d'abord, puis le focus (champ de la palette, ligne de menu) ; à la fermeture le
+        // focus retourne à la ligne de la liste
+        if couche.structure && (couche.structure_noeud.is_some() || !pastilles_vues.structure) {
+            if let Ok(racine) = fournisseur(h, couche.structure_noeud.map_or(Id::Fenetre, Id::Noeud)).cast::<IRawElementProviderSimple>() {
+                let _ = UiaRaiseStructureChangedEvent(&racine, StructureChangeType_ChildrenInvalidated, std::ptr::null_mut(), 0);
+            }
+        }
+        if couche.focus {
+            if let Some(n) = lire(|i| i.arbre.focus).flatten() {
+                if let Ok(p) = fournisseur(h, Id::Noeud(n)).cast::<IRawElementProviderSimple>() {
+                    let _ = UiaRaiseAutomationEvent(&p, UIA_AutomationFocusChangedEventId);
+                }
+            }
+        }
+        if let Some(n) = couche.annonce {
+            if let (Ok(p), Some(nom)) = (fournisseur(h, Id::Noeud(n)).cast::<IRawElementProviderSimple>(), noeud(n, |x| x.nom.clone())) {
+                let _ = UiaRaiseNotificationEvent(&p, NotificationKind_Other, NotificationProcessing_ImportantMostRecent, &BSTR::from(nom), &BSTR::from("palette"));
+            }
+        }
+        // Contenu du nœud qui garde le focus (champ du lot, ligne de commande), puis texte à annoncer (sortie du terminal, état)
+        let au_focus = lire(|i| i.arbre.focus).flatten();
+        if let (Some((ancien, nouveau)), Some(n)) = (couche.valeur, au_focus) {
+            if let Ok(p) = fournisseur(h, Id::Noeud(n)).cast::<IRawElementProviderSimple>() {
+                let _ = UiaRaiseAutomationPropertyChangedEvent(&p, UIA_ValueValuePropertyId, &VARIANT::from(BSTR::from(ancien)), &VARIANT::from(BSTR::from(nouveau)));
+            }
+        }
+        // La sortie du terminal attend le silence (ou l'intervalle) ; les autres textes se disent tout de suite
+        let mut dit = couche.dit;
+        if couche.differe {
+            if let Some(texte) = dit.take() {
+                let delai = retenir_annonce(&mut ANNONCE_TERMINAL.lock().unwrap_or_else(|e| e.into_inner()), texte, crate::mouvement::maintenant_ms());
+                if delai == 0 || !crate::minuteries::armer_minuterie(hwnd, crate::minuteries::MINUTERIE_ANNONCE_UIA, delai) {
+                    dire_terminal(hwnd);
+                }
+            }
+        }
+        if let Some(dit) = dit {
+            if let Ok(p) = fournisseur(h, au_focus.map_or(Id::Fenetre, Id::Noeud)).cast::<IRawElementProviderSimple>() {
+                let _ = UiaRaiseNotificationEvent(&p, NotificationKind_Other, NotificationProcessing_ImportantMostRecent, &BSTR::from(dit), &BSTR::from("couche"));
+            }
+        }
+        if lever_focus_ligne(focus_change, couche.focus_rendu, au_focus) {
             if let Some(k) = focus {
                 if let Ok(p) = fournisseur(h, Id::Ligne(k)).cast::<IRawElementProviderSimple>() {
                     let _ = UiaRaiseAutomationEvent(&p, UIA_AutomationFocusChangedEventId);
@@ -699,6 +1039,26 @@ pub fn maj(hwnd: HWND, app: &App, pastilles: &[PastilleLue], page: Option<&PageL
 mod tests {
     use super::*;
 
+    #[test]
+    fn annonce_du_terminal_au_silence_ou_par_intervalle() {
+        let mut attente = None;
+        assert_eq!(retenir_annonce(&mut attente, "a".into(), 10_000), 400);
+        // Sortie continue : le dernier texte remplace l'autre, et l'échéance ne recule pas au-delà de l'intervalle
+        assert_eq!(retenir_annonce(&mut attente, "b".into(), 11_800), 200);
+        assert_eq!(retenir_annonce(&mut attente, "c".into(), 12_100), 0);
+        assert_eq!(attente, Some(("c".to_string(), 10_000)));
+    }
+
+    #[test]
+    fn les_images_d_animation_ne_demandent_pas_de_relecture() {
+        use windows::Win32::UI::WindowsAndMessaging::{WM_GETOBJECT, WM_KEYDOWN, WM_PAINT, WM_TIMER};
+        let defilement = crate::minuteries::MINUTERIE_DEFILEMENT;
+        for (msg, w) in [(WM_PAINT, 0), (WM_GETOBJECT, 0), (crate::minuteries::WM_IMAGE_ANIMATION, 0), (WM_TIMER, defilement)] {
+            assert!(!change_l_etat(msg, w));
+        }
+        assert!(change_l_etat(WM_KEYDOWN, 0) && change_l_etat(WM_TIMER, crate::minuteries::MINUTERIE_PALETTE_LANCE));
+    }
+
     /// L'instantané et les files d'actions sont globaux : les essais qui les touchent passent l'un après l'autre
     static VERROU_ESSAI: Mutex<()> = Mutex::new(());
     fn verrou() -> std::sync::MutexGuard<'static, ()> {
@@ -709,7 +1069,7 @@ mod tests {
     fn arbre_de_fournisseurs() {
         let _v = verrou();
         use windows::core::Interface;
-        *INSTANTANE.lock().unwrap() = Some(Instantane { lignes: vec!["a.txt, TXT".into(), "b".into()], focus: Some(1), dossier: "ESSAI".into(), statut: "2 ELEMENTS".into(), pastilles: vec![PastilleLue { nom: "Copie, 42 pour cent".into(), ..Default::default() }], ..Default::default() });
+        *INSTANTANE.lock().unwrap() = Some(Instantane { lignes: vec!["a.txt, TXT".into(), "b".into()], focus: Some(1), dossier: "ESSAI".into(), statut: "2 ÉLÉMENTS".into(), pastilles: vec![PastilleLue { nom: "Copie, 42 pour cent".into(), ..Default::default() }], ..Default::default() });
         let racine = fournisseur(0, Id::Fenetre);
         let liste = unsafe { racine.Navigate(NavigateDirection_FirstChild) }.unwrap();
         let ligne = unsafe { liste.Navigate(NavigateDirection_FirstChild) }.unwrap();
@@ -726,7 +1086,7 @@ mod tests {
         assert_eq!(nom.to_string(), "Copie, 42 pour cent");
         let avant = unsafe { fournisseur(0, Id::Pastille(0)).Navigate(NavigateDirection_PreviousSibling) }.unwrap();
         let avant: IRawElementProviderSimple = avant.cast().unwrap();
-        assert_eq!(unsafe { avant.GetPropertyValue(UIA_NamePropertyId) }.unwrap().to_string(), "2 ELEMENTS", "la barre d'état précède la première pastille");
+        assert_eq!(unsafe { avant.GetPropertyValue(UIA_NamePropertyId) }.unwrap().to_string(), "2 ÉLÉMENTS", "la barre d'état précède la première pastille");
 
         // Motifs : la liste expose Selection, une ligne SelectionItem et Invoke, le reste n'en expose aucun
         *INSTANTANE.lock().unwrap() = Some(Instantane { lignes: vec!["a".into(), "b".into(), "c".into()], noms: vec!["a".into(), "b".into(), "c".into()], choisies: vec![0, 2], ..Default::default() });
@@ -901,5 +1261,116 @@ mod tests {
         assert_eq!(rogner([10.0, 480.0, 50.0, 520.0], 120.0, 500.0), Some([10.0, 480.0, 50.0, 500.0]), "coupée en bas");
         assert_eq!(rogner([10.0, 0.0, 50.0, 40.0], 120.0, 500.0), None, "hors zone");
         assert_eq!(rogner([10.0, 600.0, 50.0, 640.0], 120.0, 500.0), None);
+    }
+
+    /// Un fournisseur garde l'identité du nœud lu : si le rang désigne un autre nœud après un nouveau dessin, l'action est refusée
+    /// et l'identifiant d'exécution diffère
+    #[test]
+    fn noeud_perime_refuse_et_identifiant_distinct() {
+        let _v = verrou();
+        use crate::arbre_uia::{LignePaletteLue, PaletteLue};
+        use windows::core::Interface;
+        let palette = |noms: &[&str]| PaletteLue {
+            choix: 0,
+            lignes: noms.iter().map(|n| LignePaletteLue { libelle: (*n).into(), groupe: "COMMANDES".into(), ..Default::default() }).collect(),
+            ..Default::default()
+        };
+        let installer = |p: &PaletteLue| *INSTANTANE.lock().unwrap() = Some(Instantane { arbre: Arbre::construire(Some(p), None, &[], 0, ""), ..Default::default() });
+        installer(&palette(&["Copier", "Coller"]));
+        let rang = lire(|i| i.arbre.noeuds.iter().position(|n| n.nom == "Copier")).flatten().unwrap();
+        let ancien: IRawElementProviderSimple = fournisseur(1, Id::Noeud(rang)).cast().unwrap();
+        let ancien_id = identifiant_execution(Id::Noeud(rang), lire(|i| i.arbre.empreinte(rang)).flatten().unwrap());
+        // Le dessin suivant met une autre ligne au même rang
+        installer(&palette(&["Supprimer", "Coller"]));
+        let nouveau_id = identifiant_execution(Id::Noeud(rang), lire(|i| i.arbre.empreinte(rang)).flatten().unwrap());
+        assert_ne!(ancien_id, nouveau_id, "l'ancien et le nouveau nœud du même rang diffèrent");
+        let p: IInvokeProvider = unsafe { ancien.GetPatternProvider(UIA_InvokePatternId) }.unwrap().cast().unwrap();
+        assert_eq!(unsafe { p.Invoke() }.unwrap_err().code(), windows::core::HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32), "identité périmée");
+        assert_eq!(identifiant_execution(Id::Ligne(2), 0), vec![3, 2]);
+        assert!(identifiant_execution(Id::Fenetre, 0).is_empty());
+    }
+
+    #[test]
+    fn focus_de_la_ligne_cede_a_la_couche() {
+        assert!(lever_focus_ligne(true, false, None));
+        assert!(lever_focus_ligne(false, true, None), "modale fermée : le focus retourne à la ligne");
+        assert!(!lever_focus_ligne(true, false, Some(3)), "la palette garde le focus");
+        assert!(!lever_focus_ligne(false, true, Some(3)));
+        assert!(!lever_focus_ligne(false, false, None));
+    }
+
+    /// Les couches (onglets, palette) sont des enfants de la fenêtre après les pastilles ; propriétés, motifs et refus d'`Invoke`
+    #[test]
+    fn couches_exposees_par_le_fournisseur() {
+        let _v = verrou();
+        use crate::arbre_uia::{LignePaletteLue, PaletteLue};
+        use windows::core::Interface;
+        let palette = PaletteLue {
+            saisie: "cop".into(),
+            etape: "Commande".into(),
+            choix: 0,
+            lignes: vec![LignePaletteLue { libelle: "Copier".into(), raccourci: "Ctrl+C".into(), groupe: "COMMANDES".into(), ..Default::default() }],
+        };
+        let arbre = Arbre::construire(Some(&palette), None, &["DOCUMENTS".into()], 0, "CE PC");
+        *INSTANTANE.lock().unwrap() = Some(Instantane { statut: "1 ÉLÉMENT".into(), pastilles: vec![PastilleLue { nom: "Copie".into(), ..Default::default() }], arbre, ..Default::default() });
+        let simple = |id| -> IRawElementProviderSimple { fournisseur(1, id).cast().unwrap() };
+        let nom = |id| unsafe { simple(id).GetPropertyValue(UIA_NamePropertyId) }.unwrap().to_string();
+        // Dernier enfant de la fenêtre : la palette ; les onglets (premier nœud) suivent la dernière pastille
+        let derniere = unsafe { fournisseur(1, Id::Fenetre).Navigate(NavigateDirection_LastChild) }.unwrap();
+        let derniere: IRawElementProviderSimple = derniere.cast().unwrap();
+        assert_eq!(unsafe { derniere.GetPropertyValue(UIA_NamePropertyId) }.unwrap().to_string(), "Palette de commandes");
+        let avant: IRawElementProviderSimple = unsafe { fournisseur(1, Id::Noeud(1)).Navigate(NavigateDirection_PreviousSibling) }.unwrap().cast().unwrap();
+        assert_eq!(unsafe { avant.GetPropertyValue(UIA_NamePropertyId) }.unwrap().to_string(), "Copie", "les onglets suivent la dernière pastille");
+        let apres = unsafe { fournisseur(1, Id::Pastille(0)).Navigate(NavigateDirection_NextSibling) }.unwrap();
+        let apres: IRawElementProviderSimple = apres.cast().unwrap();
+        assert_eq!(unsafe { apres.GetPropertyValue(UIA_NamePropertyId) }.unwrap().to_string(), "Onglets");
+        // Champ : valeur saisie, focus, motif Value ; ligne : Invoke, SelectionItem, raccourci
+        let champ = lire(|i| i.arbre.focus).flatten().expect("le champ a le focus");
+        assert_eq!(nom(Id::Noeud(champ)), "Saisie de la palette de commandes");
+        assert_eq!(unsafe { simple(Id::Noeud(champ)).GetPropertyValue(UIA_ValueValuePropertyId) }.unwrap().to_string(), "cop");
+        assert!(unsafe { simple(Id::Noeud(champ)).GetPatternProvider(UIA_ValuePatternId) }.is_ok());
+        let focus = unsafe { simple(Id::Noeud(champ)).GetPropertyValue(UIA_HasKeyboardFocusPropertyId) }.unwrap();
+        assert!(bool::try_from(&focus).unwrap());
+        let ligne = lire(|i| i.arbre.noeuds.iter().position(|n| n.nom == "Copier")).flatten().unwrap();
+        assert!(unsafe { simple(Id::Noeud(ligne)).GetPatternProvider(UIA_InvokePatternId) }.is_ok());
+        assert!(unsafe { simple(Id::Noeud(ligne)).GetPatternProvider(UIA_SelectionItemPatternId) }.is_ok());
+        assert!(unsafe { simple(Id::Noeud(champ)).GetPatternProvider(UIA_InvokePatternId) }.is_err());
+        assert_eq!(unsafe { simple(Id::Noeud(ligne)).GetPropertyValue(UIA_AcceleratorKeyPropertyId) }.unwrap().to_string(), "Ctrl+C");
+        // Palette ouverte : un onglet refuse Select (autre modale), fenêtre morte ou nœud absent aussi, sans rien laisser en file
+        while prendre_action_couche().is_some() {}
+        let onglet = lire(|i| i.arbre.noeuds.iter().position(|n| n.role == Role::Onglet)).flatten().unwrap();
+        let p: ISelectionItemProvider = unsafe { simple(Id::Noeud(onglet)).GetPatternProvider(UIA_SelectionItemPatternId) }.unwrap().cast().unwrap();
+        assert_eq!(unsafe { p.Select() }.unwrap_err().code(), windows::core::HRESULT(UIA_E_ELEMENTNOTENABLED as i32));
+        let p: IInvokeProvider = unsafe { simple(Id::Noeud(ligne)).GetPatternProvider(UIA_InvokePatternId) }.unwrap().cast().unwrap();
+        assert!(unsafe { p.Invoke() }.is_err(), "fenêtre morte (handle 1)");
+        assert!(prendre_action_couche().is_none(), "l'action est retirée quand le message n'a pas pu partir");
+        assert_eq!(demander_couche(1, 99, 0, false).unwrap_err().code(), windows::core::HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32));
+        // Value : seulement sur le champ ; ailleurs une valeur vide
+        assert!(unsafe { simple(Id::Noeud(ligne)).GetPropertyValue(UIA_ValueValuePropertyId) }.unwrap().is_empty(), "pas de Value sur une ligne");
+        assert!(unsafe { simple(Id::Liste).GetPropertyValue(UIA_ValueIsReadOnlyPropertyId) }.unwrap().is_empty());
+        assert!(bool::try_from(&unsafe { simple(Id::Noeud(champ)).GetPropertyValue(UIA_ValueIsReadOnlyPropertyId) }.unwrap()).unwrap());
+        // Retour au parent
+        let parent: IRawElementProviderSimple = unsafe { fournisseur(1, Id::Noeud(champ)).Navigate(NavigateDirection_Parent) }.unwrap().cast().unwrap();
+        assert_eq!(unsafe { parent.GetPropertyValue(UIA_NamePropertyId) }.unwrap().to_string(), "Palette de commandes");
+    }
+}
+
+#[cfg(test)]
+mod tests_depot {
+    use super::deposer;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    /// Point 4 de la relecture UIA : un message non parti retire sa propre action, pas celle d'un autre
+    #[test]
+    fn un_message_non_parti_ne_retire_que_son_action() {
+        let file: Mutex<VecDeque<u32>> = Mutex::new(VecDeque::new());
+        assert!(deposer(&file, 1, || Ok(())).is_ok());
+        let echec = deposer(&file, 2, || {
+            assert!(file.try_lock().is_err(), "la file reste verrouillée pendant l'envoi");
+            Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
+        });
+        assert!(echec.is_err());
+        assert_eq!(*file.lock().unwrap(), [1]);
     }
 }

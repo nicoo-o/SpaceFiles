@@ -39,6 +39,14 @@ pub fn suivre_paires(paires: &[(String, String)]) {
     marquage::modifier(|m| {
         m.suivre(paires);
     });
+    // Les dossiers épinglés dans le volet suivent aussi (QFN8-b)
+    if crate::reglages::epingles_suivies(&crate::reglages::actuels().epingles, paires).is_some() {
+        crate::reglages::modifier(|r| {
+            if let Some(v) = crate::reglages::epingles_suivies(&r.epingles, paires) {
+                r.epingles = v;
+            }
+        });
+    }
 }
 
 #[cfg(test)]

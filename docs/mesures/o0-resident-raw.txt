@@ -1,0 +1,64 @@
+
+
+Essai         : 1
+Pid           : 37132
+PriveMo       : 3,44
+WsMo          : 21,39
+CpuMs         : 0
+CpuPct        : 0
+Contextes     : 0
+ContextesParS : 0
+Fils          : 11
+Handles       : 233
+
+
+
+
+
+
+Essai         : 2
+Pid           : 28912
+PriveMo       : 3,46
+WsMo          : 16,61
+CpuMs         : 0
+CpuPct        : 0
+Contextes     : 0
+ContextesParS : 0
+Fils          : 11
+Handles       : 233
+
+
+
+
+
+
+Essai         : 3
+Pid           : 5448
+PriveMo       : 3,45
+WsMo          : 16,6
+CpuMs         : 0
+CpuPct        : 0
+Contextes     : 0
+ContextesParS : 0
+Fils          : 11
+Handles       : 233
+
+
+
+
+
+Essai   Pid PriveMo  WsMo CpuMs CpuPct Contextes ContextesParS Fils Handles
+-----   --- -------  ---- ----- ------ --------- ------------- ---- -------
+    1 37132    3,44 21,39     0      0         0             0   11     233
+    2 28912    3,46 16,61     0      0         0             0   11     233
+    3  5448    3,45  16,6     0      0         0             0   11     233
+
+
+
+PriveMo    : n=3 m‚diane=3,45 p95=3,46 min=3,44 max=3,46
+WsMo       : n=3 m‚diane=16,61 p95=21,39 min=16,60 max=21,39
+CpuMs      : n=3 m‚diane=0,00 p95=0,00 min=0,00 max=0,00
+CpuPct     : n=3 m‚diane=0,00 p95=0,00 min=0,00 max=0,00
+Contextes  : n=3 m‚diane=0,00 p95=0,00 min=0,00 max=0,00
+Fils       : n=3 m‚diane=11,00 p95=11,00 min=11,00 max=11,00
+Handles    : n=3 m‚diane=233,00 p95=233,00 min=233,00 max=233,00

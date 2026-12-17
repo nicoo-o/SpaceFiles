@@ -120,6 +120,11 @@ impl Index {
         self.noeuds.get(i as usize).map_or("", |n| self.nom(n))
     }
 
+    /// Date de modification de l'élément `i` (FILETIME, 0 si inconnue)
+    pub fn modif_de(&self, i: u32) -> u64 {
+        self.noeuds.get(i as usize).map_or(0, |n| n.modif)
+    }
+
     pub fn est_dossier(&self, i: u32) -> bool {
         self.noeuds.get(i as usize).is_some_and(|n| n.dossier)
     }
@@ -332,6 +337,7 @@ fn enregistrer(index: &Index) {
 }
 
 fn charger() -> Option<Index> {
+    if crate::secours::actif() { return None; } // N52 : démarrage de secours, ni index lu ni construit
     let mut octets = Vec::new();
     std::fs::File::open(fichier_index()?).ok()?.read_to_end(&mut octets).ok()?;
     decoder(&octets)
@@ -397,6 +403,7 @@ pub fn effacer_local() {
 
 /// Reconstruit l'index en arrière-plan (au démarrage s'il est vieux, ou à la demande)
 pub fn reconstruire() {
+    if crate::secours::actif() { return; }
     if EN_CONSTRUCTION.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -492,6 +499,7 @@ pub fn demarrer() {
 
 /// `demarrer` avec le verrou d'état déjà tenu par l'appelant
 fn demarrer_verrouille() {
+    if crate::secours::actif() { return; }
     if DEMARRE.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -592,7 +600,7 @@ pub fn liberer() -> bool {
 }
 
 /// Carte du disque (O6) : familles de fichiers, dans l'ordre des points
-pub const FAMILLES_CARTE: [&str; 6] = ["VIDEOS", "IMAGES", "AUDIO", "DOCUMENTS", "PROGRAMMES", "AUTRES"];
+pub const FAMILLES_CARTE: [&str; 6] = ["VIDÉOS", "IMAGES", "AUDIO", "DOCUMENTS", "PROGRAMMES", "AUTRES"];
 /// Octets par famille pour chaque disque indexé (« C: »), avec la date de l'index qui a servi
 static CARTE: Mutex<Option<(u64, Vec<(String, [u64; 6])>)>> = Mutex::new(None);
 static CARTE_EN_COURS: AtomicBool = AtomicBool::new(false);
@@ -798,11 +806,17 @@ pub struct Requete {
     pub taille_max: Option<u64>,
     /// Modifié dans les N derniers jours
     pub jours: Option<u64>,
+    /// `depuis:` et `avant:` (N2) : bornes de modification, FILETIME de minuit local
+    pub depuis: Option<u64>,
+    pub avant: Option<u64>,
     /// Some(true) : dossiers seulement ; Some(false) : fichiers seulement
     pub dossiers: Option<bool>,
     /// Chemin qui doit commencer par…
     pub dans: Option<String>,
     pub contenu: Option<String>,
+    /// Filtres qu'on n'a pas compris (`taille>abc`, `modif:`) : la recherche est refusée avec leur nom (QFN2-a), au lieu de les
+    /// ignorer et de rendre des résultats qui n'ont pas le filtre demandé
+    pub incompris: Vec<String>,
 }
 
 /// `10mo`, `1,5go`, `200k`, `3g` → octets
@@ -827,6 +841,28 @@ fn position_contenu(motif: &str) -> Option<usize> {
     motif.char_indices().map(|(i, _)| i).find(|&i| motif.as_bytes().get(i..i + 8).is_some_and(|b| b.eq_ignore_ascii_case(b"contenu:")))
 }
 
+/// Découpe en mots, mais `dans:"Mes Documents"` reste un seul mot (`dans:Mes Documents`) : les guillemets ne comptent qu'après
+/// `dans:`, partout ailleurs ils restent dans le mot (QFN1-a). Guillemet jamais refermé : le reste de la ligne est le chemin.
+fn mots_de(avant: &str) -> Vec<String> {
+    let mut mots = Vec::new();
+    let (mut cur, mut entre) = (String::new(), false);
+    for c in avant.chars() {
+        if c == '"' && (entre || cur.eq_ignore_ascii_case("dans:")) {
+            entre = !entre;
+        } else if c.is_whitespace() && !entre {
+            if !cur.is_empty() {
+                mots.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.is_empty() {
+        mots.push(cur);
+    }
+    mots
+}
+
 pub fn analyser(motif: &str) -> Requete {
     let mut r = Requete::default();
     // `contenu:` prend tout le reste de la ligne (on cherche souvent une phrase)
@@ -835,7 +871,8 @@ pub fn analyser(motif: &str) -> Requete {
         None => (motif.to_string(), None),
     };
     r.contenu = contenu.filter(|c| !c.is_empty());
-    for mot in avant.split_whitespace() {
+    for mot in mots_de(&avant) {
+        let mot = mot.as_str();
         let m = mot.to_lowercase();
         if let Some(e) = m.strip_prefix("ext:").or_else(|| m.strip_prefix("type:")) {
             r.extensions.extend(e.split([',', ';']).filter(|x| !x.is_empty()).map(|x| x.trim_start_matches('.').to_uppercase()));
@@ -843,10 +880,25 @@ pub fn analyser(motif: &str) -> Requete {
             r.extensions.push(e.to_uppercase());
         } else if let Some(v) = m.strip_prefix("taille>").or_else(|| m.strip_prefix("size>")) {
             r.taille_min = octets(v);
+            if r.taille_min.is_none() {
+                r.incompris.push(mot.to_string());
+            }
         } else if let Some(v) = m.strip_prefix("taille<").or_else(|| m.strip_prefix("size<")) {
             r.taille_max = octets(v);
+            if r.taille_max.is_none() {
+                r.incompris.push(mot.to_string());
+            }
         } else if let Some(v) = m.strip_prefix("modif:").or_else(|| m.strip_prefix("recent:")) {
-            r.jours = v.trim_end_matches(['j', 'd']).parse().ok().or(Some(7));
+            r.jours = v.trim_end_matches(['j', 'd']).parse().ok();
+            if r.jours.is_none() {
+                r.incompris.push(mot.to_string());
+            }
+        } else if let Some((v, depuis)) = m.strip_prefix("depuis:").map(|v| (v, true)).or_else(|| m.strip_prefix("avant:").map(|v| (v, false))) {
+            let date = crate::langage::filetime_du_jeton(v);
+            *(if depuis { &mut r.depuis } else { &mut r.avant }) = date;
+            if date.is_none() {
+                r.incompris.push(mot.to_string());
+            }
         } else if m == "dossier:" || m == "dossiers:" {
             r.dossiers = Some(true);
         } else if m == "fichier:" || m == "fichiers:" {
@@ -856,6 +908,10 @@ pub fn analyser(motif: &str) -> Requete {
         } else {
             r.mots.push(m);
         }
+    }
+    // Un dossier n'a pas d'extension : `dossier: ext:pdf` ne rendrait jamais rien, sans dire pourquoi (QFN2-b)
+    if r.dossiers == Some(true) && !r.extensions.is_empty() {
+        r.incompris.push("dossier: avec ext: (un dossier n'a pas d'extension)".to_string());
     }
     r
 }
@@ -873,18 +929,30 @@ fn extension(nom: &str) -> &str {
     nom.rfind('.').filter(|&i| i > 0).map_or("", |i| &nom[i + 1..])
 }
 
+/// Le nom finit-il par cette extension, sans tenir compte de la casse ? Une extension à point interne (`tar.gz`, `user.js`) compte :
+/// `extension()` ne rend que ce qui suit le dernier point et ne l'aurait jamais reconnue (QFN2-b). Le point doit précéder
+/// l'extension et ne pas être le premier caractère du nom (`.gitignore` n'a pas d'extension `gitignore`).
+fn a_extension(nom: &str, ext: &str) -> bool {
+    let (n, e) = (nom.as_bytes(), ext.as_bytes());
+    n.len() > e.len() + 1 && n[n.len() - e.len() - 1] == b'.' && n[n.len() - e.len()..].eq_ignore_ascii_case(e)
+}
+
 impl Requete {
     fn accepte(&self, nom: &str, dossier: bool, taille: u64, modif: u64, limite_date: u64) -> bool {
         if self.dossiers.is_some_and(|d| d != dossier) {
             return false;
         }
-        if !self.extensions.is_empty() && (dossier || !self.extensions.iter().any(|e| extension(nom).eq_ignore_ascii_case(e))) {
+        if !self.extensions.is_empty() && (dossier || !self.extensions.iter().any(|e| a_extension(nom, e))) {
             return false;
         }
+        // Un dossier n'a pas de taille propre dans l'index : un filtre de taille ne les retient pas (choix voulu, QFN2-b)
         if self.taille_min.is_some_and(|t| dossier || taille < t) || self.taille_max.is_some_and(|t| dossier || taille > t) {
             return false;
         }
         if self.jours.is_some() && modif < limite_date {
+            return false;
+        }
+        if self.depuis.is_some_and(|d| modif < d) || self.avant.is_some_and(|a| modif >= a) {
             return false;
         }
         self.mots.iter().all(|m| contient(nom, m))
@@ -895,14 +963,42 @@ impl Requete {
     }
 }
 
-/// Cherche dans un fichier texte (sans tenir compte de la casse pour l'ASCII)
+/// Cherche dans un fichier texte, sans tenir compte de la casse
 fn fichier_contient(chemin: &str, texte: &str) -> bool {
     let Ok(octets) = std::fs::read(chemin) else { return false };
+    octets_contiennent(&octets, texte)
+}
+
+/// Texte d'un fichier UTF-16 annoncé par son BOM (`FF FE` petit-boutiste, `FE FF` grand-boutiste) : le Bloc-notes et PowerShell 5.1
+/// l'écrivent, et ses octets nuls le faisaient prendre pour un binaire (QFN2-b). `None` sans BOM.
+fn texte_utf16(octets: &[u8]) -> Option<String> {
+    let (reste, petit) = match octets {
+        [0xFF, 0xFE, r @ ..] => (r, true),
+        [0xFE, 0xFF, r @ ..] => (r, false),
+        _ => return None,
+    };
+    let u: Vec<u16> = reste.chunks_exact(2).map(|p| if petit { u16::from_le_bytes([p[0], p[1]]) } else { u16::from_be_bytes([p[0], p[1]]) }).collect();
+    Some(String::from_utf16_lossy(&u))
+}
+
+/// `octets` contiennent-ils `texte` ? Casse ignorée : octet par octet pour un texte ASCII (le plus courant, sans copie), par
+/// minuscules Unicode sinon (`É` trouve `é`, QFN2-b). UTF-16 avec BOM décodé ; le reste avec plus de 8 octets nuls sur les 4000
+/// premiers est un binaire.
+fn octets_contiennent(octets: &[u8], texte: &str) -> bool {
+    if texte.is_empty() {
+        return false;
+    }
+    if let Some(t) = texte_utf16(octets) {
+        return t.to_lowercase().contains(&texte.to_lowercase());
+    }
     if octets.iter().take(4000).filter(|&&c| c == 0).count() > 8 {
         return false; // binaire
     }
-    let m = texte.as_bytes();
-    !m.is_empty() && octets.windows(m.len()).any(|w| w.eq_ignore_ascii_case(m))
+    if texte.is_ascii() {
+        let m = texte.as_bytes();
+        return octets.windows(m.len()).any(|w| w.eq_ignore_ascii_case(m));
+    }
+    String::from_utf8_lossy(octets).to_lowercase().contains(&texte.to_lowercase())
 }
 
 /// Recherche dans tout le PC. Appelée hors du fil de l'interface (sauf la palette, limitée à quelques résultats).
@@ -951,7 +1047,7 @@ pub fn chercher(motif: &str, max: usize) -> Result<Vec<Entree>, String> {
 }
 
 /// Comme `chercher`, avec un test d'annulation consulté tous les 16 384 éléments (le service du résident l'utilise pour
-/// abandonner une requête quand une nouvelle arrive). Annulée : `Err("ANNULE")`.
+/// abandonner une requête quand une nouvelle arrive). Annulée : `Err("ANNULÉ")`.
 pub fn chercher_avec(motif: &str, max: usize, annule: &dyn Fn() -> bool) -> Result<Vec<Entree>, String> {
     let Some(index) = actuel() else {
         demarrer();
@@ -960,7 +1056,7 @@ pub fn chercher_avec(motif: &str, max: usize, annule: &dyn Fn() -> bool) -> Resu
             reconstruire();
         }
         let n = PROGRES.load(Ordering::Relaxed);
-        return Err(format!("INDEX EN CONSTRUCTION · {} ELEMENTS LUS · REESSAYEZ DANS UN INSTANT", crate::systeme::nombre(n)));
+        return Err(format!("INDEX EN CONSTRUCTION · {} ÉLÉMENTS LUS · RÉESSAYEZ DANS UN INSTANT", crate::systeme::nombre(n)));
     };
     chercher_dans(&index, motif, max, annule)
 }
@@ -974,21 +1070,32 @@ fn date_limite(jours: Option<u64>, maintenant: u64) -> u64 {
 /// une libération pendant la requête ne la fait pas changer d'index)
 pub fn chercher_dans(index: &Index, motif: &str, max: usize, annule: &dyn Fn() -> bool) -> Result<Vec<Entree>, String> {
     let r = analyser(motif);
+    if !r.incompris.is_empty() {
+        return Err(format!("FILTRE INCOMPRIS : {}", r.incompris.join(" ")));
+    }
     if r.vide() {
         return Ok(Vec::new());
     }
     let limite_date = date_limite(r.jours, crate::systeme::maintenant());
+    // N2 : « gros pdf avant 2024 » vaut aussi comme filtres. En plus de la recherche par nom, jamais à sa place : « photos
+    // 2024 » doit encore trouver le dossier « Photos 2024 ». Les noms passent devant.
+    let phrase = crate::langage::comprendre(motif).map(|t| analyser(&t));
+    let mut par_filtres = Vec::new();
     let retraits = RETRAITS.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
     // Exclusions : effet immédiat, sans attendre la reconstruction
     let exclus = crate::reglages::actuels().exclus;
     let mut v = Vec::new();
     let mut lus_contenu = 0usize;
     let mut octets_contenu = 0u64;
+    // `Cell` : le bilan est lu par `noter_contenu` pendant que la fermeture `garder` est encore utilisée
+    let sautes_en_ligne = std::cell::Cell::new(0usize);
+    let limite_contenu = std::cell::Cell::new(false);
     let ajouts = AJOUTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let deja: HashSet<String> = ajouts.iter().map(|a| a.0.to_lowercase()).collect();
     // `de_l_index` : un élément déjà vu par la surveillance n'est pas compté deux fois
     let mut garder = |nom: &str, dossier: bool, taille: u64, modif: u64, chemin: &dyn Fn() -> String, de_l_index: bool, v: &mut Vec<Entree>| -> bool {
-        if !r.accepte(nom, dossier, taille, modif, limite_date) {
+        let par_le_nom = r.accepte(nom, dossier, taille, modif, limite_date);
+        if !par_le_nom && (par_filtres.len() >= max || !phrase.as_ref().is_some_and(|p| p.accepte(nom, dossier, taille, modif, limite_date))) {
             return true;
         }
         let c = chemin();
@@ -996,10 +1103,22 @@ pub fn chercher_dans(index: &Index, motif: &str, max: usize, annule: &dyn Fn() -
         if retraits.contains(&min) || (de_l_index && deja.contains(&min)) || r.dans.as_ref().is_some_and(|d| !min.starts_with(d.as_str())) || exclus.iter().any(|x| min.starts_with(x.as_str())) {
             return true;
         }
+        let mut nuage = crate::dossier::Nuage::Aucun;
         if let Some(t) = &r.contenu {
             // Lecture du contenu : bornée (fichiers de moins de 20 Mo, 4000 fichiers et 2 Go au plus : mesuré à 237-445 Mo/s
             // à cache chaud, le pire cas 4000 × 20 Mo = 80 Go aurait pris plusieurs minutes, 2 Go en prennent 5 à 9)
-            if dossier || taille > 20 << 20 || lus_contenu >= 4000 || octets_contenu + taille > 2 << 30 {
+            if dossier {
+                return true;
+            }
+            if taille > 20 << 20 || lus_contenu >= 4000 || octets_contenu + taille > 2 << 30 {
+                // Annoncé (QFN5-a) : sans cela « aucun résultat » laissait croire que le texte n'existe pas
+                limite_contenu.set(true);
+                return true;
+            }
+            // Fichier « en ligne seulement » : le lire le télécharge (OneDrive). Sauté et compté, jamais lu (QFS6-a)
+            nuage = crate::dossier::nuage_du_chemin(&c);
+            if nuage == crate::dossier::Nuage::EnLigne {
+                sautes_en_ligne.set(sautes_en_ligne.get() + 1);
                 return true;
             }
             lus_contenu += 1;
@@ -1007,28 +1126,75 @@ pub fn chercher_dans(index: &Index, motif: &str, max: usize, annule: &dyn Fn() -
             if !fichier_contient(&c, t) {
                 return true;
             }
+        } else if !dossier {
+            // Garde « en ligne » des vues d'après : aperçu, signature, vignettes lisent `nuage` (QFS6-b)
+            nuage = crate::dossier::nuage_du_chemin(&c);
         }
         let mut e = entree_fichier(nom, taille, modif, dossier);
+        e.nuage = nuage;
         e.parent = Some(Arc::from(crate::dossier::dossier_de(&c)));
-        v.push(e);
+        if par_le_nom {
+            v.push(e);
+        } else {
+            par_filtres.push(e);
+        }
         v.len() < max
     };
     // Changements récents d'abord : ce sont souvent eux qu'on cherche
+    let mut plein = false;
     for (c, dossier, taille, modif) in ajouts.iter().rev() {
         let nom = c.rsplit('\\').next().unwrap_or(c);
         if !garder(nom, *dossier, *taille, *modif, &|| c.clone(), false, &mut v) {
-            return Ok(v);
-        }
-    }
-    for (i, n) in index.noeuds.iter().enumerate() {
-        if i & 0x3FFF == 0 && annule() {
-            return Err("ANNULE".into());
-        }
-        if n.parent != DOSSIER_RACINE && !garder(index.nom(n), n.dossier, n.taille, n.modif, &|| index.chemin(i as u32), true, &mut v) {
+            plein = true;
             break;
         }
     }
+    if !plein {
+        for (i, n) in index.noeuds.iter().enumerate() {
+            if i & 0x3FFF == 0 && annule() {
+                return Err("ANNULÉ".into());
+            }
+            if n.parent != DOSSIER_RACINE && !garder(index.nom(n), n.dossier, n.taille, n.modif, &|| index.chemin(i as u32), true, &mut v) {
+                break;
+            }
+        }
+    }
+    v.extend(par_filtres.into_iter().take(max.saturating_sub(v.len())));
+    noter_contenu(&r, sautes_en_ligne.get(), limite_contenu.get());
     Ok(v)
+}
+
+/// Ce que la dernière recherche `contenu:` a sauté : lu par la barre d'état de la recherche globale
+static SAUTES_EN_LIGNE: AtomicUsize = AtomicUsize::new(0);
+static LIMITE_CONTENU: AtomicBool = AtomicBool::new(false);
+
+/// Garde le bilan d'une recherche `contenu:` (une recherche sans `contenu:` ne touche pas au dernier bilan)
+fn noter_contenu(r: &Requete, sautes: usize, limite: bool) {
+    if r.contenu.is_some() {
+        SAUTES_EN_LIGNE.store(sautes, Ordering::Relaxed);
+        LIMITE_CONTENU.store(limite, Ordering::Relaxed);
+    }
+}
+
+/// Fin du texte d'état d'une recherche : limite des résultats (QFN5-a) et bilan de `contenu:` (QFS6-a, QFN5-a)
+pub fn annonces_recherche(n_resultats: usize, contenu: bool) -> String {
+    texte_annonces(n_resultats, contenu, SAUTES_EN_LIGNE.load(Ordering::Relaxed), LIMITE_CONTENU.load(Ordering::Relaxed))
+}
+
+fn texte_annonces(n_resultats: usize, contenu: bool, sautes: usize, limite: bool) -> String {
+    let mut t = String::new();
+    if n_resultats >= MAX_RESULTATS {
+        t += &format!(" · {} PREMIERS RÉSULTATS", MAX_RESULTATS);
+    }
+    if contenu {
+        if sautes > 0 {
+            t += &format!(" · {} FICHIERS EN LIGNE SEULEMENT NON LUS", crate::systeme::nombre(sautes));
+        }
+        if limite {
+            t += " · CONTENU : LIMITE ATTEINTE (4 000 FICHIERS, 2 GO, 20 MO PAR FICHIER)";
+        }
+    }
+    t
 }
 
 /// Recherche depuis le fil de lecture : attend (quelques secondes au plus) que l'index enregistré soit relu
@@ -1047,18 +1213,47 @@ pub fn chercher_en_attendant(motif: &str) -> Result<Vec<Entree>, String> {
 pub fn etat() -> String {
     let construction = EN_CONSTRUCTION.load(Ordering::Relaxed);
     match actuel() {
-        Some(i) if construction => format!("INDEX : {} ELEMENTS · MISE A JOUR EN COURS ({})", crate::systeme::nombre(i.len()), crate::systeme::nombre(PROGRES.load(Ordering::Relaxed))),
+        Some(i) if construction => format!("INDEX : {} ÉLÉMENTS · MISE À JOUR EN COURS ({})", crate::systeme::nombre(i.len()), crate::systeme::nombre(PROGRES.load(Ordering::Relaxed))),
         Some(i) => {
             let age = secondes().saturating_sub(i.construit) / 60;
             let quand = if age < 60 { format!("{age} MIN") } else { format!("{} H", age / 60) };
-            format!("INDEX : {} ELEMENTS · CONSTRUIT IL Y A {quand}", crate::systeme::nombre(i.len()))
+            format!("INDEX : {} ÉLÉMENTS · CONSTRUIT IL Y A {quand}", crate::systeme::nombre(i.len()))
         }
-        None => format!("INDEX EN CONSTRUCTION · {} ELEMENTS LUS", crate::systeme::nombre(PROGRES.load(Ordering::Relaxed))),
+        None => format!("INDEX EN CONSTRUCTION · {} ÉLÉMENTS LUS", crate::systeme::nombre(PROGRES.load(Ordering::Relaxed))),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    /// N2 : la recherche de tout le PC comprend la phrase ; non comprise, elle reste des mots
+    #[test]
+    fn phrase_en_langage_simple() {
+        let r = super::analyser(&crate::langage::comprendre("gros pdf avant 2024").unwrap());
+        let (avant, apres) = (crate::systeme::filetime(2023, 6, 1, 0, 0), crate::systeme::filetime(2024, 6, 1, 0, 0));
+        assert!(r.accepte("a.pdf", false, 200 << 20, avant, 0));
+        assert!(!r.accepte("a.pdf", false, 200 << 20, apres, 0));
+        assert!(!r.accepte("a.pdf", false, 1, avant, 0));
+        assert!(!r.accepte("a.txt", false, 200 << 20, avant, 0));
+        assert_eq!(super::analyser("gros chat").mots.len(), 2);
+        assert_eq!(super::analyser("gros pdf avant 2024").mots.len(), 4, "l'analyse reste littérale");
+    }
+
+    #[test]
+    fn la_phrase_s_ajoute_a_la_recherche_par_nom() {
+        let mars = crate::systeme::filetime(2024, 3, 15, 12, 0);
+        let juin = crate::systeme::filetime(2023, 6, 15, 12, 0);
+        let mut index = super::Index::default();
+        let racine = index.ajouter("Z:", super::DOSSIER_RACINE, true, 0, 0);
+        for (nom, dossier, modif) in [("Photos 2024", true, juin), ("img.jpg", false, mars), ("releve mars 2024.pdf", false, juin), ("note.txt", false, mars), ("vieux.jpg", false, juin)] {
+            index.ajouter(nom, racine, dossier, 1, modif);
+        }
+        let noms = |motif: &str, max: usize| super::chercher_dans(&index, motif, max, &|| false).unwrap().iter().map(|e| e.nom.to_string()).collect::<Vec<_>>();
+        assert_eq!(noms("photos 2024", 100), ["Photos 2024", "img.jpg"]);
+        assert_eq!(noms("mars 2024", 100), ["releve mars 2024.pdf", "img.jpg", "note.txt"]);
+        // Liste courte : les noms ne sont pas évincés par les filtres
+        assert_eq!(noms("mars 2024", 1), ["releve mars 2024.pdf"]);
+    }
+
     /// Mesure N-04 (lancer avec `--ignored --nocapture`) : coût de la lecture de contenu au plafond de 4 000 fichiers
     #[test]
     #[ignore]
@@ -1205,6 +1400,63 @@ mod tests {
     }
 
     #[test]
+    fn dans_accepte_les_guillemets() {
+        let r = analyser(r#"dans:"Mes Documents\" rapport"#);
+        assert_eq!(r.dans.as_deref(), Some("mes documents"), "guillemets retirés, espace gardé, barre finale retirée");
+        assert_eq!(r.mots, vec!["rapport"]);
+        assert!(r.incompris.is_empty());
+        let r = analyser(r"dans:C:\Users rapport");
+        assert_eq!(r.dans.as_deref(), Some(r"c:\users"), "sans guillemets : inchangé");
+        assert_eq!(r.mots, vec!["rapport"]);
+        assert_eq!(analyser(r#"dans:"C:\a b"#).dans.as_deref(), Some(r"c:\a b"), "guillemet jamais refermé : reste de la ligne");
+    }
+
+    #[test]
+    fn filtre_incompris_refuse_la_recherche() {
+        for (motif, mauvais) in [("taille>abc", "taille>abc"), ("rapport modif:abc", "modif:abc"), ("modif:", "modif:"), ("size<xyz", "size<xyz")] {
+            assert_eq!(analyser(motif).incompris, vec![mauvais], "{motif}");
+            assert_eq!(chercher_dans(&Index::default(), motif, 10, &|| false).unwrap_err(), format!("FILTRE INCOMPRIS : {mauvais}"));
+        }
+        assert!(analyser("taille>2mo modif:7j recent:3").incompris.is_empty(), "filtres valides : rien d'incompris");
+    }
+
+    #[test]
+    fn annonces_de_limite_et_de_contenu() {
+        assert_eq!(texte_annonces(10, false, 0, false), "");
+        assert_eq!(texte_annonces(MAX_RESULTATS, false, 3, true), " · 5000 PREMIERS RÉSULTATS", "sans contenu: le bilan du contenu n'est pas annoncé");
+        let t = texte_annonces(2, true, 3, true);
+        assert!(t.contains("3 FICHIERS EN LIGNE SEULEMENT NON LUS") && t.contains("LIMITE ATTEINTE"), "{t}");
+    }
+
+    #[test]
+    fn contenu_saute_les_fichiers_hors_ligne() {
+        use windows::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_FLAGS_AND_ATTRIBUTES};
+        let dossier = std::env::temp_dir().join(format!("sf_qfs6a_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dossier);
+        std::fs::create_dir_all(&dossier).unwrap();
+        std::fs::write(dossier.join("local.txt"), "aiguille").unwrap();
+        std::fs::write(dossier.join("nuage.txt"), "aiguille").unwrap();
+        // Attribut OFFLINE (le même test que RECALL_ON_*) : seul réglable sur un fichier ordinaire
+        let fil: Vec<u16> = dossier.join("nuage.txt").to_string_lossy().encode_utf16().chain([0]).collect();
+        unsafe { SetFileAttributesW(windows::core::PCWSTR(fil.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(0x0000_1000)).unwrap() };
+        let mut i = Index::default();
+        let racine = i.ajouter(&dossier.to_string_lossy(), DOSSIER_RACINE, true, 0, 0);
+        i.ajouter("local.txt", racine, false, 8, 0);
+        i.ajouter("nuage.txt", racine, false, 8, 0);
+        let trouves = chercher_dans(&i, "contenu:aiguille", 10, &|| false).unwrap();
+        let noms: Vec<&str> = trouves.iter().map(|e| e.nom.as_str()).collect();
+        assert_eq!(noms, vec!["local.txt"], "le fichier hors ligne n'est pas lu");
+        assert!(annonces_recherche(trouves.len(), true).contains("1 FICHIERS EN LIGNE SEULEMENT NON LUS"));
+        // Hors `contenu:` le résultat porte l'état cloud (garde de l'aperçu, de la signature, des vignettes)
+        let tous = chercher_dans(&i, "txt", 10, &|| false).unwrap();
+        let etat = |n: &str| tous.iter().find(|e| e.nom == n).unwrap().nuage;
+        assert_eq!(etat("nuage.txt"), crate::dossier::Nuage::EnLigne);
+        assert_eq!(etat("local.txt"), crate::dossier::Nuage::Aucun);
+        let _ = unsafe { SetFileAttributesW(windows::core::PCWSTR(fil.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(0x80)) };
+        let _ = std::fs::remove_dir_all(&dossier);
+    }
+
+    #[test]
     fn index_memoire() {
         let mut i = Index::default();
         let c = i.ajouter("C:", DOSSIER_RACINE, true, 0, 0);
@@ -1212,6 +1464,26 @@ mod tests {
         let f = i.ajouter("note.txt", u, false, 12, 0);
         assert_eq!(i.chemin(f), r"C:\Users\note.txt");
         assert_eq!(i.chemin(c), r"C:\");
+    }
+
+    /// QFN2-b : extension à point interne, dossier + ext refusé, UTF-16 et casse Unicode dans `contenu:`
+    #[test]
+    fn extensions_composees_utf16_et_casse_unicode() {
+        assert!(a_extension("sauvegarde.TAR.GZ", "tar.gz") && a_extension("a.tar.gz", "gz") && a_extension("rapport.pdf", "PDF"));
+        assert!(!a_extension("a.gz", "tar.gz") && !a_extension(".gitignore", "gitignore") && !a_extension("pdf", "pdf") && !a_extension("apdf", "pdf"));
+        let r = analyser("ext:tar.gz");
+        assert_eq!(r.extensions, vec!["TAR.GZ".to_string()]);
+        assert!(r.accepte("copie.tar.gz", false, 1, 0, 0) && !r.accepte("copie.gz", false, 1, 0, 0));
+        assert_eq!(analyser("dossier: ext:pdf").incompris.len(), 1, "un dossier n'a pas d'extension");
+        assert!(analyser("fichier: ext:pdf").incompris.is_empty());
+        let mut u16le = vec![0xFF, 0xFE];
+        u16le.extend("Facture TOTALE été".encode_utf16().flat_map(|c| c.to_le_bytes()));
+        assert!(octets_contiennent(&u16le, "totale") && octets_contiennent(&u16le, "ÉTÉ"), "UTF-16 petit-boutiste, casse Unicode");
+        let mut u16be = vec![0xFE, 0xFF];
+        u16be.extend("Bonjour".encode_utf16().flat_map(|c| c.to_be_bytes()));
+        assert!(octets_contiennent(&u16be, "BONJOUR"));
+        assert!(octets_contiennent("Été à Paris".as_bytes(), "été") && octets_contiennent("été".as_bytes(), "É"));
+        assert!(!octets_contiennent(&[0u8; 100], "a") && !octets_contiennent(b"abc", ""), "binaire et texte vide : rien");
     }
 
     #[test]

@@ -77,8 +77,8 @@ pub struct Plan {
     pub alpha_halo: f32,
     pub rayon_lueur: f32,
     pub alpha_lueur: f32,
-    /// Soulèvement vertical du fond au survol (DIP, 0 par défaut) : `zone` reste la zone au repos, qui identifie le reflet d'une
-    /// image à l'autre ; seul le dessin applique le décalage (`decale`)
+    /// Soulèvement vertical du fond au survol (DIP, 0 par défaut) : `zone` reste la zone au repos ; le reflet d'une image à
+    /// l'autre est identifié par la cible logique quand elle existe (`meme_reflet`), sinon par `zone` ; seul le dessin applique le décalage (`decale`)
     pub decalage: f32,
     /// Élément éclairé, quand son dessin peut peindre lui-même le reflet entre son fond et son texte (`reflet_sous`) ; `None` :
     /// le reflet est peint par-dessus l'image entière, en dernière passe

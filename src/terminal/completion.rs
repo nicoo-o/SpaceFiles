@@ -13,6 +13,7 @@
 //! Ce que ça ne fait pas (bilan complet dans `docs/PLAN-ACTION-ESPACE-TERMINAL.md`) : variables (`$env:`, `%VAR%`), paramètres
 //! des cmdlets, `~`, curseur au milieu de la ligne, options d'un programme absent de `BASE`.
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -47,7 +48,7 @@ pub struct Candidat {
     /// Ce qui s'affiche dans le menu (le dernier maillon d'un chemin)
     pub nom: String,
     pub genre: Genre,
-    pub description: &'static str,
+    pub description: Cow<'static, str>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -208,10 +209,10 @@ fn chemins(prefixe: &str, dossier: &str, filtre: Filtre) -> Vec<Candidat> {
             continue;
         }
         let (affiche, genre) = if est_dossier { (format!("{nom}{separateur}"), Genre::Dossier) } else { (nom, Genre::Fichier) };
-        trouves.push(Candidat { brut: format!("{dir_tape}{affiche}"), nom: affiche, genre, description: "" });
+        trouves.push(Candidat { brut: format!("{dir_tape}{affiche}"), nom: affiche, genre, description: "".into() });
     }
     // Dossiers d'abord : on se déplace plus qu'on n'ouvre
-    trouves.sort_by_key(|c| (c.genre != Genre::Dossier, c.nom.to_lowercase()));
+    crate::tri::trier_par_cle(&mut trouves, |c| (c.genre != Genre::Dossier, c.nom.to_lowercase()));
     trouves.truncate(MAX_CANDIDATS);
     trouves
 }
@@ -616,7 +617,7 @@ fn lire_path(path: &std::ffi::OsStr) -> Vec<String> {
             }
         }
     }
-    noms.sort_by_key(|n| n.to_lowercase());
+    crate::tri::trier_par_cle(&mut noms, |n| n.to_lowercase());
     noms.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     noms
 }
@@ -627,7 +628,7 @@ fn commandes(prefixe: &str, programmes: &[String]) -> Vec<Candidat> {
     let mut vus: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut ajouter = |nom: &str, description: &'static str| {
         if nom.to_lowercase().starts_with(&min) && vus.insert(nom.to_lowercase()) {
-            trouves.push(Candidat { brut: nom.to_string(), nom: nom.to_string(), genre: Genre::Commande, description });
+            trouves.push(Candidat { brut: nom.to_string(), nom: nom.to_string(), genre: Genre::Commande, description: description.into() });
         }
     };
     for (nom, d) in INTEGREES {
@@ -641,7 +642,7 @@ fn commandes(prefixe: &str, programmes: &[String]) -> Vec<Candidat> {
     for nom in programmes {
         ajouter(nom, "");
     }
-    trouves.sort_by_key(|c| c.nom.to_lowercase());
+    crate::tri::trier_par_cle(&mut trouves, |c| c.nom.to_lowercase());
     trouves.truncate(MAX_CANDIDATS);
     trouves
 }
@@ -655,7 +656,10 @@ fn entrees_du_programme(p: &Programme, prefixe: &str, options: bool) -> Vec<Cand
             brut: (*nom).to_string(),
             nom: (*nom).to_string(),
             genre: if options { Genre::Option } else { Genre::SousCommande },
-            description: d,
+            description: match portee(p.noms[0], nom, est_admin()) {
+                Some(etiquette) => Cow::Owned(format!("{d} · {etiquette}")),
+                None => (*d).into(),
+            },
         })
         .collect()
 }
@@ -673,6 +677,10 @@ pub fn completer_avec(avant: &str, dossier: &str, programmes: &[String]) -> Prop
     let (prefixe, guillemet) = sans_guillemets(&j.brut);
     let chemin = guillemet || prefixe.contains(['\\', '/']);
     let filtre = if COMMANDES_DOSSIER.contains(&j.commande.as_str()) { Filtre::Dossiers } else { Filtre::Tout };
+    if !guillemet && prefixe.starts_with('%') && !prefixe[1..].contains('%') {
+        let candidats = variables_cmd(&prefixe[1..]);
+        return Proposition { debut: j.debut, prefixe, guillemet, chemins: false, candidats };
+    }
     let mut chemins_utilises = false;
     let candidats = if j.rang == 0 {
         if chemin {
@@ -705,6 +713,219 @@ pub fn completer_avec(avant: &str, dossier: &str, programmes: &[String]) -> Prop
         }
     };
     Proposition { debut: j.debut, prefixe, guillemet, chemins: chemins_utilises, candidats }
+}
+
+// ───────────────────────── T8 : ce que la table sait dire ─────────────────────────
+
+/// Ce que la table maison sait d'une commande (T8)
+pub struct FicheCommande {
+    /// Le nom tel que la table l'écrit
+    pub nom: String,
+    pub description: String,
+    /// Vrai pour un programme de `BASE` (sous-commandes et options connues) ; faux pour une commande intégrée seule
+    pub programme: bool,
+    /// Nombre de sous-commandes (sans les options) connues
+    pub sous_commandes: usize,
+}
+
+/// La table maison pour `commande` (casse, guillemets, dossier et extension ignorés) ; `None` si elle ne la connaît pas
+pub fn fiche_commande(commande: &str) -> Option<FicheCommande> {
+    if let Some(p) = programme(commande) {
+        return Some(FicheCommande {
+            nom: p.noms[0].to_string(),
+            description: p.description.to_string(),
+            programme: true,
+            sous_commandes: p.entrees.iter().filter(|(n, _)| !n.starts_with('-')).count(),
+        });
+    }
+    let nom = commande.trim_matches('"');
+    INTEGREES
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(nom))
+        .map(|(n, d)| FicheCommande { nom: (*n).to_string(), description: (*d).to_string(), programme: false, sous_commandes: 0 })
+}
+
+/// La description d'une sous-commande ou d'une option de `commande`, avec l'étiquette de portée si elle en a une
+pub fn description_entree(commande: &str, entree: &str) -> Option<String> {
+    let p = programme(commande)?;
+    let (nom, d) = p.entrees.iter().find(|(n, _)| n.eq_ignore_ascii_case(entree))?;
+    Some(match portee(p.noms[0], nom, est_admin()) {
+        Some(e) => format!("{d} · {e}"),
+        None => (*d).to_string(),
+    })
+}
+
+/// Le mot sur lequel porte une explication : la commande de la ligne, et le mot sous le curseur (en entier, y compris ce qui
+/// suit le curseur) avec son rang dans la commande ; `None` quand le curseur suit un espace ou la ligne est vide
+pub struct MotExplique {
+    pub commande: String,
+    pub mot: Option<(usize, String)>,
+}
+
+pub fn mot_sous_curseur(ligne: &str, curseur: usize) -> MotExplique {
+    let avant: String = ligne.chars().take(curseur).collect();
+    let j = dernier_jeton(&avant);
+    if j.brut.is_empty() {
+        return MotExplique { commande: j.commande, mot: None };
+    }
+    let suite: String = ligne.chars().skip(curseur).take_while(|c| !c.is_whitespace() && !matches!(c, '|' | ';' | '&')).collect();
+    let mot = format!("{}{}", j.brut, suite);
+    let commande = if j.rang == 0 { mot.to_lowercase() } else { j.commande };
+    MotExplique { commande, mot: Some((j.rang, mot)) }
+}
+
+/// D-T3 : l'étiquette de portée d'une commande connue. Information seulement : rien n'est bloqué ni confirmé.
+/// `admin` : le terminal tourne élevé, l'effet touche alors tout le système (étiquette renforcée).
+fn portee(programme: &str, entree: &str, admin: bool) -> Option<&'static str> {
+    match (programme, entree) {
+        ("winget", "install" | "upgrade" | "uninstall") => {
+            Some(if admin { "ADMIN : installe pour tout le PC" } else { "installe pour tout le PC" })
+        }
+        ("git", "clone") | ("npm", "install") | ("pip", "install") => {
+            Some(if admin { "ADMIN : agit dans ce dossier" } else { "agit dans ce dossier" })
+        }
+        _ => None,
+    }
+}
+
+/// Le terminal tourne-t-il avec des droits d'administrateur ? Lu une fois (le jeton ne change pas en cours de vie du processus).
+pub fn est_admin() -> bool {
+    use std::sync::OnceLock;
+    static ADMIN: OnceLock<bool> = OnceLock::new();
+    *ADMIN.get_or_init(|| {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        // SAFETY: le jeton ouvert est fermé avant de sortir ; le tampon est un TOKEN_ELEVATION de la taille annoncée.
+        unsafe {
+            let mut jeton = HANDLE::default();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut jeton).is_err() {
+                return false;
+            }
+            let mut e = TOKEN_ELEVATION::default();
+            let mut n = 0u32;
+            let ok = GetTokenInformation(jeton, TokenElevation, Some(&mut e as *mut _ as *mut _), std::mem::size_of::<TOKEN_ELEVATION>() as u32, &mut n).is_ok();
+            let _ = CloseHandle(jeton);
+            ok && e.TokenIsElevated != 0
+        }
+    })
+}
+
+/// Les variables d'environnement qui commencent par `debut`, écrites à la façon de cmd (`%NOM%`) ; la valeur courante en description
+fn variables_cmd(debut: &str) -> Vec<Candidat> {
+    let min = debut.to_lowercase();
+    let mut v: Vec<Candidat> = std::env::vars()
+        .filter(|(nom, _)| nom.to_lowercase().starts_with(&min) && !nom.starts_with('='))
+        .map(|(nom, valeur)| Candidat {
+            brut: format!("%{nom}%"),
+            nom: format!("%{nom}%"),
+            genre: Genre::Option,
+            description: Cow::Owned(format!("= {}", abreger(&valeur, 80))),
+        })
+        .collect();
+    crate::tri::trier_par_cle(&mut v, |c| c.nom.to_lowercase());
+    v.truncate(MAX_CANDIDATS);
+    v
+}
+
+/// Une seule ligne, au plus `max` caractères
+fn abreger(texte: &str, max: usize) -> String {
+    texte.chars().filter(|c| !c.is_control()).take(max).collect()
+}
+
+// ───────────────────────── Moteur PowerShell (D-T3) ─────────────────────────
+
+/// Les prefixes `cmd:` / `ps:` de T6 (suivis de blancs) en tête de ligne : le nombre de caractères à retirer avant de parler à PowerShell
+fn longueur_prefixe_shell(ligne: &str) -> usize {
+    let t = ligne.trim_start();
+    let debut = ligne.chars().count() - t.chars().count();
+    for p in ["cmd:", "ps:"] {
+        if t.len() >= p.len() && t[..p.len()].eq_ignore_ascii_case(p) {
+            let reste = &t[p.len()..];
+            return debut + p.len() + (reste.chars().count() - reste.trim_start().chars().count());
+        }
+    }
+    0
+}
+
+/// Le rang en caractères d'un décalage en unités UTF-16 (PowerShell compte en UTF-16)
+fn rang_depuis_utf16(texte: &str, unites: usize) -> usize {
+    let mut u = 0;
+    for (i, c) in texte.chars().enumerate() {
+        if u >= unites {
+            return i;
+        }
+        u += c.len_utf16();
+    }
+    texte.chars().count()
+}
+
+fn genre_de_resultat(type_ps: &str) -> Genre {
+    match type_ps {
+        "ProviderContainer" => Genre::Dossier,
+        "ProviderItem" => Genre::Fichier,
+        "Command" | "Keyword" | "Namespace" | "Type" => Genre::Commande,
+        "ParameterName" | "Variable" => Genre::Option,
+        _ => Genre::SousCommande,
+    }
+}
+
+/// Convertit une réponse de PowerShell en proposition. `avant` est la ligne entière envoyée (préfixe `cmd:` compris) : le début
+/// de remplacement est ramené dans cette ligne. `chemins` est faux : PowerShell cite déjà ce qui doit l'être.
+fn proposition_depuis_ps(avant: &str, rep: &crate::terminal::moteur_ps::Reponse) -> Proposition {
+    let decal = longueur_prefixe_shell(avant);
+    let envoyee: String = avant.chars().skip(decal).collect();
+    let debut_ps = rang_depuis_utf16(&envoyee, rep.index);
+    let fin_ps = rang_depuis_utf16(&envoyee, rep.index + rep.longueur);
+    let prefixe: String = envoyee.chars().skip(debut_ps).take(fin_ps - debut_ps).collect();
+    let candidats = rep
+        .elements
+        .iter()
+        .map(|e| Candidat {
+            brut: e.texte.clone(),
+            nom: e.liste.clone(),
+            genre: genre_de_resultat(&e.type_ps),
+            // Une infobulle qui répète le nom n'apprend rien
+            description: if e.info.eq_ignore_ascii_case(&e.liste) { Cow::Borrowed("") } else { Cow::Owned(e.info.clone()) },
+        })
+        .collect();
+    Proposition { debut: decal + debut_ps, prefixe, guillemet: false, chemins: false, candidats }
+}
+
+/// Les candidats pour `avant` : la table maison, complétée par le vrai moteur de PowerShell quand il est chaud (`delai` : attente
+/// maximale sur le fil d'interface). Règles :
+/// - partage réseau (`\`) : maison seule, jamais de lecture distante à la frappe ;
+/// - sous-commandes et options d'un programme de `BASE` (git, cargo, npm…) : maison seule, PowerShell n'y connaît que des fichiers ;
+/// - nom de commande : les candidats maison d'abord (descriptions en français), puis ceux de PowerShell qui manquent ;
+/// - le reste (paramètres, variables, chemins, valeurs) : PowerShell, la maison en secours quand il se tait.
+pub fn completer_complet(avant: &str, dossier: &str, delai: std::time::Duration) -> Proposition {
+    let maison = completer(avant, dossier);
+    if dossier.starts_with("\\\\") || avant.contains("\\\\") {
+        return maison;
+    }
+    let j = dernier_jeton(avant);
+    if j.rang >= 1 && programme(&j.commande).is_some() {
+        return maison;
+    }
+    let decal = longueur_prefixe_shell(avant);
+    let envoyee: String = avant.chars().skip(decal).collect();
+    let Some(rep) = crate::terminal::moteur_ps::demander(&envoyee, dossier, delai) else { return maison };
+    let mut ps = proposition_depuis_ps(avant, &rep);
+    if ps.candidats.is_empty() {
+        return maison;
+    }
+    if j.rang == 0 && !maison.candidats.is_empty() && maison.debut == ps.debut {
+        let mut tous = maison.candidats.clone();
+        for c in ps.candidats {
+            if !tous.iter().any(|m| m.nom.eq_ignore_ascii_case(&c.nom)) {
+                tous.push(c);
+            }
+        }
+        tous.truncate(MAX_CANDIDATS);
+        ps.candidats = tous;
+        ps.chemins = maison.chemins;
+    }
+    ps
 }
 
 #[cfg(test)]

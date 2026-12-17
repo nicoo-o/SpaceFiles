@@ -146,7 +146,19 @@ struct Partage {
 impl Partage {
     fn nouveau(etat: u8, abandon: bool, compte: bool) -> Partage {
         // SAFETY : événement anonyme à réarmement automatique, fermé dans `Drop`
-        let reveil = unsafe { CreateEventW(None, false, false, None) }.map(|h| h.0 as isize).unwrap_or(0);
+        // Création refusée : `reveil` = 0 et la pompe du fil se rabat sur un réveil toutes les 15 ms (voir `pompe`, « Sans
+        // événement ») ; `envoyer` ne signale alors rien. Le repli existait mais passait inaperçu : on l'écrit au journal (S1-22).
+        let reveil = match unsafe { CreateEventW(None, false, false, None) } {
+            Ok(h) => h.0 as isize,
+            Err(e) => {
+                // Une seule fois par lancement : un échec persistant (poignées épuisées) remplirait le journal à chaque aperçu
+                static DEJA_JOURNALISE: AtomicBool = AtomicBool::new(false);
+                if !DEJA_JOURNALISE.swap(true, Ordering::Relaxed) {
+                    crate::journal::ecrire(crate::journal::Niveau::Avert, "hote_apercu", &format!("CreateEventW refusé, réveil du fil par délai de 15 ms : {e}"));
+                }
+                0
+            }
+        };
         Partage { etat: AtomicU8::new(etat), abandon: AtomicBool::new(abandon), masque: AtomicBool::new(false), compte: AtomicBool::new(compte), reveil }
     }
 
@@ -212,7 +224,7 @@ fn expirer(p: &Partage, ordres: &Sender<Ordre>, parent: isize, chemin: &str) {
         if !p.compte.swap(true, Ordering::AcqRel) {
             BLOQUES.fetch_add(1, Ordering::Relaxed);
         }
-        crate::journal::ecrire(crate::journal::Niveau::Avert, "hote_apercu", &format!("délai dépassé ({} s) : {chemin}", DELAI.as_secs()));
+        crate::journal::ecrire(crate::journal::Niveau::Avert, "hote_apercu", &format!("délai dépassé ({} s) : {}", DELAI.as_secs(), crate::journal::nom_seul(chemin)));
         repeindre(parent);
     }
 }
@@ -335,6 +347,10 @@ fn travailler(parent: isize, chemin: &str, clsid: GUID, rect: RECT, p: &Partage,
         // Passer à PRET seulement si personne n'a abandonné entre-temps ; sinon décharger tout de suite (`Unload` détruit la
         // fenêtre posée dans la fenêtre principale)
         if p.abandon.load(Ordering::Acquire) || p.etat.compare_exchange(LANCEMENT, PRET, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            // Même ordre que les autres sorties (S2-05) : couper le lien avec notre cadre avant de décharger
+            if let Ok(site) = g.cast::<IObjectWithSite>() {
+                let _ = site.SetSite(None::<&IUnknown>);
+            }
             let _ = g.Unload();
             drop(g);
             CoUninitialize();
@@ -381,7 +397,9 @@ fn travailler(parent: isize, chemin: &str, clsid: GUID, rect: RECT, p: &Partage,
 
 /// Crée le gestionnaire, l'initialise (par fichier, sinon par flux) et lance l'aperçu. Toute erreur : `None`, journalisée.
 unsafe fn demarrer(parent: isize, chemin: &str, clsid: GUID, rect: RECT, abandon: &AtomicBool) -> Option<IPreviewHandler> {
-    let journaliser = |m: &str| crate::journal::ecrire(crate::journal::Niveau::Avert, "hote_apercu", &format!("{m} ({chemin})"));
+    // Nom de fichier seul : le journal reste sur le disque en clair, le chemin complet (dossiers, nom d'utilisateur) n'a pas à y figurer
+    let nom = crate::journal::nom_seul(chemin);
+    let journaliser = |m: &str| crate::journal::ecrire(crate::journal::Niveau::Avert, "hote_apercu", &format!("{m} ({nom})"));
     let g: IPreviewHandler = match CoCreateInstance(&clsid, None::<&windows::core::IUnknown>, CLSCTX_LOCAL_SERVER) {
         Ok(g) => g,
         Err(e) => {
@@ -413,7 +431,8 @@ unsafe fn demarrer(parent: isize, chemin: &str, clsid: GUID, rect: RECT, abandon
         return None;
     }
     // Cadre : le gestionnaire lui rend les touches qu'il ne garde pas (sans cadre, le clavier resterait chez lui)
-    if let Ok(site) = g.cast::<IObjectWithSite>() {
+    let site = g.cast::<IObjectWithSite>().ok();
+    if let Some(site) = &site {
         let cadre = Box::into_raw(Box::new(Cadre { vtbl: &VTBL_CADRE, refs: AtomicU32::new(1), parent }));
         // SAFETY : `cadre` vient d'être alloué avec un compte de 1 que `from_raw` reprend ; le gestionnaire prend le sien par `SetSite`
         let cadre = IPreviewHandlerFrame::from_raw(cadre as *mut c_void);
@@ -421,12 +440,16 @@ unsafe fn demarrer(parent: isize, chemin: &str, clsid: GUID, rect: RECT, abandon
     }
     if let Err(e) = g.SetWindow(HWND(parent as *mut _), &rect).and_then(|_| g.DoPreview()) {
         journaliser(&format!("aperçu : {e}"));
+        // Rompre le cycle gestionnaire <-> cadre avant de décharger : sans `SetSite(None)` le gestionnaire garde le cadre (S2-05)
+        if let Some(site) = &site {
+            let _ = site.SetSite(None::<&IUnknown>);
+        }
         let _ = g.Unload();
         return None;
     }
     // Certains gestionnaires (Word) prennent la taille du parent à `DoPreview` : on impose le rectangle une fois l'aperçu posé
     let _ = g.SetRect(&rect);
-    crate::journal::ecrire(crate::journal::Niveau::Info, "hote_apercu", &format!("posé en [{},{},{},{}] ({chemin})", rect.left, rect.top, rect.right, rect.bottom));
+    crate::journal::ecrire(crate::journal::Niveau::Info, "hote_apercu", &format!("posé en [{},{},{},{}]", rect.left, rect.top, rect.right, rect.bottom));
     Some(g)
 }
 
@@ -523,7 +546,7 @@ fn garder(p: &Partage, ordres: &Sender<Ordre>, parent: isize, chemin: &str) {
         }
         if fige(&mut echecs, repond) {
             let tue = pid_fige != 0 && terminer_prevhost(pid_fige);
-            crate::journal::ecrire(crate::journal::Niveau::Avert, "hote_apercu", &format!("gestionnaire figé : prevhost {} ({chemin})", if tue { "terminé" } else { "non terminé" }));
+            crate::journal::ecrire(crate::journal::Niveau::Avert, "hote_apercu", &format!("gestionnaire figé : prevhost {} ({})", if tue { "terminé" } else { "non terminé" }, crate::journal::nom_seul(chemin)));
             if p.etat.swap(ECHEC, Ordering::AcqRel) != ECHEC {
                 p.abandon.store(true, Ordering::Release);
                 p.envoyer(ordres, Ordre::Fermer);

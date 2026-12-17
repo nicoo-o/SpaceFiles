@@ -2,7 +2,7 @@
 // `docs/ecosystem/protocol.md`.
 //   trame.rs       enveloppe d'une ligne (lecture, réponses), bornes 4 096 octets / 32 Ko
 //   json.rs        JSON minimal lu à la main
-//   serveur.rs     tube nommé multi-instances du résident (`Eco.spacefiles.<utilisateur>`)
+//   serveur.rs     tube nommé multi-instances du résident (`Eco.spacefiles.<SID>` et, en transition, `Eco.spacefiles.<utilisateur>`)
 //   ouvrir.rs      `explorer.open` : validation du chemin, limite de débit, ouverture d'une fenêtre
 //   reutiliser.rs  `reuse` : trouver une fenêtre SpaceFiles ouverte, lui envoyer le chemin (WM_COPYDATA), relire la charge
 //   client.rs      appeler / émettre vers une autre application (borné à 300 ms, serveur vérifié)
@@ -19,13 +19,15 @@ use windows::Win32::Foundation::HWND;
 use crate::journal::Niveau;
 
 pub mod client;
+pub mod disque;
 pub mod json;
 mod manifeste;
-mod ouvrir;
+pub(crate) mod ouvrir;
 pub mod partage;
 pub mod progression;
 pub mod reutiliser;
 pub mod serveur;
+pub mod terminal;
 pub mod trame;
 
 /// Identifiant de l'application : nom du tube et du manifeste
@@ -60,6 +62,60 @@ pub fn nom_court(app: &str, utilisateur: &str, essai: Option<&str>) -> String {
 /// `\\.\pipe\Eco.<app>.<utilisateur>`
 pub fn nom_tube(app: &str, utilisateur: &str, essai: Option<&str>) -> String {
     format!(r"\\.\pipe\{}", nom_court(app, utilisateur, essai))
+}
+
+/// `Eco.<app>.<SID>` (QA1-04) : le SID de l'utilisateur, sans identifiant de session. Le SID ne contient que `S`, des chiffres
+/// et `-` : l'assainissement ne le change pas, il garde seulement le nom d'un tube sûr si l'appelant se trompe.
+pub fn nom_court_sid(app: &str, sid: &str) -> String {
+    format!("Eco.{app}.{}", assainir(sid))
+}
+
+/// `\\.\pipe\Eco.<app>.<SID>`
+pub fn nom_tube_sid(app: &str, sid: &str) -> String {
+    format!(r"\\.\pipe\{}", nom_court_sid(app, sid))
+}
+
+/// Les noms de tube que le résident écoute, le nouveau (SID) d'abord. En mode essai (`SPACEFILES_PIPE`) : le seul nom d'essai,
+/// jamais le SID (un résident d'essai ne doit pas prendre le vrai nom). Sans SID lisible : l'ancien nom seul.
+pub fn noms_tubes_serveur(app: &str, utilisateur: &str, essai: Option<&str>, sid: Option<&str>) -> Vec<String> {
+    let ancien = nom_tube(app, utilisateur, essai);
+    match sid.filter(|_| essai.is_none_or(str::is_empty)) {
+        Some(s) => vec![nom_tube_sid(app, s), ancien],
+        None => vec![ancien],
+    }
+}
+
+/// SID de l'utilisateur du processus, en texte (`S-1-5-21-…`). Lu une fois ; None si le jeton est illisible.
+pub fn sid_utilisateur() -> Option<String> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    static SID: OnceLock<Option<String>> = OnceLock::new();
+    SID.get_or_init(|| {
+        // SAFETY : tampon aligné sur 8 octets et de la taille demandée par GetTokenInformation ; le handle du jeton est
+        // fermé avant de sortir ; la chaîne du SID (allouée par ConvertSidToStringSidW) est copiée puis libérée par LocalFree.
+        unsafe {
+            let mut jeton = HANDLE::default();
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut jeton).ok()?;
+            let mut taille = 0u32;
+            let _ = GetTokenInformation(jeton, TokenUser, None, 0, &mut taille);
+            let mut tampon = vec![0u64; (taille as usize).div_ceil(8).max(1)];
+            let ok = GetTokenInformation(jeton, TokenUser, Some(tampon.as_mut_ptr() as *mut _), (tampon.len() * 8) as u32, &mut taille).is_ok();
+            let _ = CloseHandle(jeton);
+            if !ok {
+                return None;
+            }
+            let utilisateur = &*(tampon.as_ptr() as *const TOKEN_USER);
+            let mut texte = PWSTR::null();
+            ConvertSidToStringSidW(utilisateur.User.Sid, &mut texte).ok()?;
+            let sid = texte.to_string().ok();
+            let _ = LocalFree(HLOCAL(texte.0 as *mut _));
+            sid
+        }
+    })
+    .clone()
 }
 
 /// Variable d'essai `SPACEFILES_PIPE` (absente en usage normal)
@@ -175,7 +231,7 @@ pub fn demarrer(fenetre: HWND) {
     crate::service_recherche::initialiser(fenetre);
     ouvrir::initialiser();
     partage::charger_au_demarrage();
-    let config = serveur::Config { nom_tube: nom_tube(APP, &utilisateur(), essai().as_deref()), instances: serveur::INSTANCES, inactivite: serveur::delai_inactivite(), trace: trace_serveur };
+    let config = serveur::Config { noms_tubes: noms_tubes_serveur(APP, &utilisateur(), essai().as_deref(), sid_utilisateur().as_deref()), instances: serveur::INSTANCES, inactivite: serveur::delai_inactivite(), trace: trace_serveur };
     let Some(s) = serveur::Serveur::demarrer(config, Box::new(repondre)) else { return };
     *SERVEUR.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
     manifeste::ecrire_au_demarrage();
@@ -224,6 +280,27 @@ mod tests {
         assert_eq!(nom_tube("spacefiles", "", None), r"\\.\pipe\Eco.spacefiles.utilisateur");
         // Le tube de SpaceNotch suit la même règle (progress)
         assert_eq!(nom_court("spacenotch", "utilisateur", Some("t1")), "Eco.spacenotch.t1");
+    }
+
+    #[test]
+    fn noms_du_tube_avec_sid() {
+        let sid = "S-1-5-21-1-2-3-1001";
+        assert_eq!(nom_tube_sid("spacefiles", sid), r"\\.\pipe\Eco.spacefiles.S-1-5-21-1-2-3-1001");
+        assert_eq!(nom_court_sid("spacenotch", sid), "Eco.spacenotch.S-1-5-21-1-2-3-1001");
+        // Usage normal : le nouveau nom d'abord, puis l'ancien (transition)
+        assert_eq!(noms_tubes_serveur("spacefiles", "utilisateur", None, Some(sid)), vec![r"\\.\pipe\Eco.spacefiles.S-1-5-21-1-2-3-1001".to_string(), r"\\.\pipe\Eco.spacefiles.utilisateur".to_string()]);
+        assert_eq!(noms_tubes_serveur("spacefiles", "utilisateur", Some(""), Some(sid)).len(), 2, "un essai vide n'est pas un essai");
+        // Mode essai : le seul nom d'essai
+        assert_eq!(noms_tubes_serveur("spacefiles", "utilisateur", Some("e1"), Some(sid)), vec![r"\\.\pipe\Eco.spacefiles.e1".to_string()]);
+        // Jeton illisible : l'ancien nom seul
+        assert_eq!(noms_tubes_serveur("spacefiles", "utilisateur", None, None), vec![r"\\.\pipe\Eco.spacefiles.utilisateur".to_string()]);
+    }
+
+    #[test]
+    fn sid_du_processus_lisible() {
+        let sid = some(sid_utilisateur(), "sid");
+        assert!(sid.starts_with("S-1-") && sid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'), "{sid}");
+        assert_eq!(assainir(&sid), sid, "le SID passe tel quel dans un nom de tube");
     }
 
     #[test]

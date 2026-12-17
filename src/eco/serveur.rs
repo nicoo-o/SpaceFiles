@@ -15,13 +15,12 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::*;
-use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
-use windows::Win32::Security::{GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER};
+use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
 use windows::Win32::System::Pipes::*;
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::System::IO::CancelIoEx;
 
 use super::trame::{analyser_trame, ligne_trop_longue, reponse_erreur, Appel, Erreur, MAX_OUVRIR};
@@ -65,8 +64,9 @@ impl Connexion<'_> {
 pub type Gestionnaire = dyn Fn(&str, &Appel, &Connexion) -> Option<String> + Send + Sync;
 
 pub struct Config {
-    /// `\\.\pipe\Eco.<app>.<utilisateur>`
-    pub nom_tube: String,
+    /// Les noms écoutés (`\\.\pipe\Eco.<app>.<SID>`, puis pendant la transition `Eco.<app>.<utilisateur>`), au moins un.
+    /// `instances` instances par nom ; un nom déjà pris par un autre processus est laissé, les autres servent.
+    pub noms_tubes: Vec<String>,
     pub instances: usize,
     pub inactivite: Duration,
     /// États seulement (jamais le contenu d'un appel) : en test, rien n'est écrit dans le vrai journal
@@ -103,27 +103,8 @@ fn wide(s: &str) -> Vec<u16> {
 /// restreint (`0x12019b`, sans FILE_CREATE_PIPE_INSTANCE) a été essayé et abandonné : il interdit aussi au résident de
 /// créer ses instances 2 à 4 (la DACL du tube existant s'applique à lui), seule la première instance se crée.
 fn sddl_utilisateur() -> Option<String> {
-    // SAFETY : tampon de la taille demandée par GetTokenInformation ; le handle du jeton est fermé avant de sortir ;
-    // la chaîne du SID est copiée puis libérée avec LocalFree (elle est allouée par ConvertSidToStringSidW).
-    unsafe {
-        let mut jeton = HANDLE::default();
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut jeton).ok()?;
-        let mut taille = 0u32;
-        let _ = GetTokenInformation(jeton, TokenUser, None, 0, &mut taille);
-        // Alignement 8 : TOKEN_USER contient des pointeurs
-        let mut tampon = vec![0u64; (taille as usize).div_ceil(8).max(1)];
-        let ok = GetTokenInformation(jeton, TokenUser, Some(tampon.as_mut_ptr() as *mut _), (tampon.len() * 8) as u32, &mut taille).is_ok();
-        let _ = CloseHandle(jeton);
-        if !ok {
-            return None;
-        }
-        let utilisateur = &*(tampon.as_ptr() as *const TOKEN_USER);
-        let mut texte = PWSTR::null();
-        ConvertSidToStringSidW(utilisateur.User.Sid, &mut texte).ok()?;
-        let sid = texte.to_string().ok();
-        let _ = LocalFree(HLOCAL(texte.0 as *mut _));
-        sid.map(|s| format!("D:P(A;;GA;;;{s})S:(ML;;NWNR;;;ME)"))
-    }
+    // Le SID vient de `eco::sid_utilisateur` (le même texte nomme le tube : QA1-04)
+    super::sid_utilisateur().map(|s| format!("D:P(A;;GA;;;{s})S:(ML;;NWNR;;;ME)"))
 }
 
 /// Crée une instance du tube. `premiere` : `FILE_FLAG_FIRST_PIPE_INSTANCE`, donc si un autre processus tient déjà ce nom
@@ -227,6 +208,8 @@ impl Etat {
     fn servir_lignes(&self, h: HANDLE, veille: &Veille) {
         let mut tampon: Vec<u8> = Vec::new();
         let mut bloc = [0u8; 4096];
+        // Une seule ligne de journal par connexion pour les `kind` inconnus (le Hub lit le journal : pas de bavardage)
+        let mut genre_inconnu_signale = false;
         loop {
             if self.arret.load(Ordering::SeqCst) {
                 return;
@@ -259,6 +242,14 @@ impl Etat {
                         let r = (self.gestionnaire)(&id, &a, &c);
                         veille.occupe.store(false, Ordering::SeqCst);
                         r
+                    }
+                    // QA1-02 : un genre inconnu est ignoré, sans réponse ; la connexion reste utilisable. AVERT, jamais ERREUR.
+                    Err(Erreur::KindInconnu) => {
+                        if !genre_inconnu_signale {
+                            genre_inconnu_signale = true;
+                            self.trace(Niveau::Avert, "trame de genre inconnu ignoree (aucune reponse)");
+                        }
+                        None
                     }
                     Err(e) => Some(reponse_erreur(&id, &e)),
                 };
@@ -350,22 +341,35 @@ impl Serveur {
             (config.trace)(Niveau::Erreur, "jeton illisible : service non demarre");
             return None;
         };
-        let nom = wide(&config.nom_tube);
         let sddl = wide(&sddl);
         let n = config.instances.clamp(1, 16);
-        let Some(premiere) = creer_instance(&nom, &sddl, true, n as u32) else {
-            (config.trace)(Niveau::Erreur, "creation du tube refusee (nom deja pris ?) : service non demarre");
-            return None;
-        };
-        let mut handles = vec![premiere];
-        for _ in 1..n {
-            match creer_instance(&nom, &sddl, false, n as u32) {
-                Some(h) => handles.push(h),
-                None => {
-                    (config.trace)(Niveau::Avert, "instance supplementaire du tube refusee");
-                    break;
+        let mut handles: Vec<HANDLE> = Vec::new();
+        let mut noms_pris = 0usize;
+        for nom_texte in &config.noms_tubes {
+            let nom = wide(nom_texte);
+            // Une première instance par nom : si un autre processus tient déjà ce nom, on le laisse et l'autre nom reste utilisable
+            let Some(premiere) = creer_instance(&nom, &sddl, true, n as u32) else {
+                noms_pris += 1;
+                continue;
+            };
+            handles.push(premiere);
+            for _ in 1..n {
+                match creer_instance(&nom, &sddl, false, n as u32) {
+                    Some(h) => handles.push(h),
+                    None => {
+                        (config.trace)(Niveau::Avert, "instance supplementaire du tube refusee");
+                        break;
+                    }
                 }
             }
+        }
+        if handles.is_empty() {
+            (config.trace)(Niveau::Erreur, "creation du tube refusee (nom deja pris ?) : service non demarre");
+            return None;
+        }
+        if noms_pris > 0 {
+            // Jamais le nom ni le SID dans le journal : une seule ligne, quel que soit le nombre de noms pris
+            (config.trace)(Niveau::Avert, &format!("{noms_pris} nom(s) de tube deja pris par un autre processus : laisse(s), les autres servent"));
         }
         let etat = Arc::new(Etat { arret: AtomicBool::new(false), tubes: Mutex::new(handles.iter().map(|h| h.0 as isize).collect()), config, gestionnaire });
         let mut fils = Vec::new();
@@ -400,7 +404,7 @@ impl Serveur {
         if fils.is_empty() {
             return None;
         }
-        etat.trace(Niveau::Info, &format!("service demarre : {} instances (nom du tube d'apres USERNAME, qui peut differer du SID)", fils.len()));
+        etat.trace(Niveau::Info, &format!("service demarre : {} instances sur {} nom(s) de tube", fils.len(), etat.config.noms_tubes.len() - noms_pris));
         Some(Serveur { etat, fils })
     }
 
@@ -460,7 +464,7 @@ mod tests {
     }
 
     fn demarrer(nom: &str, inactivite_ms: u64) -> Serveur {
-        let config = Config { nom_tube: nom.to_string(), instances: INSTANCES, inactivite: Duration::from_millis(inactivite_ms), trace: sans_trace };
+        let config = Config { noms_tubes: vec![nom.to_string()], instances: INSTANCES, inactivite: Duration::from_millis(inactivite_ms), trace: sans_trace };
         let g: Box<Gestionnaire> = Box::new(|id, appel, _| {
             Some(match appel {
                 Appel::Hello => reponse_hello(id),
@@ -557,7 +561,7 @@ mod tests {
         let _serie = SERIE.lock().unwrap_or_else(|e| e.into_inner());
         NOTES.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let nom = nom_unique("lent");
-        let config = Config { nom_tube: nom.clone(), instances: INSTANCES, inactivite: Duration::from_millis(400), trace: noter };
+        let config = Config { noms_tubes: vec![nom.clone()], instances: INSTANCES, inactivite: Duration::from_millis(400), trace: noter };
         let g: Box<Gestionnaire> = Box::new(|id, appel, _| {
             if matches!(appel, Appel::Recherche { .. }) {
                 std::thread::sleep(Duration::from_millis(1_300));
@@ -615,13 +619,109 @@ mod tests {
         assert!(s.arreter());
     }
 
+    /// QA1-02 : un `kind` inconnu n'a aucune réponse, la connexion reste utilisable, une seule ligne AVERT par connexion
+    /// (et jamais ERREUR) ; `event` garde sa réponse `invalide`
+    #[test]
+    fn kind_inconnu_ignore_sans_reponse() {
+        let _serie = SERIE.lock().unwrap_or_else(|e| e.into_inner());
+        NOTES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let nom = nom_unique("kind");
+        let config = Config { noms_tubes: vec![nom.clone()], instances: INSTANCES, inactivite: Duration::from_millis(5_000), trace: noter_niveau };
+        let g: Box<Gestionnaire> = Box::new(|id, _, _| Some(reponse_hello(id)));
+        let s = crate::eco::some(Serveur::demarrer(config, g), "serveur de test");
+        let mut c = Client::connecter(&nom);
+        let inconnu = |id: &str| format!("{{\"v\":1,\"id\":\"{id}\",\"kind\":\"futur\",\"name\":\"hello\"}}");
+        // Rien n'est écrit pour les deux trames de genre inconnu : la première réponse lue est celle du hello qui suit
+        crate::eco::ok(c.0.get_mut().write_all(format!("{}\n{}\n", inconnu("k1"), inconnu("k2")).as_bytes()), "ecriture");
+        let r = c.appeler(HELLO);
+        assert!(r.contains("\"id\":\"h\"") && r.contains("\"app\":\"spacefiles\""), "une reponse est venue pour un kind inconnu : {r}");
+        let e = c.appeler("{\"id\":\"e\",\"kind\":\"event\",\"name\":\"hello\"}");
+        assert!(e.contains("\"code\":\"invalide\"") && e.contains("\"id\":\"e\""), "{e}");
+        assert!(c.appeler(HELLO).contains("\"id\":\"h\""), "connexion devenue inutilisable");
+        drop(c);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(s.arreter());
+        let notes = NOTES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let genres: Vec<_> = notes.iter().filter(|n| n.contains("genre inconnu")).collect();
+        assert_eq!(genres.len(), 1, "une seule ligne par connexion : {notes:?}");
+        assert!(genres[0].starts_with("AVERT "), "niveau AVERT attendu : {genres:?}");
+        assert!(!notes.iter().any(|n| n.starts_with("ERREUR ")), "jamais ERREUR : {notes:?}");
+    }
+
+    fn noter_niveau(niveau: Niveau, message: &str) {
+        let n = match niveau {
+            Niveau::Avert => "AVERT",
+            Niveau::Erreur => "ERREUR",
+            _ => "INFO",
+        };
+        NOTES.lock().unwrap_or_else(|e| e.into_inner()).push(format!("{n} {message}"));
+    }
+
     #[test]
     fn un_second_serveur_ne_prend_pas_le_nom() {
         let nom = nom_unique("e");
         let s = demarrer(&nom, 5_000);
-        let config = Config { nom_tube: nom.clone(), instances: INSTANCES, inactivite: Duration::from_secs(5), trace: sans_trace };
+        let config = Config { noms_tubes: vec![nom.clone()], instances: INSTANCES, inactivite: Duration::from_secs(5), trace: sans_trace };
         assert!(Serveur::demarrer(config, Box::new(|_, _, _| None)).is_none());
         assert!(s.arreter());
+    }
+
+    fn demarrer_deux(nouveau: &str, ancien: &str, trace: fn(Niveau, &str)) -> Option<Serveur> {
+        let config = Config { noms_tubes: vec![nouveau.to_string(), ancien.to_string()], instances: INSTANCES, inactivite: Duration::from_millis(5_000), trace };
+        let g: Box<Gestionnaire> = Box::new(|id, _, _| Some(reponse_hello(id)));
+        Serveur::demarrer(config, g)
+    }
+
+    fn repond(nom: &str) -> bool {
+        Client::connecter(nom).appeler(HELLO).contains("\"app\":\"spacefiles\"")
+    }
+
+    /// QA1-04a : les deux noms sont servis, 4 instances par nom (8 fils), et l'arrêt libère les deux
+    #[test]
+    fn deux_noms_servis_puis_arret_propre_des_deux() {
+        let (nouveau, ancien) = (nom_unique("nouveau"), nom_unique("ancien"));
+        let s = crate::eco::some(demarrer_deux(&nouveau, &ancien, sans_trace), "serveur a deux noms");
+        assert_eq!(s.fils_vivants(), 2 * INSTANCES);
+        assert!(repond(&nouveau), "nouveau nom muet");
+        assert!(repond(&ancien), "ancien nom muet");
+        // Un client muet sur le nouveau nom n'occupe qu'une instance : l'ancien nom et le reste du nouveau servent
+        let _muet = Client::connecter(&nouveau);
+        assert!(repond(&ancien) && repond(&nouveau));
+        let debut = Instant::now();
+        assert!(s.arreter(), "un fil est reste");
+        assert!(debut.elapsed() < Duration::from_secs(3));
+        for nom in [&nouveau, &ancien] {
+            assert!(std::fs::OpenOptions::new().read(true).write(true).open(nom).is_err(), "le tube {nom} doit avoir disparu");
+        }
+    }
+
+    /// QA1-04a : un nom déjà pris par un autre processus est laissé, l'autre reste utilisable, une seule ligne AVERT
+    #[test]
+    fn un_nom_pris_laisse_l_autre_utilisable() {
+        let _serie = SERIE.lock().unwrap_or_else(|e| e.into_inner());
+        for (pris_est_le_nouveau, etiquette) in [(true, "pn"), (false, "pa")] {
+            NOTES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            let (nouveau, ancien) = (nom_unique(&format!("{etiquette}-n")), nom_unique(&format!("{etiquette}-a")));
+            let occupant = demarrer(if pris_est_le_nouveau { &nouveau } else { &ancien }, 5_000);
+            let s = crate::eco::some(demarrer_deux(&nouveau, &ancien, noter_niveau), "le nom libre doit servir");
+            assert_eq!(s.fils_vivants(), INSTANCES, "seul le nom libre a ses instances");
+            assert!(repond(if pris_est_le_nouveau { &ancien } else { &nouveau }));
+            assert!(s.arreter());
+            let notes = NOTES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let avert: Vec<_> = notes.iter().filter(|n| n.starts_with("AVERT ")).collect();
+            assert_eq!(avert.len(), 1, "une ligne AVERT au plus : {notes:?}");
+            assert!(!notes.iter().any(|n| n.starts_with("ERREUR ")), "{notes:?}");
+            assert!(occupant.arreter());
+        }
+    }
+
+    /// QA1-04a : les deux noms pris : pas de service
+    #[test]
+    fn les_deux_noms_pris_pas_de_service() {
+        let (nouveau, ancien) = (nom_unique("xn"), nom_unique("xa"));
+        let (a, b) = (demarrer(&nouveau, 5_000), demarrer(&ancien, 5_000));
+        assert!(demarrer_deux(&nouveau, &ancien, sans_trace).is_none());
+        assert!(a.arreter() && b.arreter());
     }
 
     #[test]

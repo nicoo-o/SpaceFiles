@@ -31,7 +31,7 @@ impl Action {
             Action::Copie { .. } => "COPIE",
             Action::Raccourcis { .. } => "RACCOURCI",
             Action::Deplacement { .. } => "DEPLACEMENT",
-            Action::Corbeille { .. } => "MISE A LA CORBEILLE",
+            Action::Corbeille { .. } => "MISE À LA CORBEILLE",
         }
     }
 }
@@ -218,6 +218,25 @@ mod tests {
         assert_eq!(instantane().into_iter().find(|x| x.id == premier).unwrap().etat, Etat::Passe);
         while reprendre(Pile::Annuler).is_some() {}
     }
+
+    /// QRC5-a : le dossier d'origine supprimé est recréé, et une vraie cause n'est plus masquée par « INTROUVABLE »
+    #[test]
+    fn restaurer_recree_le_dossier_parent_et_dit_la_vraie_erreur() {
+        let d = std::env::temp_dir().join(format!("ne-hist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let r = d.join("$RXYZ.txt");
+        std::fs::write(&r, "contenu").unwrap();
+        let origine = d.join("disparu").join("a.txt");
+        let paire = (origine.to_string_lossy().into_owned(), r.to_string_lossy().into_owned());
+        assert_eq!(restaurer(std::slice::from_ref(&paire)), Ok(1));
+        assert_eq!(std::fs::read_to_string(&origine).unwrap(), "contenu");
+        // Fichier de la corbeille absent : le message ne dit plus « introuvable dans la corbeille » pour tout
+        let absente = (d.join("autre").join("b.txt").to_string_lossy().into_owned(), d.join("$RNON.txt").to_string_lossy().into_owned());
+        let e = restaurer(&[absente]).unwrap_err();
+        assert!(e.starts_with("RESTAURATION IMPOSSIBLE"), "{e}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 /// Sort des éléments de la corbeille vers leur place d'origine. Renvoie le nombre restauré.
@@ -227,11 +246,18 @@ pub fn restaurer(paires: &[(String, String)]) -> Result<usize, String> {
     let mut n = 0;
     let mut erreur = None;
     for (origine, corbeille) in paires {
-        if std::path::Path::new(origine).exists() {
-            erreur = Some("UN ELEMENT PORTE DEJA CE NOM A SA PLACE D'ORIGINE".to_string());
+        if crate::operations::existe(origine) {
+            erreur = Some("UN ÉLÉMENT PORTE DÉJÀ CE NOM À SA PLACE D'ORIGINE".to_string());
             continue;
         }
-        match crate::operations::deplacer_sans_ecraser(corbeille, origine) {
+        // Le dossier d'origine a pu être supprimé depuis (QRC5-a) : on le recrée, comme `corbeille::restaurer`
+        if let Some((parent, _)) = origine.trim_end_matches('\\').rsplit_once('\\') {
+            if let Err(e) = std::fs::create_dir_all(crate::operations::avec_prefixe_long(parent)) {
+                erreur = Some(format!("DOSSIER D'ORIGINE INACCESSIBLE : {}", crate::operations::message_io(&e)));
+                continue;
+            }
+        }
+        match crate::operations::deplacer_entre_volumes(corbeille, origine) {
             Ok(()) => {
                 n += 1;
                 if let Some((dossier, nom)) = corbeille.rsplit_once('\\') {
@@ -240,7 +266,7 @@ pub fn restaurer(paires: &[(String, String)]) -> Result<usize, String> {
                     }
                 }
             }
-            Err(_) => erreur = Some("ELEMENT INTROUVABLE DANS LA CORBEILLE".to_string()),
+            Err(e) => erreur = Some(format!("RESTAURATION IMPOSSIBLE : {}", crate::operations::message_io(&e))),
         }
     }
     match erreur {

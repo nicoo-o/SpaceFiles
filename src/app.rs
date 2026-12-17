@@ -1,7 +1,7 @@
 // État de l'explorateur : emplacement, contenu, historique, sélection, défilement, opérations
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,6 +11,7 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::dossier::{self, Colonne, Emplacement, Entree, Genre, Regroupement};
 use crate::edition::Edition;
+use crate::carte_conversion::{Carte, FinConversion, Sortie};
 use crate::lot::Lot;
 use crate::outils::{self, Balise, Git};
 use crate::icones::Icone;
@@ -28,6 +29,13 @@ pub const WM_LECTURE: u32 = WM_APP + 1;
 pub const WM_GIT: u32 = WM_APP + 7;
 /// Tâche de fond finie : empreinte, archive… (LPARAM = Box<Fini>)
 pub const WM_OUTIL: u32 = WM_APP + 8;
+/// Avancement d'un lot de conversion, images ou audio (WPARAM = pourcentage du fichier, `SANS_POURCENTAGE` si on ne le connaît pas ;
+/// LPARAM = rang du fichier << 16 | nombre de fichiers) : sans charge à libérer
+pub const WM_AUDIO: u32 = WM_APP + 74;
+/// Fin du lot de conversion lancé par la carte (LPARAM = Box<FinConversion>)
+pub const WM_CONVERSION: u32 = WM_APP + 75;
+/// Valeur de WPARAM de `WM_AUDIO` pour un fichier dont l'avancement ne se mesure pas (une image)
+pub const SANS_POURCENTAGE: usize = 101;
 /// Lecture d'appoint : colonnes Miller, taille d'un dossier (LPARAM = Box<MessageFond>)
 pub const WM_FOND: u32 = WM_APP + 9;
 
@@ -58,43 +66,111 @@ pub struct Fini {
     pub lancer: Option<String>,
 }
 
+/// Vérifications de la sauvegarde faites hors du fil d'interface (LPARAM = Box<Result<(sources, dossier daté), &str>>)
+pub const WM_SAUVEGARDE: u32 = WM_APP + 67;
+
+pub const MESSAGE_SAUVEGARDE_A_DEFINIR: &str = "DÉFINISSEZ LA DESTINATION ET AJOUTEZ DES DOSSIERS À SAUVEGARDER (PALETTE : SAUVEGARDE)";
+
+/// Noms bruts à extraire pour ces éléments choisis dans une archive ouverte. Rien de choisi = toute l'archive (liste vide, voulu) ;
+/// des éléments choisis dont aucun nom n'est retrouvé (liste de l'archive en erreur, archive changée entre-temps) est un refus : une
+/// liste vide aurait extrait **toute** l'archive à la place (QFN2-c). `archive.rs` ne change pas : la distinction se fait ici.
+fn bruts_ou_refus(fichier: &str, choisis: &[String]) -> Result<Vec<String>, String> {
+    if choisis.is_empty() {
+        return Ok(Vec::new());
+    }
+    let bruts = crate::archive::bruts(fichier, choisis);
+    if bruts.is_empty() {
+        return Err("EXTRACTION REFUSÉE · LISTE DE L'ARCHIVE ILLISIBLE OU ÉLÉMENT INTROUVABLE (RIEN D'EXTRAIT)".into());
+    }
+    Ok(bruts)
+}
+
+/// Z8 : ce qui peut bloquer sur un NAS éteint. Les dossiers à sauvegarder qui existent, la destination qui est un dossier, puis le
+/// dossier « SAUVEGARDE AAAA-MM-JJ » créé dessus. À appeler **hors du fil d'interface**. `date` = (année, mois, jour).
+pub fn preparer_sauvegarde(sauvegarde: &[String], destination: &str, date: (u16, u16, u16)) -> Result<(Vec<String>, String), &'static str> {
+    let sources: Vec<String> = sauvegarde.iter().filter(|s| std::path::Path::new(s).exists()).cloned().collect();
+    if destination.is_empty() || sources.is_empty() {
+        return Err(MESSAGE_SAUVEGARDE_A_DEFINIR);
+    }
+    if !std::path::Path::new(destination).is_dir() {
+        return Err("DESTINATION INJOIGNABLE : LE NAS EST-IL ALLUME ?");
+    }
+    let dest = dossier::joindre(destination, &format!("SAUVEGARDE {:04}-{:02}-{:02}", date.0, date.1, date.2));
+    if std::fs::create_dir_all(&dest).is_err() {
+        return Err("DOSSIER DE SAUVEGARDE NON CRÉÉ SUR LA DESTINATION");
+    }
+    Ok((sources, dest))
+}
+
 /// Lance une tâche dans un fil séparé ; son résultat revient par WM_OUTIL
 pub fn tache(hwnd: HWND, f: impl FnOnce() -> Fini + Send + 'static) {
     let fenetre = hwnd.0 as isize;
-    std::thread::spawn(move || {
-        let r = Box::new(f());
-        unsafe {
-            let p = Box::into_raw(r);
-            if PostMessageW(HWND(fenetre as *mut _), WM_OUTIL, WPARAM(0), LPARAM(p as isize)).is_err() {
-                drop(Box::from_raw(p));
-            }
+    std::thread::spawn(move || poster_fini(fenetre, f()));
+}
+
+/// Remet le résultat d'un fil de fond à la fenêtre (`WM_OUTIL`)
+fn poster_fini(fenetre: isize, fini: Fini) {
+    // SAFETY: la boîte est donnée au message ; si l'envoi échoue (fenêtre détruite) personne ne la recevra et on la reprend ici
+    unsafe {
+        let p = Box::into_raw(Box::new(fini));
+        if PostMessageW(HWND(fenetre as *mut _), WM_OUTIL, WPARAM(0), LPARAM(p as isize)).is_err() {
+            drop(Box::from_raw(p));
         }
-    });
+    }
+}
+
+/// Drapeau d'arrêt d'un calcul de fond, levé quand on le lâche (autre calcul, onglet fermé)
+pub struct Annulable(Arc<AtomicBool>);
+
+impl Drop for Annulable {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Fin de la tâche de fond lancée par la palette à étapes (compression) : message à part de `WM_OUTIL`, pour qu'une autre tâche
 /// (empreinte, OCR…) qui finit pendant ce temps ne passe pas pour la sienne (LPARAM = Box<Fini>)
 pub const WM_PALETTE_TACHE: u32 = WM_APP + 44;
 
-/// Comme `tache`, pour la palette : le résultat revient par `WM_PALETTE_TACHE`
-pub fn tache_palette(hwnd: HWND, f: impl FnOnce() -> Fini + Send + 'static) {
+/// Dernier numéro donné à une tâche de la palette (QUI7-a) : la fin d'une ancienne compression ne doit pas clore l'attente d'une plus
+/// récente, comme les autres résultats asynchrones (opération, lecture, git…) qui portent un numéro.
+static NUMERO_TACHE_PALETTE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Comme `tache`, pour la palette : le résultat revient par `WM_PALETTE_TACHE`, avec le numéro rendu ici dans `WPARAM`
+pub fn tache_palette(hwnd: HWND, f: impl FnOnce() -> Fini + Send + 'static) -> u64 {
     let fenetre = hwnd.0 as isize;
+    let numero = NUMERO_TACHE_PALETTE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     std::thread::spawn(move || {
         let r = Box::new(f());
         // SAFETY: la boîte est donnée au message ; si l'envoi échoue (fenêtre détruite) personne ne la recevra et on la reprend ici
         unsafe {
             let p = Box::into_raw(r);
-            if PostMessageW(HWND(fenetre as *mut _), WM_PALETTE_TACHE, WPARAM(0), LPARAM(p as isize)).is_err() {
+            if PostMessageW(HWND(fenetre as *mut _), WM_PALETTE_TACHE, WPARAM(numero as usize), LPARAM(p as isize)).is_err() {
                 drop(Box::from_raw(p));
             }
         }
     });
+    numero
+}
+
+/// État de lecture d'une colonne Miller latérale (parent ou contenu de l'élément choisi) : la même source que le message central
+/// de la liste (`chargement`, `erreur`), mais propre à chaque colonne, qui se lit à part du dossier ouvert.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum EtatColonne {
+    /// Rien à lire (pas de parent, pas de dossier choisi) ou lecture finie
+    #[default]
+    Repos,
+    /// Lecture en cours dans un fil
+    Lecture,
+    /// Lecture échouée (accès refusé, chemin introuvable…) : texte du système, comme `App::erreur`
+    Echec(String),
 }
 
 pub enum Fond {
-    MillerParent(Vec<Entree>),
-    /// Chemin de l'élément choisi, son contenu
-    MillerEnfant(String, Vec<Entree>),
+    /// Clé du parent demandé (comme `MillerEnfant`) : la réponse d'un parent précédent est ignorée
+    MillerParent(String, Result<Vec<Entree>, String>),
+    /// Chemin de l'élément choisi, son contenu (ou l'erreur de lecture)
+    MillerEnfant(String, Result<Vec<Entree>, String>),
     /// Nom d'un dossier, taille de tout ce qu'il contient
     Taille(String, u64),
     /// Propriétés lues (chemin en minuscules), et vrai pour le dernier lot
@@ -135,8 +211,65 @@ pub fn place_pour_une_operation(actives: usize) -> bool {
     actives < PLAFOND_OPERATIONS
 }
 
-fn operations_actives() -> usize {
+pub fn operations_actives() -> usize {
     ACTIVES.load(Ordering::Relaxed)
+}
+
+/// Rend une place à `compteur` sans jamais passer sous zéro ; rend le nombre d'opérations qui restent
+fn liberer_une_place(compteur: &std::sync::atomic::AtomicUsize) -> usize {
+    match compteur.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(1))) {
+        Ok(avant) | Err(avant) => avant.saturating_sub(1),
+    }
+}
+
+/// Le motif de blocage de l'arrêt se pose quand la première opération part (compte avant le départ : 0)
+fn poser_le_blocage(avant: usize) -> bool {
+    avant == 0
+}
+
+/// Il se retire quand la dernière finit (compte restant : 0)
+fn retirer_le_blocage(restantes: usize) -> bool {
+    restantes == 0
+}
+
+/// Windows affiche « Opération sur des fichiers en cours » à l'arrêt tant que le motif existe. `ShutdownBlockReason*`
+/// n'est permis que depuis le fil qui a créé la fenêtre (sinon ERROR_ACCESS_DENIED) : on l'appelle donc ici, sur le fil
+/// d'interface, et non dans le fil de l'opération. L'échec est journalisé : l'arrêt n'est alors simplement pas retenu.
+fn blocage_arret(hwnd: HWND, poser: bool) {
+    use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
+    // SAFETY: fil d'interface, `hwnd` est la fenêtre principale vivante ; le motif est une chaîne `w!` statique terminée par zéro
+    let r = unsafe {
+        if poser {
+            ShutdownBlockReasonCreate(hwnd, windows::core::w!("Opération sur des fichiers en cours"))
+        } else {
+            ShutdownBlockReasonDestroy(hwnd)
+        }
+    };
+    if let Err(e) = r {
+        crate::journal::ecrire(crate::journal::Niveau::Avert, "arret", &format!("blocage de l'arrêt ({}) refusé : {e}", if poser { "pose" } else { "retrait" }));
+    }
+}
+
+/// Bit de `lparam` de `WM_QUERYENDSESSION` : arrêt critique (batterie, coupure), que l'application ne peut pas retarder
+const ENDSESSION_CRITICAL: isize = 0x4000_0000;
+
+/// Faut-il répondre FALSE à `WM_QUERYENDSESSION` ? Oui si une opération de fichiers tourne et que l'arrêt n'est pas critique
+pub fn bloquer_l_arret(actives: usize, lparam: isize) -> bool {
+    actives > 0 && lparam & ENDSESSION_CRITICAL == 0
+}
+
+/// Rend une place au plafond et retire le motif d'arrêt si plus rien ne tourne
+fn rendre_une_place(hwnd: HWND) {
+    if retirer_le_blocage(liberer_une_place(&ACTIVES)) {
+        blocage_arret(hwnd, false);
+    }
+}
+
+/// Une opération a fini alors que l'`App` qui la portait n'existe plus (onglet ou double panneau fermé pendant la copie, QUI4-a) :
+/// `fin_operation` ne sera jamais appelée, donc la place est rendue ici ; sans cela, trois fermetures de ce genre
+/// bloquaient toute nouvelle opération (plafond de 3) jusqu'au redémarrage.
+pub fn fin_operation_orpheline(hwnd: HWND) {
+    rendre_une_place(hwnd);
 }
 /// Lecture des propriétés en cours : une lecture plus récente arrête les autres
 static METAS: AtomicU64 = AtomicU64::new(0);
@@ -172,18 +305,31 @@ pub struct Lecture {
     pub actualisation: bool,
     pub resultat: Result<Vec<Entree>, String>,
     pub duree_ms: f64,
+    /// Lecture du volet seulement : dossiers cloud détectés, calculés dans le fil de lecture (ZR-02 : `is_dir` sur Google Drive,
+    /// Dropbox ou iCloud peut attendre un réseau, ce que le fil d'interface ne doit jamais faire)
+    pub detectes: Vec<crate::stockages::Lieu>,
 }
 
 /// Lit un emplacement dans un fil séparé et poste le résultat à la fenêtre
-fn lancer_lecture(hwnd: HWND, generation: u64, volet: bool, actualisation: bool, emplacement: Emplacement, caches: bool, tri: (Colonne, bool, bool)) {
+#[allow(clippy::too_many_arguments)]
+fn lancer_lecture(hwnd: HWND, generation: u64, volet: bool, actualisation: bool, emplacement: Emplacement, caches: bool, tri: (Colonne, bool, bool), orphelins: &crate::orphelins::Jeton) {
     let fenetre = hwnd.0 as isize;
+    // Pris ici, sur le fil d'interface : un onglet fermé avant le démarrage du fil arrête quand même ce parcours
+    let marche = matches!(emplacement, Emplacement::Orphelins(_)).then(|| orphelins.marche());
     std::thread::spawn(move || {
         let debut = Instant::now();
-        let mut resultat = dossier::lire(&emplacement, caches);
+        let mut resultat = match &emplacement {
+            Emplacement::Orphelins(r) => crate::orphelins::chercher(r, marche.as_ref()),
+            e => dossier::lire(e, caches),
+        };
         if let Ok(v) = &mut resultat {
             dossier::trier(v, tri.0, tri.1, tri.2);
         }
-        let l = Box::new(Lecture { generation, volet, actualisation, resultat, duree_ms: debut.elapsed().as_secs_f64() * 1000.0 });
+        let detectes = match &resultat {
+            Ok(v) if volet => crate::stockages::cloud_detecte(v),
+            _ => Vec::new(),
+        };
+        let l = Box::new(Lecture { generation, volet, actualisation, resultat, duree_ms: debut.elapsed().as_secs_f64() * 1000.0, detectes });
         unsafe {
             let p = Box::into_raw(l);
             if PostMessageW(HWND(fenetre as *mut _), WM_LECTURE, WPARAM(0), LPARAM(p as isize)).is_err() {
@@ -233,7 +379,7 @@ pub enum Cible {
     Groupe(usize),
     /// Entrée « CE PC » en tête du volet
     CePc,
-    /// Entrée « ESPACE DISQUE » sous Ce PC en tête du volet : ouvre la page ESPACE
+    /// Entrée « Santé du PC » sous Ce PC en tête du volet : ouvre la page ESPACE
     EspaceVolet,
     /// Titre d'une section du volet (clic : replier / déplier) : rang dans rendu::SECTIONS_VOLET
     TitreVolet(u8),
@@ -377,6 +523,12 @@ pub struct Zones {
     pub puces: Vec<D2D_RECT_F>,
 }
 
+/// Noms à choisir de nouveau après une opération : dernier composant de chaque chemin. Une racine de disque (`E:\`) n'a pas de
+/// nom : elle est écartée au lieu de produire un nom vide qui ne correspond à rien (QFIO2-b).
+pub fn noms_a_reselectionner<'a>(chemins: impl Iterator<Item = &'a str>) -> Vec<String> {
+    chemins.filter_map(|c| c.trim_end_matches('\\').rsplit('\\').next()).filter(|n| !n.is_empty() && !n.ends_with(':')).map(str::to_string).collect()
+}
+
 /// Opération de fichiers en cours (copie, déplacement, suppression)
 pub struct Operation {
     /// Avancement de 0 à 1
@@ -391,6 +543,8 @@ pub struct Operation {
     pub debut: Instant,
     /// Le Shell a annoncé au moins un avancement : avant, l'opération « se prépare » (A-16)
     pub demarree: bool,
+    /// N55 : derniers avancements, pour le temps restant
+    pub estimation: crate::idees::Estimation,
     trace: Trace,
     /// À sortir de la corbeille une fois l'opération finie (Ctrl+Z d'un remplacement)
     apres: Vec<(String, String)>,
@@ -521,9 +675,9 @@ impl Ecart {
     pub fn libelle(self) -> &'static str {
         match self {
             Ecart::SeulIci => "SEULEMENT ICI",
-            Ecart::PlusRecent => "PLUS RECENT",
+            Ecart::PlusRecent => "PLUS RÉCENT",
             Ecart::PlusAncien => "PLUS ANCIEN",
-            Ecart::Taille => "TAILLE DIFFERENTE",
+            Ecart::Taille => "TAILLE DIFFÉRENTE",
             Ecart::Pareil => "IDENTIQUE",
         }
     }
@@ -532,7 +686,7 @@ impl Ecart {
     pub fn court(self) -> &'static str {
         match self {
             Ecart::SeulIci => "SEUL",
-            Ecart::PlusRecent => "RECENT",
+            Ecart::PlusRecent => "RÉCENT",
             Ecart::PlusAncien => "ANCIEN",
             Ecart::Taille => "TAILLE",
             Ecart::Pareil => "",
@@ -620,14 +774,28 @@ pub struct App {
     pub survol_etiquette: Option<(D2D_RECT_F, u8)>,
     /// Bouton de la barre dont le menu est ouvert (dessiné enfoncé, sans bulle)
     pub menu_barre: Option<crate::barre::Outil>,
+    /// F2 : bouton de la barre d'actions qui a le focus clavier (F10) ; sa bulle s'affiche comme au survol
+    pub barre_focus: Option<crate::barre::Outil>,
     /// Colonne, croissant, fichiers et dossiers mélangés
     pub tri: (Colonne, bool, bool),
     generation: u64,
+    /// Parcours des orphelins de cet onglet (N1) : arrêté au départ de la vue et à la fermeture de l'onglet
+    pub orphelins: crate::orphelins::Jeton,
+    /// Orphelins retirés d'une suppression parce qu'ils ne le sont plus : redit à la fin de l'opération
+    laisses: usize,
     pub chargement: bool,
     pub erreur: Option<String>,
     pub duree_ms: f64,
     pub caches: bool,
     pub a_reselectionner: Vec<String>,
+    /// Fin d'une conversion : (dossier, noms créés) à sélectionner à la prochaine lecture de ce dossier. À part de
+    /// `a_reselectionner`, qu'une actualisation (surveillance, mise à la Corbeille) ne lit pas
+    a_selectionner: Option<(String, Vec<String>)>,
+    /// Conversion dont les originaux partent à la Corbeille : (originaux, message, erreur), redit quand la mise à la Corbeille finit
+    conversion_a_dire: Option<(Vec<String>, String, bool)>,
+    /// Sources d'un « couper puis coller » lancé mais pas encore fini : le presse-papiers n'est vidé qu'à la réussite
+    /// du déplacement (`fin_operation`), jamais au lancement (file d'attente, conflit abandonné, échec : QFIO1-a)
+    coupe_collee: Vec<String>,
     /// Après la création d'un dossier : le renommer dès qu'il apparaît
     renommer_apres: Option<String>,
     pub zones: Zones,
@@ -676,6 +844,8 @@ pub struct App {
     /// Dernière opération finie de cet onglet : pastille « TERMINÉ » ou d'erreur
     pub fin_op: Option<FinOp>,
     file: VecDeque<Attente>,
+    /// N4 : calcul d'empreinte en cours, abandonné quand on le lâche
+    verification: Option<Annulable>,
     /// Copie ou déplacement en attente de réponses (carte des conflits)
     pub conflits: Option<crate::conflit::Conflits>,
     /// Message temporaire dans la barre d'état : texte, erreur ?, heure
@@ -711,6 +881,11 @@ pub struct App {
     pub miller_parent: Vec<Entree>,
     pub miller_enfant: Vec<Entree>,
     pub miller_demande: Option<String>,
+    /// Clé du parent dont la colonne de gauche est demandée ou affichée (voir `Fond::MillerParent`)
+    pub miller_parent_demande: Option<String>,
+    /// État de lecture des colonnes parent et contenu
+    pub miller_parent_etat: EtatColonne,
+    pub miller_enfant_etat: EtatColonne,
     numero_fond: u64,
 }
 
@@ -739,13 +914,19 @@ impl App {
             survol: Cible::Rien,
             survol_etiquette: None,
             menu_barre: None,
+            barre_focus: None,
             tri: (Colonne::Nom, true, false),
             generation: 0,
+            orphelins: Default::default(),
+            laisses: 0,
             chargement: false,
             erreur: None,
             duree_ms: 0.0,
             caches: crate::reglages::actuels().caches,
             a_reselectionner: Vec::new(),
+            a_selectionner: None,
+            conversion_a_dire: None,
+            coupe_collee: Vec::new(),
             renommer_apres: None,
             zones: Zones::default(),
             hauteur_liste: 400.0,
@@ -772,6 +953,7 @@ impl App {
             palette_entree: None,
             fin_op: None,
             file: VecDeque::new(),
+            verification: None,
             conflits: None,
             annonce: None,
             surveillant: None,
@@ -811,6 +993,9 @@ impl App {
             miller_parent: Vec::new(),
             miller_enfant: Vec::new(),
             miller_demande: None,
+            miller_parent_demande: None,
+            miller_parent_etat: EtatColonne::Repos,
+            miller_enfant_etat: EtatColonne::Repos,
             numero_fond: numero(),
         }
     }
@@ -914,15 +1099,20 @@ impl App {
             self.regroupement = regroupement;
             self.replies.clear();
         }
-        lancer_lecture(hwnd, self.generation, false, false, self.emplacement.clone(), self.caches, self.tri);
+        lancer_lecture(hwnd, self.generation, false, false, self.emplacement.clone(), self.caches, self.tri, &self.orphelins);
         if self.emplacement == Emplacement::CePC {
             crate::corbeille::actualiser(hwnd);
         }
         self.git = None;
         self.miller_demande = None;
         self.miller_enfant.clear();
+        self.miller_enfant_etat = EtatColonne::Repos;
         if let Emplacement::Dossier(c) = &self.emplacement {
             noter_recent(c);
+            // Une visite = une navigation réelle : l'actualisation du dossier déjà affiché ne compte pas
+            if self.vu.as_deref() != Some(c.as_str()) {
+                noter_frequent(c);
+            }
             self.vu = Some(c.clone());
         }
         if self.affichage == Affichage::Colonnes {
@@ -942,19 +1132,37 @@ impl App {
     /// Relit le même dossier sans perdre la position (le dossier a changé)
     pub fn actualiser(&mut self, hwnd: HWND) {
         self.generation = numero();
-        lancer_lecture(hwnd, self.generation, false, true, self.emplacement.clone(), self.caches, self.tri);
+        lancer_lecture(hwnd, self.generation, false, true, self.emplacement.clone(), self.caches, self.tri, &self.orphelins);
     }
 
     /// Le dossier surveillé a changé
     pub fn changement(&mut self, hwnd: HWND, jeton: u64) {
-        if jeton == self.jeton_surveillance && self.edition.is_none() {
+        // Session suspendue : un message déjà posté avant la coupure est ignoré, la reprise relit de toute façon
+        if jeton == self.jeton_surveillance && self.edition.is_none() && !crate::session_windows::suspendue() {
+            self.actualiser(hwnd);
+        }
+    }
+
+    /// Session verrouillée ou déconnectée (QC6-02) : le fil de surveillance s'arrête (un partage réseau n'est plus sollicité)
+    pub fn suspendre_surveillance(&mut self) {
+        self.surveillant = None;
+    }
+
+    /// Session reprise : la surveillance repart sur le dossier affiché et le dossier est relu (ce qui a changé pendant la pause).
+    /// Un nom en cours d'édition n'est pas dérangé (comme `changement`).
+    pub fn reprendre_surveillance(&mut self, hwnd: HWND) {
+        self.jeton_surveillance = numero();
+        self.surveillant = self.dossier().and_then(|c| surveillance::surveiller(hwnd, c, self.jeton_surveillance));
+        // Seuls un dossier et « Ce PC » se relisent tels quels : une recherche, un doublon, un SFTP, une archive ou un serveur
+        // relancés par `actualiser` referaient un travail long ou changeraient de sens
+        if self.edition.is_none() && matches!(self.emplacement, Emplacement::Dossier(_) | Emplacement::CePC) {
             self.actualiser(hwnd);
         }
     }
 
     /// Lit les disques pour le volet (un lecteur réseau peut être lent : jamais dans le fil de l'interface)
     pub fn charger_disques(&self, hwnd: HWND) {
-        lancer_lecture(hwnd, 0, true, false, Emplacement::CePC, false, (Colonne::Nom, true, false));
+        lancer_lecture(hwnd, 0, true, false, Emplacement::CePC, false, (Colonne::Nom, true, false), &self.orphelins);
     }
 
     /// Reçoit le résultat d'une lecture. Ignore les lectures dépassées.
@@ -1002,6 +1210,18 @@ impl App {
         let trouver = |entrees: &[Entree], nom: &str| entrees.iter().position(|e| e.nom.eq_ignore_ascii_case(nom));
         self.marques = noms.iter().filter_map(|n| trouver(&self.entrees, n)).collect();
         self.selection = focus.and_then(|n| trouver(&self.entrees, &n)).or_else(|| self.marques.iter().min().copied());
+        // Fichiers que la conversion vient de créer : ils passent devant ce qui était choisi (oubliés si on a changé de dossier)
+        let mut crees_montres = false;
+        if let Some((dossier, noms)) = self.a_selectionner.take() {
+            if matches!(&self.emplacement, Emplacement::Dossier(d) if d.eq_ignore_ascii_case(&dossier)) {
+                let rangs: HashSet<usize> = noms.iter().filter_map(|n| trouver(&self.entrees, n)).collect();
+                if !rangs.is_empty() {
+                    self.selection = rangs.iter().min().copied();
+                    self.marques = rangs;
+                    crees_montres = true;
+                }
+            }
+        }
 
         if !l.actualisation {
             self.defilement = 0.0;
@@ -1020,6 +1240,9 @@ impl App {
             }
             self.defilement_cible = self.defilement_cible.clamp(0.0, self.defilement_max());
             self.defilement = self.defilement.clamp(0.0, self.defilement_max());
+            if crees_montres {
+                self.montrer_selection();
+            }
         }
         self.ancre = self.selection.unwrap_or(0);
 
@@ -1037,6 +1260,14 @@ impl App {
         }
     }
 
+    /// Éjection ou retrait du disque `lettre` : si cet onglet est dedans, il revient à CE PC, ce qui lâche la surveillance
+    /// du dossier (sa poignée bloquerait l'éjection) ; sinon rien ne change.
+    pub fn lacher_disque(&mut self, hwnd: HWND, lettre: char) {
+        if self.dossier().is_some_and(|d| crate::amovibles::sur_disque(d, lettre)) {
+            self.naviguer(hwnd, Emplacement::CePC);
+        }
+    }
+
     pub fn naviguer(&mut self, hwnd: HWND, emp: Emplacement) {
         if emp == self.emplacement {
             return;
@@ -1048,6 +1279,7 @@ impl App {
                 return;
             }
         }
+        self.quitter_orphelins();
         self.historique.truncate(self.position + 1);
         self.historique.push(emp.clone());
         self.position = self.historique.len() - 1;
@@ -1060,13 +1292,22 @@ impl App {
             // En reculant vers le dossier parent, on resélectionne celui d'où l'on vient
             self.a_reselectionner = self.emplacement.nom().map(str::to_string).into_iter().collect();
             self.position -= 1;
+            self.quitter_orphelins();
             self.emplacement = self.historique[self.position].clone();
             self.charger(hwnd);
         }
     }
 
+    /// N1 : la vue des orphelins n'est plus affichée, son parcours s'arrête
+    fn quitter_orphelins(&self) {
+        if matches!(self.emplacement, Emplacement::Orphelins(_)) {
+            self.orphelins.arreter();
+        }
+    }
+
     pub fn suivant(&mut self, hwnd: HWND) {
         if self.position + 1 < self.historique.len() {
+            self.quitter_orphelins();
             self.position += 1;
             self.emplacement = self.historique[self.position].clone();
             self.charger(hwnd);
@@ -1103,7 +1344,10 @@ impl App {
             self.annoncer(format!("EXTRACTION DE {}…", e.nom.to_uppercase()), false);
             tache(hwnd, move || {
                 let dest = crate::archive::dossier_temporaire(&fichier);
-                let bruts = crate::archive::bruts(&fichier, std::slice::from_ref(&membre));
+                let bruts = match bruts_ou_refus(&fichier, std::slice::from_ref(&membre)) {
+                    Ok(b) => b,
+                    Err(e) => return Fini { message: e, erreur: true, copier: None, lancer: None },
+                };
                 match crate::archive::extraire(&fichier, &bruts, &dest) {
                     Ok(()) => Fini { message: "OUVERT DEPUIS L'ARCHIVE (COPIE TEMPORAIRE)".into(), erreur: false, copier: None, lancer: Some(dossier::joindre(&dest, &membre.replace('/', "\\"))) },
                     Err(e) => Fini { message: e, erreur: true, copier: None, lancer: None },
@@ -1112,7 +1356,7 @@ impl App {
         } else if let Emplacement::Sftp { hote, chemin } = &self.emplacement {
             // Fichier distant : téléchargé dans un dossier temporaire, puis ouvert
             let (hote, distant, nom) = (hote.clone(), crate::sftp::joindre(chemin, &e.nom), e.nom.clone());
-            self.annoncer(format!("TELECHARGEMENT DE {}…", nom.to_uppercase()), false);
+            self.annoncer(format!("TÉLÉCHARGEMENT DE {}…", nom.to_uppercase()), false);
             tache(hwnd, move || {
                 let dest = crate::sftp::dossier_temporaire(&hote);
                 let _ = std::fs::create_dir_all(&dest);
@@ -1196,7 +1440,7 @@ impl App {
         self.rangs.clear();
         self.sections.clear();
         self.rang_de.clear();
-        let possible = matches!(self.emplacement, Emplacement::Dossier(_) | Emplacement::Recherche { .. } | Emplacement::Groupe(_) | Emplacement::Recents | Emplacement::Archive { .. } | Emplacement::Serveur(_) | Emplacement::Sftp { .. } | Emplacement::Doublons(_));
+        let possible = matches!(self.emplacement, Emplacement::Dossier(_) | Emplacement::Recherche { .. } | Emplacement::Groupe(_) | Emplacement::Recents | Emplacement::Archive { .. } | Emplacement::Serveur(_) | Emplacement::Sftp { .. } | Emplacement::Doublons(_) | Emplacement::Orphelins(_));
         if self.regroupement == Regroupement::Aucun || self.affichage != Affichage::Liste || v.is_empty() || !possible {
             self.entrees = v;
             return;
@@ -1204,9 +1448,20 @@ impl App {
         let chemin = self.dossier().unwrap_or("").to_string();
         let cles: Vec<(u32, String)> = v.iter().map(|e| dossier::section(e, self.regroupement, &chemin)).collect();
         let mut ordre: Vec<usize> = (0..v.len()).collect();
-        // Date : les plus récentes d'abord, sauf tri par date croissante
-        let inverse = self.regroupement == Regroupement::Date && self.tri.0 == Colonne::Date && self.tri.1;
-        ordre.sort_by(|&a, &b| if inverse { cles[b].cmp(&cles[a]) } else { cles[a].cmp(&cles[b]) });
+        // Date : les plus récentes d'abord, sauf tri par date croissante. Nom, Type, Taille : les sections suivent le sens
+        // du tri quand il porte sur la même colonne (elles restaient toujours croissantes, QFN8-k)
+        let inverse = match self.regroupement {
+            Regroupement::Date => self.tri.0 == Colonne::Date && self.tri.1,
+            Regroupement::Nom => self.tri.0 == Colonne::Nom && !self.tri.1,
+            Regroupement::Type => self.tri.0 == Colonne::Type && !self.tri.1,
+            Regroupement::Taille => self.tri.0 == Colonne::Taille && !self.tri.1,
+            _ => false,
+        };
+        // La section « DOSSIERS » (clé 0) reste en tête : les dossiers passent avant les fichiers dans les deux sens
+        let dossiers_en_tete = matches!(self.regroupement, Regroupement::Type | Regroupement::Taille);
+        ordre.sort_by(|&a, &b| {
+            if inverse && !(dossiers_en_tete && (cles[a].0 == 0 || cles[b].0 == 0)) { cles[b].cmp(&cles[a]) } else { cles[a].cmp(&cles[b]) }
+        });
         let mut entrees = Vec::with_capacity(v.len());
         let mut courante: Option<usize> = None;
         for &k in &ordre {
@@ -1217,7 +1472,7 @@ impl App {
                 self.sections.push(Section { titre, nombre: 0, replie });
                 self.rangs.push(Rang::Section(self.sections.len() - 1));
             }
-            let s = self.sections.last_mut().unwrap();
+            let Some(s) = self.sections.last_mut() else { continue };
             s.nombre += 1;
             if !s.replie {
                 self.rang_de.push(self.rangs.len());
@@ -1269,13 +1524,14 @@ impl App {
         v.len()
     }
 
-    /// Rebâtit en gardant l'élément en cours et la sélection
+    /// Rebâtit en gardant l'élément en cours et la sélection. Identité = (dossier parent, nom) : dans Recherche, Groupe,
+    /// Doublons ou Récents, deux homonymes de dossiers différents ne doivent pas être confondus (QFN8-a).
     pub fn rebatir_garder(&mut self) {
-        let focus = self.selection.and_then(|i| self.entrees.get(i)).map(|e| e.nom.clone());
-        let noms: HashSet<String> = self.marques.iter().filter_map(|&i| self.entrees.get(i)).map(|e| e.nom.clone()).collect();
+        let focus = self.selection.and_then(|i| self.entrees.get(i)).map(cle_entree);
+        let cles: HashSet<(Option<Arc<str>>, String)> = self.marques.iter().filter_map(|&i| self.entrees.get(i)).map(cle_entree).collect();
         self.rebatir();
-        self.selection = focus.and_then(|n| self.entrees.iter().position(|e| e.nom == n));
-        self.marques = self.entrees.iter().enumerate().filter(|(_, e)| noms.contains(&e.nom)).map(|(i, _)| i).collect();
+        self.selection = focus.and_then(|c| self.entrees.iter().position(|e| cle_entree(e) == c));
+        self.marques = self.entrees.iter().enumerate().filter(|(_, e)| cles.contains(&cle_entree(e))).map(|(i, _)| i).collect();
         self.edition = None;
         self.defilement_cible = self.defilement_cible.clamp(0.0, self.defilement_max());
         self.montrer_selection();
@@ -1349,13 +1605,20 @@ impl App {
         };
         let Some(i) = base.rfind('\\') else { return };
         let (dossier, prefixe) = (&base[..=i], base[i + 1..].to_lowercase());
-        let mut noms: Vec<String> = std::fs::read_dir(dossier)
-            .map(|it| it.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.to_lowercase().starts_with(&prefixe)).collect())
-            .unwrap_or_default();
+        let lister = {
+            let (dossier, prefixe) = (dossier.to_string(), prefixe.clone());
+            move || -> Vec<String> {
+                std::fs::read_dir(&dossier)
+                    .map(|it| it.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.to_lowercase().starts_with(&prefixe)).collect())
+                    .unwrap_or_default()
+            }
+        };
+        // Tab sur un lecteur réseau mort : pas de gel de la fenêtre (QX2-a)
+        let mut noms: Vec<String> = if operations::sur_le_reseau(dossier) { operations::avec_delai(2000, lister).unwrap_or_default() } else { lister() };
         if noms.is_empty() {
             return;
         }
-        noms.sort_by_key(|n| n.to_lowercase());
+        crate::tri::trier_par_cle(&mut noms, |n| n.to_lowercase());
         let n = noms.len();
         let k = match suite {
             Some(k) if arriere => (k + n - 1) % n,
@@ -1387,7 +1650,7 @@ impl App {
             self.naviguer(hwnd, Emplacement::Sftp { hote, chemin });
             return None;
         }
-        let mut t = brut.trim().trim_matches('"').replace('/', "\\");
+        let mut t = nettoyer_saisie(&brut, |c| operations::existe_vite(&c.replace('/', "\\"))).replace('/', "\\");
         // %VARIABLE% et ~ : comme dans l'Explorateur
         while let Some(a) = t.find('%') {
             let Some(b) = t[a + 1..].find('%').map(|b| a + 1 + b) else { break };
@@ -1400,12 +1663,13 @@ impl App {
         if let Some(reste) = t.strip_prefix('~') {
             t = format!("{}{reste}", std::env::var("USERPROFILE").unwrap_or_default());
         }
-        let p = std::path::Path::new(&t);
+        // Un lecteur mappé mort ne doit pas figer la fenêtre pendant la lecture de ce chemin (QX2-a)
+        let (est_dossier, est_fichier) = if t.is_empty() { (false, false) } else { operations::nature(&t) };
         let emp = if t.is_empty() || t.eq_ignore_ascii_case("ce pc") {
             Some(Emplacement::CePC)
-        } else if t.starts_with("\\\\") || t.to_ascii_lowercase().starts_with("sftp://") || p.is_dir() {
+        } else if t.starts_with("\\\\") || t.to_ascii_lowercase().starts_with("sftp://") || est_dossier {
             Some(Emplacement::dossier(&t))
-        } else if p.is_file() {
+        } else if est_fichier {
             let ext = t.rsplit_once('.').map(|(_, e)| e.to_uppercase()).unwrap_or_default();
             if crate::archive::est_archive(&ext) {
                 Some(Emplacement::Archive { fichier: t.clone(), interne: String::new() })
@@ -1699,7 +1963,7 @@ impl App {
     /// Fichiers déposés par glisser-déposer
     pub fn deposer(&mut self, hwnd: HWND, sources: Vec<String>, dest: String, deplacer: bool) {
         if self.dossier().is_some_and(|d| d.trim_end_matches('\\').eq_ignore_ascii_case(dest.trim_end_matches('\\'))) {
-            self.a_reselectionner = sources.iter().filter_map(|s| s.trim_end_matches('\\').rsplit('\\').next()).map(str::to_string).collect();
+            self.a_reselectionner = noms_a_reselectionner(sources.iter().map(String::as_str));
         }
         let genre = if deplacer { operations::Genre::Deplacer } else { operations::Genre::Copier };
         self.lancer_operation(hwnd, genre, sources, Some(dest), Trace::Noter);
@@ -1716,7 +1980,7 @@ impl App {
         self.annonce = Some((texte.into(), erreur, Instant::now()));
     }
 
-    fn pluriel(n: usize, mot: &str) -> String {
+    pub(crate) fn pluriel(n: usize, mot: &str) -> String {
         format!("{} {mot}{}", crate::systeme::nombre(n), if n > 1 { "S" } else { "" })
     }
 
@@ -1729,6 +1993,7 @@ impl App {
             return;
         }
         if operations::copier_fichiers(hwnd, &chemins, couper) {
+            self.coupe_collee.clear();
             self.coupes = if couper { chemins.iter().cloned().collect() } else { HashSet::new() };
             let n = chemins.len();
             self.annoncer(format!("{} {}", Self::pluriel(n, "ÉLÉMENT"), if couper { "COUPE" } else { "COPIE" }) + if n > 1 { "S" } else { "" }, false);
@@ -1744,53 +2009,101 @@ impl App {
             return;
         };
         // Les éléments collés seront choisis quand ils apparaîtront
-        self.a_reselectionner = sources.iter().filter_map(|s| s.rsplit('\\').next()).map(str::to_string).collect();
+        self.a_reselectionner = noms_a_reselectionner(sources.iter().map(String::as_str));
         let genre = if couper { operations::Genre::Deplacer } else { operations::Genre::Copier };
+        // Le presse-papiers reste intact : `fin_operation` le vide si le déplacement a réellement eu lieu
+        self.coupe_collee = if couper { sources.clone() } else { Vec::new() };
         self.lancer_operation(hwnd, genre, sources, Some(dest), Trace::Noter);
-        if couper {
-            operations::vider(hwnd);
-            self.coupes.clear();
+    }
+
+    /// Un déplacement fini vide-t-il le presse-papiers d'un « couper » ? Oui s'il n'a ni échoué ni été annulé et qu'au moins
+    /// une source coupée a bougé ; sinon l'utilisateur garde sa coupe pour réessayer (QFIO1-a)
+    fn coupe_aboutie(coupe: &[String], b: &Bilan) -> bool {
+        let meme = |a: &str, c: &str| a.trim_end_matches('\\').eq_ignore_ascii_case(c.trim_end_matches('\\'));
+        b.genre == operations::Genre::Deplacer && b.erreur.is_none() && !b.annule && b.resultats.iter().any(|(s, _)| coupe.iter().any(|c| meme(s, c)))
+    }
+
+    /// Texte de fin d'opération avec ce qui a RÉELLEMENT été fait (pas le nombre demandé) ; vrai si c'est partiel ou sans effet.
+    /// Une mise à la corbeille que Windows a faite en suppression définitive (clé USB, réseau : pas de place dans la corbeille)
+    /// le dit (QFIO3-a).
+    fn texte_fin(genre: operations::Genre, demandes: usize, resultats: &[(String, Option<String>)]) -> (String, bool) {
+        let faits = resultats.len().min(demandes);
+        let (au_pluriel, au_singulier) = match genre {
+            operations::Genre::Copier => ("COPIÉS", "COPIÉ"),
+            operations::Genre::Deplacer => ("DÉPLACÉS", "DÉPLACÉ"),
+            operations::Genre::Corbeille => ("MIS À LA CORBEILLE", "MIS À LA CORBEILLE"),
+            operations::Genre::SupprimerDefinitivement => ("SUPPRIMÉS DÉFINITIVEMENT", "SUPPRIMÉ DÉFINITIVEMENT"),
+        };
+        if faits == 0 {
+            return (format!("AUCUN ÉLÉMENT {au_singulier} ({} DEMANDÉ{})", Self::pluriel(demandes, "ÉLÉMENT"), if demandes > 1 { "S" } else { "" }), true);
         }
+        let mot = if faits > 1 { au_pluriel } else { au_singulier };
+        let mut t = format!("{} {mot}", Self::pluriel(faits, "ÉLÉMENT"));
+        if genre == operations::Genre::Corbeille {
+            let definitifs = resultats.iter().take(faits).filter(|(_, n)| n.is_none()).count();
+            if definitifs == faits {
+                t = format!("{} {} DÉFINITIVEMENT · PAS DE CORBEILLE SUR CE DISQUE", Self::pluriel(faits, "ÉLÉMENT"), if faits > 1 { "SUPPRIMÉS" } else { "SUPPRIMÉ" });
+            } else if definitifs > 0 {
+                t.push_str(&format!(" DONT {definitifs} DÉFINITIVEMENT"));
+            }
+        }
+        if faits < demandes {
+            t.push_str(&format!(" · {} SUR {demandes}", faits));
+            return (t, true);
+        }
+        (t, false)
     }
 
     /// Plateau (Z10) : copie ou déplace ce qu'il contient vers le dossier ouvert (conflits et Ctrl+Z comme tout collage)
     pub fn deposer_plateau(&mut self, hwnd: HWND, deplacer: bool) {
         let Some(dest) = self.dossier().map(str::to_string) else {
-            self.annoncer("OUVREZ UN DOSSIER POUR Y DEPOSER LE PLATEAU", true);
+            self.annoncer("OUVREZ UN DOSSIER POUR Y DÉPOSER LE PLATEAU", true);
             return;
         };
-        let sources: Vec<String> = crate::groupes::membres("PLATEAU").into_iter().filter(|s| std::path::Path::new(s).exists()).collect();
+        let sources: Vec<String> = crate::groupes::membres("PLATEAU").into_iter().filter(|s| operations::existe_vite(s)).collect();
         if sources.is_empty() {
             self.annoncer("LE PLATEAU EST VIDE", true);
             return;
         }
-        self.a_reselectionner = sources.iter().filter_map(|s| s.rsplit('\\').next()).map(str::to_string).collect();
+        self.a_reselectionner = noms_a_reselectionner(sources.iter().map(String::as_str));
         let genre = if deplacer { operations::Genre::Deplacer } else { operations::Genre::Copier };
         self.lancer_operation(hwnd, genre, sources, Some(dest), Trace::Noter);
     }
 
     /// Z8 : copie les dossiers de la liste de sauvegarde dans « SAUVEGARDE AAAA-MM-JJ » sous le dossier de destination
     /// (le NAS). Ne part que sur la commande de l'utilisateur ; le dossier daté est neuf, donc sans carte de conflits.
+    ///
+    /// Les vérifications (`exists`, `is_dir`, création du dossier) touchent le NAS, qui éteint les bloque pendant des dizaines de
+    /// secondes (QX2-a) : elles se font dans un fil, et le départ de la copie revient par `WM_SAUVEGARDE`.
     pub fn sauvegarder(&mut self, hwnd: HWND) {
         let r = crate::reglages::actuels();
-        let sources: Vec<String> = r.sauvegarde.iter().filter(|s| std::path::Path::new(s).exists()).cloned().collect();
-        if r.sauvegarde_dest.is_empty() || sources.is_empty() {
-            self.annoncer("DEFINISSEZ LA DESTINATION ET AJOUTEZ DES DOSSIERS A SAUVEGARDER (PALETTE : SAUVEGARDE)", true);
+        if r.sauvegarde_dest.is_empty() || r.sauvegarde.is_empty() {
+            self.annoncer(MESSAGE_SAUVEGARDE_A_DEFINIR, true);
             return;
         }
-        // shortcut: un NAS éteint bloque ce test quelques secondes sur le fil d'interface, à passer en fil si gênant
-        if !std::path::Path::new(&r.sauvegarde_dest).is_dir() {
-            self.annoncer("DESTINATION INJOIGNABLE : LE NAS EST-IL ALLUME ?", true);
-            return;
+        self.annoncer("SAUVEGARDE : VÉRIFICATION DE LA DESTINATION…", false);
+        let fenetre = hwnd.0 as isize;
+        let (sources, dest) = (r.sauvegarde.clone(), r.sauvegarde_dest.clone());
+        std::thread::spawn(move || {
+            // SAFETY: simple lecture de l'heure locale
+            let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+            let prete = Box::new(preparer_sauvegarde(&sources, &dest, (t.wYear, t.wMonth, t.wDay)));
+            let p = Box::into_raw(prete);
+            // SAFETY: la boîte est reprise par le destinataire, ou ici si le message n'a pas pu partir
+            unsafe {
+                if PostMessageW(HWND(fenetre as *mut _), WM_SAUVEGARDE, WPARAM(0), LPARAM(p as isize)).is_err() {
+                    drop(Box::from_raw(p));
+                }
+            }
+        });
+    }
+
+    /// Vérifications finies (reçues par `WM_SAUVEGARDE`) : la copie part, ou l'échec est dit
+    pub fn sauvegarde_prete(&mut self, hwnd: HWND, prete: Result<(Vec<String>, String), &'static str>) {
+        match prete {
+            Ok((sources, dest)) => self.lancer_operation(hwnd, operations::Genre::Copier, sources, Some(dest), Trace::Noter),
+            Err(m) => self.annoncer(m, true),
         }
-        // SAFETY: simple lecture de l'heure locale
-        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-        let dest = dossier::joindre(&r.sauvegarde_dest, &format!("SAUVEGARDE {:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay));
-        if std::fs::create_dir_all(&dest).is_err() {
-            self.annoncer("DOSSIER DE SAUVEGARDE NON CRÉÉ SUR LA DESTINATION", true);
-            return;
-        }
-        self.lancer_operation(hwnd, operations::Genre::Copier, sources, Some(dest), Trace::Noter);
     }
 
     pub fn supprimer(&mut self, hwnd: HWND, definitif: bool) {
@@ -1799,6 +2112,11 @@ impl App {
         }
         let chemins = self.chemins_choisis();
         if chemins.is_empty() {
+            return;
+        }
+        // QS10-b : un lot de plus de 1 Go n'est connu que par une empreinte partielle, jamais prouvé identique
+        if self.lot_non_verifie_choisi() {
+            self.annoncer("LOT NON VÉRIFIÉ : COMPAREZ-LE D'ABORD (CTRL+ALT+H) AVANT DE SUPPRIMER", true);
             return;
         }
         let genre = if definitif { operations::Genre::SupprimerDefinitivement } else { operations::Genre::Corbeille };
@@ -1815,7 +2133,53 @@ impl App {
 
     /// Palette à étapes : met ces chemins précis à la corbeille (annulable), sans passer par la sélection
     pub fn supprimer_chemins(&mut self, hwnd: HWND, chemins: Vec<String>) {
-        self.lancer_operation(hwnd, operations::Genre::Corbeille, chemins, None, Trace::Noter);
+        self.supprimer_verifies(hwnd, operations::Genre::Corbeille, chemins);
+    }
+
+    /// Palette à étapes, après la carte de confirmation de Maj+Suppr : suppression sans corbeille (donc sans « Annuler »)
+    pub fn supprimer_chemins_definitivement(&mut self, hwnd: HWND, chemins: Vec<String>) {
+        self.supprimer_verifies(hwnd, operations::Genre::SupprimerDefinitivement, chemins);
+    }
+
+    /// N1 : dans la vue des orphelins, chaque chemin est revérifié juste avant de partir ; ce qui n'est plus orphelin reste, et
+    /// la barre d'état le dit
+    fn supprimer_verifies(&mut self, hwnd: HWND, genre: operations::Genre, chemins: Vec<String>) {
+        let (chemins, laisses) = if matches!(self.emplacement, Emplacement::Orphelins(_)) { crate::orphelins::encore_orphelins(chemins) } else { (chemins, 0) };
+        // Redit à la fin de l'opération, dont le message remplacerait sinon celui-ci
+        self.laisses = if chemins.is_empty() { 0 } else { laisses };
+        if !chemins.is_empty() {
+            self.lancer_operation(hwnd, genre, chemins, None, Trace::Noter);
+        }
+        if laisses > 0 {
+            self.annoncer(crate::orphelins::message_laisses(laisses), true);
+        }
+    }
+
+    /// QS10-a : Maj+Suppr. Le sujet de la carte de confirmation (jamais la suppression elle-même) ; `None` : rien à supprimer, ou
+    /// refus déjà annoncé dans la barre d'état (lot de doublons non vérifié).
+    pub fn sujet_suppression_definitive(&mut self) -> Option<crate::assistant::Sujet> {
+        if self.sans_fichiers() || crate::assistant::emplacement_sans_selection(&self.emplacement) {
+            return None;
+        }
+        let chemins = self.chemins_choisis();
+        if chemins.is_empty() {
+            return None;
+        }
+        // QS10-b : un lot de plus de 1 Go n'est connu que par une empreinte partielle, jamais prouvé identique
+        if self.lot_non_verifie_choisi() {
+            self.annoncer("LOT NON VÉRIFIÉ : COMPAREZ-LE D'ABORD (CTRL+ALT+H) AVANT DE SUPPRIMER", true);
+            return None;
+        }
+        if let [c] = chemins.as_slice() {
+            let (est_dossier, icone) = self.choisis().first().and_then(|&i| self.entrees.get(i)).map_or((false, crate::icones::Icone::Fichier), |e| (e.est_conteneur(), crate::icones::pour(e)));
+            return Some(crate::assistant::Sujet::un(c.clone(), est_dossier, icone));
+        }
+        Some(crate::assistant::Sujet::plusieurs(chemins))
+    }
+
+    /// Un des éléments choisis appartient à un lot de doublons non vérifié (QS10-b)
+    fn lot_non_verifie_choisi(&self) -> bool {
+        matches!(self.emplacement, Emplacement::Doublons(_)) && self.choisis().into_iter().filter_map(|i| self.entrees.get(i)).any(crate::doublons::est_non_verifie)
     }
 
     /// Palette à étapes : renomme ce chemin comme le renommage dans la liste (historique, groupes). La pastille « Annuler » n'est pas
@@ -1829,6 +2193,7 @@ impl App {
         operations::renommer(&d, &ancien, nouveau).map_err(|e| e.to_lowercase())?;
         let id = historique::noter(Action::Renommage { dossier: d.clone(), ancien: ancien.clone(), nouveau: nouveau.to_string() });
         crate::groupes::suivre(&dossier::joindre(&d, &ancien), &dossier::joindre(&d, nouveau));
+        self.relire_epingles();
         if self.dossier().is_some_and(|o| o.eq_ignore_ascii_case(&d)) {
             self.a_reselectionner = vec![nouveau.to_string()];
             self.actualiser(hwnd);
@@ -1872,8 +2237,9 @@ impl App {
     }
 
     /// Palette à étapes : compresse ces éléments (tous du même dossier) en .zip dans `dest`, en tâche de fond ; le message revient par `Fini`
-    pub fn compresser_vers(&mut self, hwnd: HWND, chemins: Vec<String>, dest: String, dossier_seul: bool) {
-        let Some(premier) = chemins.first() else { return };
+    /// Rend le numéro de la tâche (0 si rien ne part), que la palette attend dans `WM_PALETTE_TACHE`.
+    pub fn compresser_vers(&mut self, hwnd: HWND, chemins: Vec<String>, dest: String, dossier_seul: bool) -> u64 {
+        let Some(premier) = chemins.first() else { return 0 };
         let source = dossier::dossier_de(premier).to_string();
         let noms: Vec<String> = chemins.iter().map(|c| crate::assistant::nom_de(c)).collect();
         let base = if noms.len() == 1 { crate::lot::decouper(&noms[0], dossier_seul).0.to_string() } else { dossier::nom_affiche(&source) };
@@ -1884,7 +2250,7 @@ impl App {
                 Ok(()) => Fini { message: format!("{} CRÉÉ", nom.to_uppercase()), erreur: false, copier: None, lancer: None },
                 Err(e) => Fini { message: e, erreur: true, copier: None, lancer: None },
             }
-        });
+        })
     }
 
     /// Palette à étapes, « Annuler » du résultat : défait l'entrée d'historique `id` (celle que l'opération de la palette a notée),
@@ -1949,7 +2315,7 @@ impl App {
     pub fn lancer_elements(&mut self, hwnd: HWND, genre: operations::Genre, elements: Vec<operations::Element>, vides: Vec<String>, trace: Trace, apres: Vec<(String, String)>) {
         if elements.is_empty() {
             self.palette_arme = false;
-            self.annoncer(format!("{} : RIEN A FAIRE", genre.libelle()), false);
+            self.annoncer(format!("{} : RIEN À FAIRE", genre.libelle()), false);
             return self.suivante(hwnd);
         }
         let controle = Controle::default();
@@ -1962,8 +2328,10 @@ impl App {
         let destination = elements.first().and_then(|e| e.dest.clone()).filter(|_| matches!(genre, operations::Genre::Copier | operations::Genre::Deplacer));
         let nom_court = crate::pastilles::nom_court(genre.libelle(), elements.len());
         self.fin_op = None;
-        self.operation = Some(Operation { avancement: 0.0, controle: controle.clone(), numero: n, nom_court, destination, debut: Instant::now(), demarree: false, trace, apres });
-        ACTIVES.fetch_add(1, Ordering::Relaxed);
+        self.operation = Some(Operation { avancement: 0.0, controle: controle.clone(), numero: n, nom_court, destination, debut: Instant::now(), demarree: false, estimation: Default::default(), trace, apres });
+        if poser_le_blocage(ACTIVES.fetch_add(1, Ordering::Relaxed)) {
+            blocage_arret(hwnd, true);
+        }
         operations::lancer(hwnd, n, genre, elements, vides, controle);
         // Pixel glisse et la grille 3 × 3 tourne tant que l'opération dure : une minuterie de 100 ms, détruite à la fin
         // SAFETY: fil d'interface, `hwnd` est la fenêtre principale vivante ; SetTimer ne garde aucune référence
@@ -1973,7 +2341,9 @@ impl App {
     /// Carte des conflits fermée par Échap : l'opération est abandonnée
     pub fn abandonner_conflits(&mut self, hwnd: HWND) {
         if let Some(c) = self.conflits.take() {
-            self.annoncer(format!("{} ANNULEE", c.genre.libelle()), true);
+            // Rien n'a bougé : la coupe reste dans le presse-papiers
+            self.coupe_collee.clear();
+            self.annoncer(format!("{} ANNULÉE", c.genre.libelle()), true);
             self.palette_arme = false;
         }
         self.suivante(hwnd);
@@ -2005,7 +2375,9 @@ impl App {
         let mut v = Vec::new();
         if let Some(op) = &self.operation {
             let phase = self.phase_operation().unwrap_or(crate::pastilles::PhaseOp::EnCours);
-            v.push(Pastille::operation(op.nom_court.clone(), op.avancement, self.en_pause(), op.destination.clone()).avec_cle(op.numero).avec_phase(phase));
+            let mut p = Pastille::operation(op.nom_court.clone(), op.avancement, self.en_pause(), op.destination.clone()).avec_cle(op.numero).avec_phase(phase);
+            p.restant = self.temps_restant();
+            v.push(p);
         }
         for a in &self.file {
             v.push(Pastille::attente(nom_court(a.genre.libelle(), a.sources.len())));
@@ -2052,6 +2424,9 @@ impl App {
         let Some(op) = &self.operation else { return };
         let pause = !op.controle.pause.load(Ordering::Relaxed);
         op.controle.pause.store(pause, Ordering::Relaxed);
+        if let Some(op) = &mut self.operation {
+            op.estimation.vider();
+        }
         self.annoncer(if pause { "EN PAUSE · PAUSE OU BOUTON REPRISE DE LA PASTILLE POUR REPRENDRE" } else { "REPRISE" }, false);
     }
 }
@@ -2066,6 +2441,26 @@ impl App {
             op.avancement = millieme as f32 / 1000.0;
             op.demarree = true;
         }
+        let avance = self.avance_vraiment();
+        if let Some(op) = &mut self.operation {
+            if avance {
+                op.estimation.ajouter(op.debut.elapsed().as_secs_f64(), op.avancement);
+            } else {
+                op.estimation.vider();
+            }
+        }
+    }
+
+    /// Ni en préparation, ni en pause, ni suspendue au réseau : le temps qui passe compte dans le débit
+    fn avance_vraiment(&self) -> bool {
+        use crate::pastilles::PhaseOp;
+        matches!(self.phase_operation(), Some(PhaseOp::EnCours | PhaseOp::Limitee))
+    }
+
+    /// N55 : « ENCORE 3 MIN » pour l'opération en cours, quand on peut le dire
+    pub fn temps_restant(&self) -> Option<String> {
+        let op = self.operation.as_ref().filter(|_| self.avance_vraiment())?;
+        op.estimation.restant(op.debut.elapsed().as_secs_f64()).map(crate::idees::texte_restant)
     }
 
     /// Phase à nommer pour l'opération en cours (pastille et pied de fenêtre)
@@ -2089,7 +2484,7 @@ impl App {
     pub fn fin_operation(&mut self, hwnd: HWND, b: Bilan) {
         if self.operation.is_some() {
             // Libère la place : les opérations qui attendaient à cause du plafond sont relancées par la procédure
-            let _ = ACTIVES.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(1)));
+            rendre_une_place(hwnd);
         }
         let (trace, apres, nom_court, destination) = self.operation.take().map_or((Trace::Aucune, Vec::new(), String::new(), None), |o| (o.trace, o.apres, o.nom_court, o.destination));
         // C'est l'opération de la palette ? Alors l'entrée d'historique qu'elle note ici est celle que son « Annuler » défera
@@ -2099,8 +2494,15 @@ impl App {
         }
         // Ce qui a été fait (même en partie) peut être défait avec Ctrl+Z (ou refait avec Ctrl+Y)
         let faits: Vec<(String, String)> = b.resultats.iter().filter_map(|(a, n)| n.clone().map(|n| (a.clone(), n))).collect();
+        let coupe_aboutie = !self.coupe_collee.is_empty() && Self::coupe_aboutie(&self.coupe_collee, &b);
         let remplaces = b.remplaces;
         let n_faits = faits.len();
+        // « Couper puis coller » réussi : seulement maintenant le presse-papiers est vidé (QFIO1-a)
+        if coupe_aboutie {
+            operations::vider_si_coupe(hwnd, &self.coupe_collee);
+            self.coupes.clear();
+            self.coupe_collee.clear();
+        }
         // Un déplacement (et son annulation, qui est un déplacement en sens inverse) emmène les étiquettes avec les fichiers ; une
         // copie non : c'est un autre fichier, qui n'a pas choisi ses carrés
         if b.genre == operations::Genre::Deplacer {
@@ -2144,28 +2546,38 @@ impl App {
             self.annoncer(e, true);
         } else if b.annule {
             noter_recente(nom_court, "ANNULÉE".into());
-            self.annoncer(format!("{} ANNULEE", b.genre.libelle()), true);
+            self.annoncer(format!("{} ANNULÉE", b.genre.libelle()), true);
         } else {
             noter_recente(nom_court.clone(), "TERMINÉE".into());
             self.fin_op = Some(FinOp { libelle: nom_court, destination, erreur: None, quand: Instant::now() });
-            let fait = match b.genre {
-                operations::Genre::Copier => "COPIE",
-                operations::Genre::Deplacer => "DEPLACE",
-                operations::Genre::Corbeille => "MIS A LA CORBEILLE",
-                operations::Genre::SupprimerDefinitivement => "SUPPRIME",
-            };
-            let s = if b.nombre > 1 && fait != "MIS A LA CORBEILLE" { "S" } else { "" };
-            self.annoncer(format!("{} {fait}{s}", Self::pluriel(b.nombre, "ÉLÉMENT")), false);
+            let (texte, partiel) = Self::texte_fin(b.genre, b.nombre, &b.resultats);
+            let suppression = matches!(b.genre, operations::Genre::Corbeille | operations::Genre::SupprimerDefinitivement);
+            match if suppression { std::mem::take(&mut self.laisses) } else { 0 } {
+                0 => self.annoncer(texte, partiel),
+                n => self.annoncer(format!("{texte} · {}", crate::orphelins::message_laisses(n)), true),
+            }
+        }
+        // Les originaux d'une conversion sont partis : la barre d'état garde ce qui a été créé
+        if b.genre == operations::Genre::Corbeille {
+            if let Some((originaux, message, erreur)) = self.conversion_a_dire.take() {
+                let la_sienne = b.resultats.iter().any(|(a, _)| originaux.iter().any(|o| o.eq_ignore_ascii_case(a)));
+                if !la_sienne && !b.resultats.is_empty() {
+                    self.conversion_a_dire = Some((originaux, message, erreur));
+                } else if la_sienne && sans_erreur && !b.annule {
+                    let (texte, partiel) = Self::texte_fin(b.genre, b.nombre, &b.resultats);
+                    self.annoncer(format!("{message} · {texte}"), erreur || partiel);
+                }
+            }
         }
         // Copie vérifiée (réglage, désactivé par défaut) : vers un NAS ou une clé, chaque fichier est comparé à son original
         if b.genre == operations::Genre::Copier && !b.annule && sans_erreur && crate::reglages::actuels().copie_verifiee {
             let paires: Vec<(String, String)> = b.resultats.iter().filter_map(|(a, n)| n.clone().map(|n| (a.clone(), n))).filter(|(_, n)| operations::support_externe(n)).collect();
             if !paires.is_empty() {
-                self.annoncer("COPIE TERMINEE · VERIFICATION DES EMPREINTES…", false);
+                self.annoncer("COPIE TERMINÉE · VÉRIFICATION DES EMPREINTES…", false);
                 tache(hwnd, move || {
                     let (bons, mauvais) = outils::verifier_copies(&paires);
                     if mauvais.is_empty() {
-                        Fini { message: format!("COPIE VERIFIEE · {} IDENTIQUE{} A L'ORIGINAL", Self::pluriel(bons, "FICHIER"), if bons > 1 { "S" } else { "" }), erreur: false, copier: None, lancer: None }
+                        Fini { message: format!("COPIE VÉRIFIÉE · {} IDENTIQUE{} À L'ORIGINAL", Self::pluriel(bons, "FICHIER"), if bons > 1 { "S" } else { "" }), erreur: false, copier: None, lancer: None }
                     } else {
                         let noms = mauvais.iter().take(3).cloned().collect::<Vec<_>>().join(", ").to_uppercase();
                         Fini { message: format!("ATTENTION : {} DIFFERENT OU MANQUE : {noms}", Self::pluriel(mauvais.len(), "FICHIER")), erreur: true, copier: None, lancer: None }
@@ -2179,7 +2591,7 @@ impl App {
                 .resultats
                 .iter()
                 .filter(|(a, n)| n.as_deref().is_some_and(|n| !crate::systeme::dossier_telechargements(dossier::dossier_de(n))) && crate::systeme::dossier_telechargements(dossier::dossier_de(a)))
-                .filter(|(a, _)| std::path::Path::new(a).is_file())
+                .filter(|(a, _)| operations::est_fichier(a))
                 .map(|(a, _)| a.clone())
                 .collect();
             if !partis.is_empty() {
@@ -2207,7 +2619,7 @@ impl App {
         if !historique::remonter_id(historique::Pile::Annuler, id) {
             // Plus dans la pile (session finie, pile pleine, déjà défaite avec Ctrl+Z) : le bouton n'a plus lieu d'être
             crate::journal_historique::marquer(id, crate::journal_historique::Etat::Passe);
-            self.annoncer("CETTE ACTION NE PEUT PLUS ETRE ANNULEE", true);
+            self.annoncer("CETTE ACTION NE PEUT PLUS ÊTRE ANNULÉE", true);
             return false;
         }
         let fait = self.defaire(hwnd, historique::Pile::Annuler);
@@ -2226,12 +2638,22 @@ impl App {
     /// ou un déplacement qui se jouent en tâche de fond).
     fn defaire(&mut self, hwnd: HWND, pile: historique::Pile) -> bool {
         let Some((a, libelle, id)) = historique::reprendre(pile) else {
-            self.annoncer(if pile == historique::Pile::Annuler { "RIEN A ANNULER" } else { "RIEN A REFAIRE" }, false);
+            self.annoncer(if pile == historique::Pile::Annuler { "RIEN A ANNULER" } else { "RIEN À REFAIRE" }, false);
             return false;
         };
         let autre = pile.autre();
         let inverse = |a: Action| historique::empiler(autre, a, libelle, id);
         let trace = Trace::Empiler(autre, libelle, id);
+        // QRC5-a : un inverse qui échoue sans avoir rien changé remet l'action dans SA pile (elle reste rejouable, par exemple une
+        // fois le dossier d'origine accessible) ; seul un échec partiel (renommage par lot) la rend « passée »
+        let mut remise = false;
+        let mut remettre = |a: Action| {
+            historique::empiler(pile, a, libelle, id);
+            remise = true;
+        };
+        // Copie, raccourcis, déplacement : l'inverse part en tâche de fond (ou en file, ou devant une carte de conflit) ; « ANNULE »
+        // ne se dit qu'à la fin de la tâche, qui annonce elle-même son bilan (QFN5-g)
+        let en_tache = matches!(a, Action::Copie { .. } | Action::Raccourcis { .. } | Action::Deplacement { .. });
         let r: Result<(), String> = match a {
             Action::RenommageLot { dossier, paires } => {
                 let inv: Vec<(String, String)> = paires.iter().map(|(a, b)| (b.clone(), a.clone())).collect();
@@ -2252,6 +2674,8 @@ impl App {
                         self.a_reselectionner = vec![ancien];
                         self.actualiser(hwnd);
                     }
+                } else {
+                    remettre(Action::Renommage { dossier, ancien, nouveau });
                 }
                 r
             }
@@ -2261,14 +2685,20 @@ impl App {
                     inverse(Action::DossierRetire { chemin });
                     Ok(())
                 }
-                Err(_) => Err("LE DOSSIER N'EST PLUS VIDE : LAISSÉ EN PLACE".to_string()),
+                Err(_) => {
+                    remettre(Action::NouveauDossier { chemin });
+                    Err("LE DOSSIER N'EST PLUS VIDE : LAISSÉ EN PLACE".to_string())
+                }
             },
             Action::DossierRetire { chemin } => match std::fs::create_dir(&chemin) {
                 Ok(()) => {
                     inverse(Action::NouveauDossier { chemin });
                     Ok(())
                 }
-                Err(_) => Err("IMPOSSIBLE DE RECREER LE DOSSIER".to_string()),
+                Err(_) => {
+                    remettre(Action::DossierRetire { chemin });
+                    Err("DOSSIER NON RECRÉÉ · VÉRIFIEZ LES DROITS DU DOSSIER PARENT".to_string())
+                }
             },
             Action::Copie { crees, remplaces } => {
                 self.lancer_puis(hwnd, operations::Genre::Corbeille, crees, None, trace, remplaces);
@@ -2305,13 +2735,15 @@ impl App {
                 if r.is_ok() {
                     // Remettre à la corbeille ce qui vient d'en sortir
                     inverse(Action::Copie { crees: paires.iter().map(|p| p.0.clone()).collect(), remplaces: Vec::new() });
-                    self.a_reselectionner = paires.iter().filter_map(|p| p.0.rsplit('\\').next()).map(str::to_string).collect();
+                    self.a_reselectionner = noms_a_reselectionner(paires.iter().map(|p| p.0.as_str()));
                     self.actualiser(hwnd);
+                } else {
+                    remettre(Action::Corbeille { paires });
                 }
                 r
             }
         };
-        let fait = if pile == historique::Pile::Annuler { "ANNULE" } else { "RETABLI" };
+        let fait = if pile == historique::Pile::Annuler { "ANNULÉ" } else { "RÉTABLI" };
         if pile == historique::Pile::Annuler {
             oublier_annulation();
         }
@@ -2321,12 +2753,18 @@ impl App {
         match r {
             Ok(()) => {
                 marquer(id, if pile == historique::Pile::Annuler { Etat::Annule } else { Etat::Annulable });
-                self.annoncer(format!("{fait} : {libelle}"), false);
+                if !en_tache {
+                    self.annoncer(format!("{fait} : {libelle}"), false);
+                } else if self.operation.is_some() {
+                    let en_cours = if pile == historique::Pile::Annuler { "ANNULATION" } else { "RÉTABLISSEMENT" };
+                    self.annoncer(format!("{en_cours} EN COURS : {libelle}"), false);
+                }
                 crate::sons::jouer(crate::sons::Son::Tic);
                 true
             }
             Err(e) => {
-                marquer(id, Etat::Passe);
+                // Remise en pile : l'entrée du panneau garde son bouton ; sinon (échec partiel) elle devient « passée »
+                marquer(id, if !remise { Etat::Passe } else if pile == historique::Pile::Annuler { Etat::Annulable } else { Etat::Annule });
                 self.annoncer(e, true);
                 crate::sons::jouer(crate::sons::Son::Erreur);
                 false
@@ -2334,14 +2772,107 @@ impl App {
         }
     }
 
+    /// N14 : ce que « copier le chemin » vise : les éléments choisis, sinon le dossier
+    pub fn chemins_a_copier(&self) -> Vec<String> {
+        let mut c = self.chemins_choisis();
+        if c.is_empty() {
+            c.extend(self.dossier_ici());
+        }
+        c
+    }
+
+    /// N14 : tous les chemins visés ont une forme UNC (partage, lecteur réseau)
+    pub fn a_un_chemin_unc(&self) -> bool {
+        let c = self.chemins_a_copier();
+        // Une seule question au système par racine : la sélection peut compter des milliers d'éléments, à chaque touche
+        let mut racine = None;
+        !c.is_empty() && c.iter().all(|c| std::mem::replace(&mut racine, c.get(..3)) == c.get(..3) || crate::idees::unc_possible(c))
+    }
+
+    /// N14 : copie les chemins visés au format `file://` ou UNC, un par ligne ; rien si l'un d'eux n'a pas cette forme
+    pub fn copier_chemin_converti(&mut self, hwnd: HWND, unc: bool) {
+        let chemins = self.chemins_a_copier();
+        let convertis: Option<Vec<String>> = chemins.iter().map(|c| if unc { crate::idees::chemin_unc(c, crate::idees::partage_du_lecteur) } else { crate::idees::url_fichier(c) }).collect();
+        match convertis.filter(|v| !v.is_empty()) {
+            Some(v) => {
+                operations::copier_texte(hwnd, &v.join("\r\n"));
+                self.annoncer(format!("COPIÉ : {}", v[0]), false);
+                toaster("Chemin copié");
+            }
+            None if unc => self.annoncer("PAS DE CHEMIN UNC : CHOISISSEZ UN ÉLÉMENT D'UN LECTEUR RÉSEAU CONNECTÉ", true),
+            None => self.annoncer("PAS DE CHEMIN DE FICHIER ICI : OUVREZ UN DOSSIER DU PC", true),
+        }
+    }
+
+    /// N16 : remplace la sélection par les éléments de la liste que retient ce motif ; inchangée si aucun
+    pub fn selectionner_motif(&mut self, motif: &str) {
+        let pris = crate::idees::selectionner(motif, self.entrees.iter().map(|e| &*e.nom));
+        let Some(&premier) = pris.first() else {
+            self.annoncer("AUCUN ÉLÉMENT NE CORRESPOND : CHANGEZ LE MOTIF", true);
+            return;
+        };
+        let n = pris.len();
+        self.marques = pris.into_iter().collect();
+        self.selection = Some(premier);
+        self.ancre = premier;
+        self.oublier_nouveaux_choisis();
+        self.montrer_selection();
+        let s = if n > 1 { "S" } else { "" };
+        self.annoncer(format!("{n} ÉLÉMENT{s} SÉLECTIONNÉ{s}"), false);
+    }
+
+    /// N28 : le dossier d'« ouvrir ici dans » : le seul dossier choisi, sinon le dossier affiché. Jamais un serveur SFTP ni
+    /// une entrée d'archive.
+    pub fn dossier_a_ouvrir(&self) -> Option<String> {
+        let choisi = self
+            .selection
+            .filter(|i| self.marques.len() == 1 && self.marques.contains(i) && !matches!(self.emplacement, Emplacement::Archive { .. }))
+            .and_then(|i| self.entrees.get(i))
+            .filter(|e| matches!(e.genre, Genre::Dossier | Genre::Disque { .. }))
+            .and_then(|e| self.chemin_de(e));
+        choisi.or_else(|| self.dossier_ici()).filter(|d| !d.is_empty() && outils::dossier_local_pour_argument(d))
+    }
+
+    /// N4 : calcule le SHA-256 en arrière-plan et le compare. Échap, une autre vérification ou la fermeture de l'onglet
+    /// l'abandonnent.
+    pub fn verifier_empreinte(&mut self, hwnd: HWND, chemin: String, nom: String, attendue: String) {
+        let arret = Arc::new(AtomicBool::new(false));
+        self.verification = Some(Annulable(arret.clone()));
+        let nom = nom.to_uppercase();
+        self.annoncer(format!("VÉRIFICATION DE {nom}… · ÉCHAP : ANNULER"), false);
+        let fenetre = hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let (message, erreur) = match outils::empreinte_annulable(&chemin, &arret) {
+                Ok(Some(h)) => crate::idees::verdict(&h, &attendue, &nom),
+                Ok(None) => return,
+                Err(_) => (format!("LECTURE IMPOSSIBLE DE {nom} : VÉRIFIEZ LES DROITS PUIS RÉESSAYEZ"), true),
+            };
+            if !arret.load(Ordering::Relaxed) {
+                poster_fini(fenetre, Fini { message, erreur, copier: None, lancer: None });
+            }
+        });
+    }
+
+    /// Vrai si un calcul d'empreinte tournait encore : il est abandonné
+    pub fn annuler_verification(&mut self) -> bool {
+        // Le fil garde une copie du drapeau tant qu'il calcule
+        let en_cours = self.verification.take().is_some_and(|v| Arc::strong_count(&v.0) > 1);
+        if en_cours {
+            self.annoncer("VÉRIFICATION ANNULÉE", false);
+        }
+        en_cours
+    }
+
     pub fn copier_chemin(&mut self, hwnd: HWND) {
         let chemins = self.chemins_choisis();
         let texte = if chemins.is_empty() { self.dossier().unwrap_or_default().to_string() } else { chemins.join("\r\n") };
-        if !texte.is_empty() {
-            operations::copier_texte(hwnd, &texte);
-            self.annoncer("CHEMIN COPIE", false);
-            toaster("Chemin copié");
+        if texte.is_empty() {
+            self.annoncer("PAS DE CHEMIN DE FICHIER ICI : OUVREZ UN DOSSIER DU PC", true);
+            return;
         }
+        operations::copier_texte(hwnd, &texte);
+        self.annoncer("CHEMIN COPIÉ", false);
+        toaster("Chemin copié");
     }
 
     pub fn nouveau_dossier(&mut self) {
@@ -2379,7 +2910,7 @@ impl App {
     pub fn basculer_melange(&mut self) {
         self.tri = (self.tri.0, !self.tri.1, !self.tri.2);
         self.trier_par(self.tri.0);
-        self.annoncer(if self.tri.2 { "FICHIERS ET DOSSIERS MELANGES" } else { "DOSSIERS D'ABORD" }, false);
+        self.annoncer(if self.tri.2 { "FICHIERS ET DOSSIERS MÉLANGES" } else { "DOSSIERS D'ABORD" }, false);
     }
 
     pub fn inverser_selection(&mut self) {
@@ -2451,6 +2982,7 @@ impl App {
                 proposer_annulation(crate::pastilles::nom_court("RENOMMÉ", 1));
                 // Les groupes suivent le nouveau nom
                 crate::groupes::suivre(&dossier::joindre(&d, &ed.original), &dossier::joindre(&d, &nouveau));
+                self.relire_epingles();
                 // Le nouveau nom est resélectionné à l'actualisation
                 if let Some(e) = self.entrees.get_mut(ed.index) {
                     e.nom = nouveau.clone();
@@ -2514,8 +3046,22 @@ impl App {
     pub fn ouvrir_epingle(&mut self, hwnd: HWND, i: usize) {
         if let Some(f) = self.epingles.get(i) {
             let emp = f.emplacement.clone();
+            // Dossier local disparu (renommé hors de SpaceFiles, supprimé) : on le dit au lieu d'ouvrir une erreur. Les chemins
+            // réseau ne sont pas sondés ici (un partage lent gèlerait l'interface).
+            if let Emplacement::Dossier(c) = &emp {
+                if !c.starts_with("\\\\") && !operations::est_dossier(c) {
+                    let nom = f.nom.clone();
+                    self.annoncer(format!("ÉPINGLE INTROUVABLE · {nom} · CHEMIN DISPARU"), true);
+                    return;
+                }
+            }
             self.naviguer(hwnd, emp);
         }
+    }
+
+    /// Relit les épingles des réglages (après un renommage qui les a réécrites)
+    pub fn relire_epingles(&mut self) {
+        self.epingles = crate::fenetre::epingles_volet();
     }
 
     pub fn ouvrir_favori(&mut self, hwnd: HWND, i: usize) {
@@ -2574,7 +3120,7 @@ impl App {
     pub fn avec_chronologie(&self) -> bool {
         crate::reglages::CHRONOLOGIE.load(Ordering::Relaxed)
             && self.affichage != Affichage::Colonnes
-            && !matches!(self.emplacement, Emplacement::CePC | Emplacement::Reglages | Emplacement::Espace | Emplacement::Serveur(_) | Emplacement::Doublons(_))
+            && !matches!(self.emplacement, Emplacement::CePC | Emplacement::Reglages | Emplacement::Espace | Emplacement::Serveur(_) | Emplacement::Doublons(_) | Emplacement::Orphelins(_))
     }
 
     /// Le filtre a changé : la liste se réduit tout de suite, la première entrée est choisie
@@ -2716,7 +3262,7 @@ impl App {
     pub fn basculer_tailles(&mut self, hwnd: HWND) {
         self.tailles = !self.tailles;
         if self.tailles {
-            self.annoncer("TAILLES DES DOSSIERS · CALCUL EN ARRIERE-PLAN", false);
+            self.annoncer("TAILLES DES DOSSIERS · CALCUL EN ARRIÈRE-PLAN", false);
             self.lancer_tailles(hwnd);
         } else {
             TAILLES.fetch_add(1, Ordering::SeqCst);
@@ -2759,8 +3305,8 @@ impl App {
             return;
         }
         let (fenetre, n) = (hwnd.0 as isize, self.numero_fond);
-        std::thread::spawn(move || unsafe {
-            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        std::thread::spawn(move || {
+            let _com = crate::systeme::GardeCom::apartement();
             let mut lot = Vec::new();
             let total = chemins.len();
             for (k, c) in chemins.into_iter().enumerate() {
@@ -2785,7 +3331,7 @@ impl App {
         let mut refuses = 0;
         for (nom, dest) in v {
             // Le dossier d'arrivée est créé s'il manque, mais son dernier niveau seulement : une faute de frappe plus haut ne crée rien
-            if !std::path::Path::new(&dest).is_dir() && std::fs::create_dir(&dest).is_err() {
+            if !operations::est_dossier(&dest) && std::fs::create_dir(&dest).is_err() {
                 refuses += 1;
                 continue;
             }
@@ -2800,7 +3346,7 @@ impl App {
             self.lancer_operation(hwnd, operations::Genre::Deplacer, sources, Some(dest), Trace::Noter);
         }
         if refuses > 0 {
-            self.annoncer(format!("{} RANGE{} · {refuses} DOSSIER(S) D'ARRIVEE INTROUVABLE(S)", Self::pluriel(n, "ÉLÉMENT"), if n > 1 { "S" } else { "" }), true);
+            self.annoncer(format!("{} RANGÉ{} · {refuses} DOSSIER(S) D'ARRIVÉE INTROUVABLE(S)", Self::pluriel(n, "ÉLÉMENT"), if n > 1 { "S" } else { "" }), true);
         } else if n > 0 {
             self.annoncer(format!("RANGEMENT · {} (CTRL+Z POUR ANNULER)", Self::pluriel(n, "ÉLÉMENT")), false);
         }
@@ -2814,13 +3360,13 @@ impl App {
         };
         let r = crate::reglages::actuels();
         if r.regles.is_empty() {
-            self.annoncer("AUCUNE REGLE : PALETTE › REGLE DE RANGEMENT…", true);
+            self.annoncer("AUCUNE RÈGLE : PALETTE › RÈGLE DE RANGEMENT…", true);
             return;
         }
         let fichiers: Vec<(String, u64)> = self.tout.iter().filter(|e| matches!(e.genre, Genre::Fichier)).map(|e| (e.nom.clone(), e.modif)).collect();
         let v = crate::rangement::choisir(&r.regles, &fichiers, crate::systeme::maintenant(), &d);
         if v.is_empty() {
-            self.annoncer("AUCUNE REGLE NE S'APPLIQUE ICI", false);
+            self.annoncer("AUCUNE RÈGLE NE S'APPLIQUE ICI", false);
         } else {
             self.ranger(hwnd, &d, v);
         }
@@ -2846,7 +3392,7 @@ impl App {
         }
         let n = v.len();
         self.lancer_operation(hwnd, operations::Genre::Corbeille, v, None, Trace::Noter);
-        self.annoncer(format!("NETTOYAGE DES TELECHARGEMENTS · {} A LA CORBEILLE (CTRL+Z POUR ANNULER)", Self::pluriel(n, "ÉLÉMENT")), false);
+        self.annoncer(format!("NETTOYAGE DES TÉLÉCHARGEMENTS · {} À LA CORBEILLE (CTRL+Z POUR ANNULER)", Self::pluriel(n, "ÉLÉMENT")), false);
     }
 
     /// Dossier Téléchargements : badges DEJA INSTALLE et COPIE SUR LE PC, lus en fond
@@ -2950,7 +3496,7 @@ impl App {
         for n in &noms {
             self.tailles_connues.remove(&dossier::joindre(&d, n).to_lowercase());
         }
-        self.annoncer(format!("TAILLE DE {} · CALCUL EN ARRIERE-PLAN", Self::pluriel(noms.len(), "DOSSIER")), false);
+        self.annoncer(format!("TAILLE DE {} · CALCUL EN ARRIÈRE-PLAN", Self::pluriel(noms.len(), "DOSSIER")), false);
         self.lancer_tailles_de(hwnd, d, noms);
     }
 
@@ -3017,12 +3563,19 @@ impl App {
 
     fn charger_miller_parent(&mut self, hwnd: HWND) {
         self.miller_parent.clear();
+        self.miller_parent_etat = EtatColonne::Repos;
+        self.miller_parent_demande = None;
         let Some(p) = self.emplacement.parent() else { return };
+        self.miller_parent_etat = EtatColonne::Lecture;
+        let cle = format!("{p:?}");
+        self.miller_parent_demande = Some(cle.clone());
         let (fenetre, n, caches) = (hwnd.0 as isize, self.numero_fond, self.caches);
         std::thread::spawn(move || {
-            let mut v = dossier::lire(&p, caches).unwrap_or_default();
-            dossier::trier(&mut v, Colonne::Nom, true, false);
-            poster(fenetre, WM_FOND, MessageFond { numero: n, quoi: Fond::MillerParent(v) });
+            let lu = dossier::lire(&p, caches).map(|mut v| {
+                dossier::trier(&mut v, Colonne::Nom, true, false);
+                v
+            });
+            poster(fenetre, WM_FOND, MessageFond { numero: n, quoi: Fond::MillerParent(cle, lu) });
         });
     }
 
@@ -3035,12 +3588,16 @@ impl App {
         }
         self.miller_demande = cle.clone();
         self.miller_enfant.clear();
+        self.miller_enfant_etat = EtatColonne::Repos;
         let Some(emp) = sujet else { return };
+        self.miller_enfant_etat = EtatColonne::Lecture;
         let (fenetre, n, caches, cle) = (hwnd.0 as isize, self.numero_fond, self.caches, cle.unwrap_or_default());
         std::thread::spawn(move || {
-            let mut v = dossier::lire(&emp, caches).unwrap_or_default();
-            dossier::trier(&mut v, Colonne::Nom, true, false);
-            poster(fenetre, WM_FOND, MessageFond { numero: n, quoi: Fond::MillerEnfant(cle, v) });
+            let lu = dossier::lire(&emp, caches).map(|mut v| {
+                dossier::trier(&mut v, Colonne::Nom, true, false);
+                v
+            });
+            poster(fenetre, WM_FOND, MessageFond { numero: n, quoi: Fond::MillerEnfant(cle, lu) });
         });
     }
 
@@ -3057,10 +3614,31 @@ impl App {
             return false;
         }
         match m.quoi {
-            Fond::MillerParent(v) => self.miller_parent = v,
-            Fond::MillerEnfant(cle, v) => {
+            Fond::MillerParent(cle, lu) => {
+                // Réponse d'un parent qui n'est plus le bon (on a changé de dossier entre-temps) : ignorée
+                if self.miller_parent_demande.as_deref() == Some(cle.as_str()) {
+                    match lu {
+                        Ok(v) => {
+                            self.miller_parent = v;
+                            self.miller_parent_etat = EtatColonne::Repos;
+                        }
+                        // L'erreur vide la liste : sinon l'ancien parent restait affiché sous le message d'échec
+                        Err(e) => {
+                            self.miller_parent.clear();
+                            self.miller_parent_etat = EtatColonne::Echec(e);
+                        }
+                    }
+                }
+            }
+            Fond::MillerEnfant(cle, lu) => {
                 if self.miller_demande.as_deref() == Some(cle.as_str()) {
-                    self.miller_enfant = v;
+                    match lu {
+                        Ok(v) => {
+                            self.miller_enfant = v;
+                            self.miller_enfant_etat = EtatColonne::Repos;
+                        }
+                        Err(e) => self.miller_enfant_etat = EtatColonne::Echec(e),
+                    }
                 }
             }
             Fond::Metas(v, fin) => {
@@ -3142,7 +3720,7 @@ impl App {
         match &self.emplacement {
             Emplacement::Dossier(c) | Emplacement::Recherche { racine: c, .. } => Some(c.clone()),
             Emplacement::Archive { fichier, .. } => Some(dossier::dossier_de(fichier).to_string()),
-            Emplacement::Globale { .. } | Emplacement::Groupe(_) | Emplacement::Recents | Emplacement::Doublons(_) => self.selection.and_then(|i| self.entrees.get(i)).and_then(|e| e.parent.as_deref().map(str::to_string)),
+            Emplacement::Globale { .. } | Emplacement::Groupe(_) | Emplacement::Recents | Emplacement::Doublons(_) | Emplacement::Orphelins(_) => self.selection.and_then(|i| self.entrees.get(i)).and_then(|e| e.parent.as_deref().map(str::to_string)),
             _ => None,
         }
     }
@@ -3158,7 +3736,7 @@ impl App {
         }
         let texte: Vec<String> = chemins.iter().map(|c| if wsl { outils::chemin_wsl(c) } else { outils::chemin_unix(c) }).collect();
         operations::copier_texte(hwnd, &texte.join("\n"));
-        self.annoncer(format!("COPIE : {}", texte[0]), false);
+        self.annoncer(format!("COPIÉ : {}", texte[0]), false);
     }
 
     /// SHA-256 du fichier qui a le focus, calculé en arrière-plan puis copié
@@ -3171,15 +3749,15 @@ impl App {
         }
         let marques: Vec<&String> = chemins.iter().filter(|c| outils::origine_internet(c).is_some()).collect();
         if marques.is_empty() {
-            self.annoncer("RIEN A DEBLOQUER : AUCUN FICHIER MARQUE INTERNET", false);
+            self.annoncer("RIEN À DÉBLOQUER : AUCUN FICHIER MARQUÉ INTERNET", false);
             return;
         }
         let faits = marques.iter().filter(|c| outils::debloquer(c).is_ok()).count();
         let echecs = marques.len() - faits;
         if echecs > 0 {
-            self.annoncer(format!("{faits} DEBLOQUE{} · {echecs} REFUSE{} (DROITS ?)", if faits > 1 { "S" } else { "" }, if echecs > 1 { "S" } else { "" }), true);
+            self.annoncer(format!("{faits} DÉBLOQUÉ{} · {echecs} REFUSÉ{} · VÉRIFIEZ LES DROITS DES FICHIERS", if faits > 1 { "S" } else { "" }, if echecs > 1 { "S" } else { "" }), true);
         } else {
-            self.annoncer(format!("{faits} FICHIER{} DEBLOQUE{}", if faits > 1 { "S" } else { "" }, if faits > 1 { "S" } else { "" }), false);
+            self.annoncer(format!("{faits} FICHIER{} DÉBLOQUÉ{}", if faits > 1 { "S" } else { "" }, if faits > 1 { "S" } else { "" }), false);
         }
     }
 
@@ -3189,12 +3767,15 @@ impl App {
             self.annoncer("CHOISISSEZ UN FICHIER", true);
             return;
         };
-        let Some(chemin) = self.chemin_de(e) else { return };
+        let Some(chemin) = self.chemin_de(e) else {
+            self.annoncer("PAS DE FICHIER DU PC ICI : COPIEZ-LE D'ABORD SUR LE PC", true);
+            return;
+        };
         let nom = e.nom.to_uppercase();
         self.annoncer(format!("RECHERCHE DE CE QUI UTILISE {nom}…"), false);
         tache(hwnd, move || {
             let qui = outils::programmes_sur(&chemin);
-            let message = if qui.is_empty() { format!("PERSONNE N'UTILISE {nom} (OU WINDOWS NE LE DIT PAS)") } else { format!("{nom} EST UTILISE PAR : {}", qui.join(", ").to_uppercase()) };
+            let message = if qui.is_empty() { format!("PERSONNE N'UTILISE {nom} (OU WINDOWS NE LE DIT PAS)") } else { format!("{nom} EST UTILISÉ PAR : {} · FERMEZ-LE VOUS-MÊME", qui.join(", ").to_uppercase()) };
             Fini { message, erreur: false, copier: None, lancer: None }
         });
     }
@@ -3204,7 +3785,10 @@ impl App {
             self.annoncer("CHOISISSEZ UN FICHIER", true);
             return;
         };
-        let Some(chemin) = self.chemin_de(e) else { return };
+        let Some(chemin) = self.chemin_de(e) else {
+            self.annoncer("PAS DE FICHIER DU PC ICI : COPIEZ-LE D'ABORD SUR LE PC", true);
+            return;
+        };
         let nom = e.nom.to_uppercase();
         self.annoncer(format!("SHA-256 DE {nom}…"), false);
         tache(hwnd, move || match outils::empreinte(&chemin) {
@@ -3222,15 +3806,205 @@ impl App {
             return;
         }
         let total = chemins.len();
-        self.annoncer(format!("{} · {total} IMAGE{}…", t.libelle(), if total > 1 { "S" } else { "" }), false);
+        self.annoncer(format!("{} · {}…", t.libelle(), Self::pluriel(total, "IMAGE")), false);
         tache(hwnd, move || {
-            let (n, erreur) = crate::images::traiter_tout(&chemins, t);
-            match erreur {
+            let lot = crate::images::traiter_tout(&chemins, t, None, &std::sync::atomic::AtomicBool::new(false), &mut |_| {});
+            let n = lot.faits.len();
+            let images = Self::pluriel(n, "IMAGE");
+            let fond = if lot.fonds > 0 { " · TRANSPARENCE REMPLACÉE PAR UN FOND BLANC" } else { "" };
+            match lot.erreur {
                 Some(e) if n == 0 => Fini { message: e, erreur: true, copier: None, lancer: None },
-                Some(e) => Fini { message: format!("{n} IMAGE{} SUR {total} · {e}", if n > 1 { "S" } else { "" }), erreur: true, copier: None, lancer: None },
-                None => Fini { message: format!("{n} IMAGE{} CREEE{}", if n > 1 { "S" } else { "" }, if n > 1 { "S" } else { "" }), erreur: false, copier: None, lancer: None },
+                Some(e) => Fini { message: format!("{images} SUR {total} · {e}{fond}"), erreur: true, copier: None, lancer: None },
+                None => Fini { message: format!("{images} CRÉÉE{}{fond}", if n > 1 { "S" } else { "" }), erreur: false, copier: None, lancer: None },
             }
         });
+    }
+
+    /// « CONVERTIR EN … » : la carte pour les images ou les fichiers audio choisis ; `None` (et la raison dans la barre d'état)
+    /// s'il n'y a rien à convertir vers ce format
+    pub fn ouvrir_conversion(&mut self, sortie: Sortie) -> Option<Carte> {
+        if self.emplacement == Emplacement::Corbeille {
+            self.annoncer("RESTAUREZ D'ABORD LE FICHIER POUR LE CONVERTIR", true);
+            return None;
+        }
+        if let Sortie::Document(d) = sortie {
+            return self.ouvrir_conversion_document(d);
+        }
+        use crate::media_ffmpeg as media;
+        // (extension, chemin) des fichiers choisis
+        let choisis: Vec<(String, String)> = self.choisis().into_iter().map(|i| &self.entrees[i]).filter(|e| !e.est_conteneur()).filter_map(|e| Some((e.ext.clone(), self.chemin_de(e)?))).collect();
+        let a = |n: media::Nature| choisis.iter().any(|(e, _)| media::nature(e) == n);
+        // « CONVERTIR EN MP3 » (ou WAV, M4A, FLAC, GIF) sur une vidéo, un OGG ou un OPUS : c'est ffmpeg qui répond
+        let sortie = match sortie {
+            Sortie::Audio(k) if a(media::Nature::Video) || a(media::Nature::AudioFfmpeg) => media::equivalent_audio(k).map_or(sortie, Sortie::Media),
+            Sortie::Image(crate::images::Traitement::Vers(k))
+                if crate::images::CANDIDATS.get(k).is_some_and(|c| c.nom == "GIF") && a(media::Nature::Video) && !choisis.iter().any(|(e, _)| crate::images::est_image(e)) =>
+            {
+                Sortie::Media(media::GIF)
+            }
+            _ => sortie,
+        };
+        if let Sortie::Media(k) = sortie {
+            return self.ouvrir_conversion_ffmpeg(k, choisis);
+        }
+        let audio = matches!(sortie, Sortie::Audio(_));
+        let convertible = |ext: &str| if audio { crate::audio::est_audio(ext) } else { crate::images::est_image(ext) };
+        let chemins: Vec<String> = choisis.into_iter().filter(|(e, _)| convertible(e)).map(|(_, c)| c).collect();
+        let refus = if chemins.is_empty() {
+            Some(if audio { "CHOISISSEZ DES FICHIERS AUDIO (MP3, WAV, M4A…)" } else { "CHOISISSEZ DES IMAGES (JPG, PNG, HEIC…)" })
+        } else {
+            match sortie {
+                Sortie::Audio(k) if !crate::audio::format_propose(k) => Some(crate::audio::motif_refus()),
+                Sortie::Image(crate::images::Traitement::Vers(k)) if crate::images::format_propose(k).is_none() => Some("FORMAT NON DISPONIBLE SUR CE PC · CHOISISSEZ UN AUTRE FORMAT"),
+                _ if crate::audio::en_cours() => Some("UNE CONVERSION EST DÉJÀ EN COURS"),
+                _ => None,
+            }
+        };
+        if let Some(r) = refus {
+            self.annoncer(r, true);
+            return None;
+        }
+        Some(Carte::nouvelle(sortie, chemins))
+    }
+
+    /// Carte d'une conversion de documents : les éléments choisis que cette conversion prend, dans l'ordre affiché. Le 7z prend
+    /// aussi les dossiers ; rien ne se convertit depuis une archive ouverte ou un serveur (les fichiers n'y sont pas)
+    fn ouvrir_conversion_document(&mut self, d: crate::documents::Doc) -> Option<Carte> {
+        use crate::documents::Doc;
+        let distants = matches!(self.emplacement, Emplacement::Archive { .. } | Emplacement::Sftp { .. });
+        let chemins: Vec<String> = self
+            .choisis()
+            .into_iter()
+            .map(|i| &self.entrees[i])
+            .filter(|e| !distants && !matches!(e.genre, Genre::Disque { .. }) && d.accepte(&e.ext, e.est_conteneur()))
+            .filter_map(|e| self.chemin_de(e))
+            .collect();
+        let refus = if chemins.is_empty() {
+            Some(match d {
+                Doc::PdfPng | Doc::PdfJpg => "CHOISISSEZ UN PDF",
+                Doc::ImagesPdf => "CHOISISSEZ DES IMAGES (JPG, PNG, HEIC…)",
+                Doc::SeptZ => "CHOISISSEZ DES FICHIERS OU DES DOSSIERS",
+                Doc::CsvJson => "CHOISISSEZ UN FICHIER CSV",
+                Doc::TextePdf => "CHOISISSEZ UN FICHIER TXT, MD OU HTML",
+            })
+        } else if d == Doc::SeptZ && chemins.len() == 1 && chemins[0].to_ascii_lowercase().ends_with(".7z") {
+            Some("DÉJÀ DANS CE FORMAT · CHOISISSEZ UN ZIP OU DES FICHIERS")
+        } else if crate::audio::en_cours() {
+            Some("UNE CONVERSION EST DÉJÀ EN COURS")
+        } else {
+            None
+        };
+        if let Some(r) = refus {
+            self.annoncer(r, true);
+            return None;
+        }
+        Some(Carte::nouvelle(Sortie::Document(d), chemins))
+    }
+
+    /// Carte d'une conversion par ffmpeg (rang dans `media_ffmpeg::FORMATS`) ; ffmpeg absent : la carte de consentement de C4
+    fn ouvrir_conversion_ffmpeg(&mut self, rang: usize, choisis: Vec<(String, String)>) -> Option<Carte> {
+        use crate::media_ffmpeg as media;
+        let format = media::FORMATS.get(rang)?;
+        let deja = choisis.iter().any(|(e, _)| e.eq_ignore_ascii_case(format.ext));
+        let chemins: Vec<String> = choisis.into_iter().filter(|(e, _)| media::accepte(rang, e)).map(|(_, c)| c).collect();
+        let (installe, telechargement) = crate::ffmpeg::situation();
+        let refus = if chemins.is_empty() {
+            Some(match rang {
+                _ if deja => "DÉJÀ DANS CE FORMAT · CHOISISSEZ UN AUTRE FORMAT",
+                media::MP4 | media::MKV | media::WEBM | media::GIF => "CHOISISSEZ DES VIDÉOS (MP4, MKV, MOV…)",
+                media::MP3 => "CHOISISSEZ DES VIDÉOS OU DES FICHIERS AUDIO",
+                _ => "CHOISISSEZ DES FICHIERS AUDIO (MP3, OGG, OPUS…)",
+            })
+        } else if telechargement {
+            Some("FFMPEG EN COURS DE TÉLÉCHARGEMENT · RÉESSAYEZ ENSUITE")
+        } else if !installe {
+            return Some(Carte::nouvelle(Sortie::Ffmpeg(crate::ffmpeg::Action::Telecharger), Vec::new()));
+        } else if crate::audio::en_cours() {
+            Some("UNE CONVERSION EST DÉJÀ EN COURS")
+        } else {
+            None
+        };
+        if let Some(r) = refus {
+            self.annoncer(r, true);
+            return None;
+        }
+        Some(Carte::nouvelle(Sortie::Media(rang), chemins))
+    }
+
+    /// Carte de ffmpeg acceptée : téléchargement dans un fil (avancement et fin par `WM_FFMPEG`), ou suppression
+    pub fn agir_ffmpeg(&mut self, hwnd: HWND, action: crate::ffmpeg::Action) {
+        match action {
+            crate::ffmpeg::Action::Telecharger => match crate::ffmpeg::demarrer(hwnd) {
+                Ok(()) => self.annoncer("TÉLÉCHARGEMENT DE FFMPEG…", false),
+                Err(m) => self.annoncer(m, true),
+            },
+            crate::ffmpeg::Action::Supprimer => match crate::ffmpeg::supprimer() {
+                Ok(m) => self.annoncer(m, false),
+                Err(m) => self.annoncer(m, true),
+            },
+        }
+    }
+
+    /// Lance le lot validé dans la carte, dans un fil de travail : avancement par `WM_AUDIO`, fin par `WM_CONVERSION`
+    pub fn lancer_conversion(&mut self, hwnd: HWND, carte: Carte) {
+        if !crate::audio::commencer() {
+            self.annoncer("UNE CONVERSION EST DÉJÀ EN COURS", true);
+            return;
+        }
+        let total = carte.chemins.len();
+        self.annoncer(format!("CONVERSION EN {} · {}…", carte.sortie.nom(), Self::pluriel(total, "FICHIER")), false);
+        let fenetre = hwnd.0 as isize;
+        // `thread::spawn` paniquerait faute de fil, et l'application se fermerait
+        let lance = std::thread::Builder::new().spawn(move || {
+            let mut dernier = None;
+            let fin = crate::carte_conversion::executer(&carte, crate::audio::drapeau_annuler(), &mut |i, p| {
+                // Un message tous les 5 % au plus
+                let pas = Some((i, p.map(|p| p / 5)));
+                if pas != dernier {
+                    dernier = pas;
+                    let pourcentage = p.map_or(SANS_POURCENTAGE, |p| p as usize);
+                    // SAFETY: aucun pointeur dans le message ; fenêtre détruite : l'envoi échoue sans effet
+                    let _ = unsafe { PostMessageW(HWND(fenetre as *mut _), WM_AUDIO, WPARAM(pourcentage), LPARAM(((i << 16) | total.min(0xFFFF)) as isize)) };
+                }
+            });
+            // La place n'est rendue qu'une fois le lot entier fini : rendue plus tôt, un nouveau lot effacerait la demande d'annulation
+            crate::audio::rendre_la_place();
+            let p = Box::into_raw(Box::new(fin));
+            // SAFETY: la boîte est reprise par le fil d'interface (`bras_conversion` ou `liberer_charge`), ou ici si l'envoi échoue
+            unsafe {
+                if PostMessageW(HWND(fenetre as *mut _), WM_CONVERSION, WPARAM(0), LPARAM(p as isize)).is_err() {
+                    drop(Box::from_raw(p));
+                }
+            }
+        });
+        if lance.is_err() {
+            crate::audio::rendre_la_place();
+            self.annoncer("CONVERSION IMPOSSIBLE · FERMEZ DES APPLICATIONS ET RÉESSAYEZ", true);
+        }
+    }
+
+    /// Fin d'un lot de conversion : message, fichiers créés sélectionnés, puis les originaux à la Corbeille (annulable) si la
+    /// case était cochée
+    pub fn fin_conversion(&mut self, hwnd: HWND, fin: FinConversion) {
+        if let Some(premier) = fin.crees.first() {
+            let dossier = dossier::dossier_de(premier).to_string();
+            let noms = fin.crees.iter().filter(|c| dossier::dossier_de(c).eq_ignore_ascii_case(&dossier)).filter_map(|c| c.rsplit('\\').next().map(str::to_string)).collect();
+            self.a_selectionner = Some((dossier, noms));
+        }
+        let originaux = crate::carte_conversion::encore_remplaces(&fin.a_jeter);
+        // Jamais de Corbeille différée : mise en file, elle partirait plus tard sans revérifier les fichiers créés
+        let attendrait = self.operation.is_some() || self.conflits.is_some() || !place_pour_une_operation(operations_actives());
+        if originaux.is_empty() {
+            self.annoncer(fin.message, fin.erreur);
+        } else if attendrait {
+            let gardes = if originaux.len() > 1 { "ORIGINAUX CONSERVÉS" } else { "ORIGINAL CONSERVÉ" };
+            self.annoncer(format!("{} · {gardes} : UNE OPÉRATION EST EN COURS, SUPPRIMEZ-LES ENSUITE", fin.message), fin.erreur);
+        } else {
+            self.annoncer(fin.message.clone(), fin.erreur);
+            self.conversion_a_dire = Some((originaux.clone(), fin.message, fin.erreur));
+            self.supprimer_chemins(hwnd, originaux);
+        }
+        self.actualiser(hwnd);
     }
 
     /// SFTP : télécharge les éléments choisis dans le dossier Téléchargements
@@ -3242,9 +4016,9 @@ impl App {
             return;
         }
         let (hote, n) = (hote.clone(), distants.len());
-        self.annoncer(format!("TELECHARGEMENT DE {}…", Self::pluriel(n, "ÉLÉMENT")), false);
+        self.annoncer(format!("TÉLÉCHARGEMENT DE {}…", Self::pluriel(n, "ÉLÉMENT")), false);
         tache(hwnd, move || match crate::sftp::telecharger(&hote, &distants, &dest) {
-            Ok(()) => Fini { message: format!("{} DANS TELECHARGEMENTS", Self::pluriel(n, "ÉLÉMENT")), erreur: false, copier: None, lancer: None },
+            Ok(()) => Fini { message: format!("{} DANS TÉLÉCHARGEMENTS", Self::pluriel(n, "ÉLÉMENT")), erreur: false, copier: None, lancer: None },
             Err(e) => Fini { message: e, erreur: true, copier: None, lancer: None },
         });
     }
@@ -3278,7 +4052,10 @@ impl App {
             let nom = crate::archive::nom_libre(&d, &base, "");
             self.annoncer(format!("EXTRACTION VERS {}…", nom.to_uppercase()), false);
             tache(hwnd, move || {
-                let bruts = crate::archive::bruts(&fichier, &choisis);
+                let bruts = match bruts_ou_refus(&fichier, &choisis) {
+                    Ok(b) => b,
+                    Err(e) => return Fini { message: e, erreur: true, copier: None, lancer: None },
+                };
                 match crate::archive::extraire(&fichier, &bruts, &dossier::joindre(&d, &nom)) {
                     Ok(()) => Fini { message: format!("EXTRAIT DANS {}", nom.to_uppercase()), erreur: false, copier: None, lancer: None },
                     Err(e) => Fini { message: e, erreur: true, copier: None, lancer: None },
@@ -3292,20 +4069,23 @@ impl App {
             return;
         }
         self.annoncer(format!("EXTRACTION DE {} ARCHIVE(S)…", archives.len()), false);
+        let fenetre = hwnd.0 as isize;
         tache(hwnd, move || {
             let mut faits = Vec::new();
             for a in &archives {
                 let d = dossier::dossier_de(a).to_string();
                 let nom = crate::archive::nom_libre(&d, &crate::archive::sans_extension(a.rsplit('\\').next().unwrap_or(a)), "");
                 if let Err(e) = crate::archive::extraire(a, &[], &dossier::joindre(&d, &nom)) {
-                    return Fini { message: e, erreur: true, copier: None, lancer: None };
+                    // Arrêt au premier échec : dire ce qui est déjà extrait (QFN5-c)
+                    let message = if faits.is_empty() { e } else { format!("{e} · {} / {} ARCHIVES EXTRAITES ({})", faits.len(), archives.len(), faits.join(", ")) };
+                    return Fini { message, erreur: true, copier: None, lancer: None };
                 }
                 faits.push(nom.to_uppercase());
             }
             let nettoyer = crate::reglages::actuels().nettoyer_archives;
             let jetees: Vec<String> = archives.iter().filter(|a| nettoyer && crate::systeme::dossier_telechargements(dossier::dossier_de(a))).cloned().collect();
-            let jete = !jetees.is_empty() && crate::telechargements::a_la_corbeille(&jetees);
-            Fini { message: format!("EXTRAIT DANS {}{}", faits.join(", "), if jete { " · ARCHIVE A LA CORBEILLE" } else { "" }), erreur: false, copier: None, lancer: None }
+            let jete = !jetees.is_empty() && crate::telechargements::a_la_corbeille(&jetees, fenetre);
+            Fini { message: format!("EXTRAIT DANS {}{}", faits.join(", "), if jete { " · ARCHIVE À LA CORBEILLE" } else { "" }), erreur: false, copier: None, lancer: None }
         });
     }
 
@@ -3322,7 +4102,7 @@ impl App {
                 Some(Balise::Rouge) => format!("BALISE ROUGE · {n}"),
                 Some(Balise::Blanc) => format!("BALISE BLANCHE · {n}"),
                 Some(Balise::Gris) => format!("BALISE GRISE · {n}"),
-                None => format!("BALISE RETIREE · {n}"),
+                None => format!("BALISE RETIRÉE · {n}"),
             },
             false,
         );
@@ -3336,7 +4116,7 @@ impl App {
         }
         let pose = crate::etiquettes::basculer(&chemins, n);
         let nb = chemins.len();
-        self.annoncer(if pose { format!("ETIQUETTE {n} · {nb}") } else { format!("ETIQUETTE {n} RETIREE · {nb}") }, false);
+        self.annoncer(if pose { format!("ÉTIQUETTE {n} · {nb}") } else { format!("ÉTIQUETTE {n} RETIRÉE · {nb}") }, false);
     }
 
     /// Fichier trouvé ailleurs (palette, index) : son dossier s'ouvre et il est choisi
@@ -3381,25 +4161,37 @@ impl App {
         Some(Lot::nouveau(d, noms, dates))
     }
 
-    /// Applique le renommage par lot
-    pub fn appliquer_lot(&mut self, hwnd: HWND, lot: &Lot) -> Result<usize, String> {
-        let nouveaux = lot.apercu()?;
+    /// Applique le renommage par lot. En erreur : (nombre déjà renommé, message). Un échec partiel garde ce qui a réussi,
+    /// annulable, et relit le dossier (QFN5-d) ; seul « rien renommé » laisse l'appelant rouvrir le formulaire.
+    pub fn appliquer_lot(&mut self, hwnd: HWND, lot: &Lot) -> Result<usize, (usize, String)> {
+        let nouveaux = lot.apercu().map_err(|e| (0, e))?;
         let paires: Vec<(String, String)> = lot.noms.iter().cloned().zip(nouveaux.iter().cloned()).filter(|(a, b)| a != b).collect();
         if paires.is_empty() {
             return Ok(0);
         }
-        crate::lot::renommer(&lot.dossier, &paires)?;
-        historique::noter(Action::RenommageLot { dossier: lot.dossier.clone(), paires: paires.clone() });
-        proposer_annulation(crate::pastilles::nom_court("RENOMMÉ", paires.len()));
-        self.marques.clear();
-        self.selection = None;
-        self.a_reselectionner = nouveaux;
-        let n = paires.len();
-        // Relecture complète (pas une actualisation) : les nouveaux noms sont choisis
-        self.generation = numero();
-        lancer_lecture(hwnd, self.generation, false, false, self.emplacement.clone(), self.caches, self.tri);
-        Ok(n)
+        let (faits, erreur) = crate::lot::renommer_en_detail(&lot.dossier, &paires);
+        if !faits.is_empty() {
+            self.relire_epingles();
+            historique::noter(Action::RenommageLot { dossier: lot.dossier.clone(), paires: faits.clone() });
+            proposer_annulation(crate::pastilles::nom_court("RENOMMÉ", faits.len()));
+            self.marques.clear();
+            self.selection = None;
+            self.a_reselectionner = faits.iter().map(|(_, b)| b.clone()).collect();
+            // Relecture complète (pas une actualisation) : les nouveaux noms sont choisis
+            self.generation = numero();
+            lancer_lecture(hwnd, self.generation, false, false, self.emplacement.clone(), self.caches, self.tri, &self.orphelins);
+        }
+        match erreur {
+            None => Ok(faits.len()),
+            Some(e) if faits.is_empty() => Err((0, e)),
+            Some(e) => Err((faits.len(), format!("{} SUR {} RENOMMÉS · CTRL+Z POUR ANNULER · {e}", faits.len(), paires.len()))),
+        }
     }
+}
+
+/// Identité d'une entrée : son dossier (vide hors vues multi-parents) et son nom
+fn cle_entree(e: &Entree) -> (Option<Arc<str>>, String) {
+    (e.parent.clone(), e.nom.clone())
 }
 
 /// « Reprendre là où j'en étais » : les 5 derniers dossiers quittés avec leur sélection (« dossier\tnom »)
@@ -3427,15 +4219,127 @@ fn noter_recent(c: &str) {
     });
 }
 
+/// Dossiers fréquents (palette) : une visite de plus, sauf si le réglage « Mémoriser les dossiers fréquents » est coupé
+fn noter_frequent(c: &str) {
+    crate::reglages::modifier(|r| crate::reglages::noter_visite(r, c));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// QFN2-c : une liste d'archive illisible ne devient pas « tout extraire » ; rien de choisi, si
+    #[test]
+    fn une_liste_d_archive_illisible_ne_fait_pas_extraire_toute_l_archive() {
+        let absente = r"C:
+'existe\pas.zip";
+        assert_eq!(bruts_ou_refus(absente, &[]), Ok(Vec::new()), "rien de choisi : toute l'archive, explicitement");
+        assert!(bruts_ou_refus(absente, &["a.txt".to_string()]).is_err(), "choix sans liste lisible : refusé");
+    }
+
+    fn bilan(genre: operations::Genre, nombre: usize, resultats: Vec<(String, Option<String>)>, annule: bool, erreur: Option<&str>) -> Bilan {
+        Bilan { numero: 1, genre, nombre, annule, erreur: erreur.map(str::to_string), resultats, remplaces: Vec::new() }
+    }
+
+    #[test]
+    fn deux_homonymes_de_dossiers_differents_ont_des_cles_distinctes() {
+        let a = dossier::entree_dossier("rapport", r"C:\un");
+        let b = dossier::entree_dossier("rapport", r"C:\deux");
+        assert_ne!(cle_entree(&a), cle_entree(&b));
+        assert_eq!(cle_entree(&a), cle_entree(&dossier::entree_dossier("rapport", r"C:\un")));
+    }
+
+    #[test]
+    fn la_coupe_ne_se_vide_qu_apres_un_deplacement_reussi() {
+        let coupe = vec![r"C:\a\x.txt".to_string(), r"C:\a\y.txt".to_string()];
+        let fait = vec![(r"c:\A\X.txt".to_string(), Some(r"C:\b\x.txt".to_string()))];
+        assert!(App::coupe_aboutie(&coupe, &bilan(operations::Genre::Deplacer, 2, fait.clone(), false, None)));
+        // Échec, annulation, rien de déplacé, ou autre genre d'opération : le presse-papiers reste intact
+        assert!(!App::coupe_aboutie(&coupe, &bilan(operations::Genre::Deplacer, 2, fait.clone(), false, Some("DISQUE PLEIN"))));
+        assert!(!App::coupe_aboutie(&coupe, &bilan(operations::Genre::Deplacer, 2, fait.clone(), true, None)));
+        assert!(!App::coupe_aboutie(&coupe, &bilan(operations::Genre::Deplacer, 2, Vec::new(), false, None)));
+        assert!(!App::coupe_aboutie(&coupe, &bilan(operations::Genre::Copier, 2, fait, false, None)));
+        let autre = vec![(r"C:\z\autre.txt".to_string(), None)];
+        assert!(!App::coupe_aboutie(&coupe, &bilan(operations::Genre::Deplacer, 1, autre, false, None)));
+    }
+
+    #[test]
+    fn l_annonce_de_fin_dit_ce_qui_a_ete_fait() {
+        use operations::Genre::*;
+        let r = |n: usize, corbeille: bool| -> Vec<(String, Option<String>)> { (0..n).map(|i| (format!(r"C:\a\{i}"), corbeille.then(|| format!(r"C:\$Recycle.Bin\{i}")))).collect() };
+        // Tout est fait
+        assert_eq!(App::texte_fin(Copier, 3, &r(3, true)), ("3 ÉLÉMENTS COPIÉS".to_string(), false));
+        assert_eq!(App::texte_fin(Deplacer, 1, &r(1, true)), ("1 ÉLÉMENT DÉPLACÉ".to_string(), false));
+        assert_eq!(App::texte_fin(Corbeille, 2, &r(2, true)), ("2 ÉLÉMENTS MIS À LA CORBEILLE".to_string(), false));
+        // Moins que demandé : le nombre réel, signalé comme partiel
+        let (t, partiel) = App::texte_fin(Copier, 3, &r(2, true));
+        assert!(partiel && t.contains("2 ÉLÉMENTS COPIÉS") && t.contains("2 SUR 3"), "{t}");
+        let (t, partiel) = App::texte_fin(Deplacer, 2, &[]);
+        assert!(partiel && t.starts_with("AUCUN ÉLÉMENT DÉPLACÉ"), "{t}");
+        // Pas de place dans la corbeille (clé USB, réseau) : Windows a supprimé pour de bon
+        let (t, partiel) = App::texte_fin(Corbeille, 2, &r(2, false));
+        assert!(!partiel && t.contains("SUPPRIMÉS DÉFINITIVEMENT") && !t.contains("CORBEILLE ·"), "{t}");
+        assert!(t.contains("PAS DE CORBEILLE"), "{t}");
+        let mut mixte = r(2, true);
+        mixte[1].1 = None;
+        let (t, _) = App::texte_fin(Corbeille, 2, &mixte);
+        assert!(t.contains("MIS À LA CORBEILLE") && t.contains("DONT 1 DÉFINITIVEMENT"), "{t}");
+        assert!(App::texte_fin(SupprimerDefinitivement, 1, &r(1, false)).0.contains("SUPPRIMÉ DÉFINITIVEMENT"));
+    }
+
+    #[test]
+    fn une_racine_de_disque_n_est_pas_un_nom_a_reselectionner() {
+        let v = noms_a_reselectionner([r"C:\a\x.txt", r"E:\", r"E:", r"D:\dossier\", r"\\nas\partage\f"].into_iter());
+        assert_eq!(v, vec!["x.txt".to_string(), "dossier".to_string(), "f".to_string()]);
+    }
 
     #[test]
     fn le_plafond_d_operations_laisse_partir_les_trois_premieres() {
         assert!((0..PLAFOND_OPERATIONS).all(place_pour_une_operation));
         assert!(!place_pour_une_operation(PLAFOND_OPERATIONS));
         assert!(!place_pour_une_operation(PLAFOND_OPERATIONS + 5));
+    }
+
+    #[test]
+    fn une_place_rendue_ne_passe_jamais_sous_zero() {
+        let c = std::sync::atomic::AtomicUsize::new(PLAFOND_OPERATIONS);
+        // Trois opérations orphelines finies : le plafond est de nouveau libre (QUI4-a)
+        for _ in 0..PLAFOND_OPERATIONS {
+            liberer_une_place(&c);
+        }
+        assert!(place_pour_une_operation(c.load(Ordering::Relaxed)));
+        assert_eq!(liberer_une_place(&c), 0);
+        assert_eq!(c.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn l_arret_n_est_bloque_que_pendant_une_operation_non_critique() {
+        assert!(!bloquer_l_arret(0, 0));
+        assert!(bloquer_l_arret(1, 0));
+        assert!(bloquer_l_arret(3, 0x1)); // ENDSESSION_CLOSEAPP
+        assert!(!bloquer_l_arret(2, ENDSESSION_CRITICAL));
+        assert!(!bloquer_l_arret(0, ENDSESSION_CRITICAL));
+    }
+
+    /// QC6-01 : le motif d'arrêt se pose au passage 0 → 1 et se retire au retour à 0, jamais entre les deux
+    #[test]
+    fn le_blocage_de_l_arret_suit_les_transitions_du_compteur() {
+        let c = std::sync::atomic::AtomicUsize::new(0);
+        let mut poses = 0;
+        let mut retires = 0;
+        for _ in 0..3 {
+            if poser_le_blocage(c.fetch_add(1, Ordering::Relaxed)) {
+                poses += 1;
+            }
+        }
+        assert_eq!(poses, 1);
+        for _ in 0..3 {
+            if retirer_le_blocage(liberer_une_place(&c)) {
+                retires += 1;
+            }
+        }
+        assert_eq!(retires, 1);
+        assert_eq!(c.load(Ordering::Relaxed), 0);
     }
 
     /// Part du cran comblée après `ms` millisecondes, images toutes les `periode_ms`
@@ -3490,6 +4394,27 @@ mod tests {
         assert!(app.dossier().is_none(), "Ce PC n'est pas un dossier");
         assert!(app.outil_possible(Outil::Nouveau));
         assert!(!commande_possible(&app, Commande::NouveauDossier) && !commande_possible(&app, Commande::NouveauFichier));
+    }
+
+    #[test]
+    fn la_colonne_parent_miller_ignore_un_ancien_parent_et_se_vide_en_cas_d_erreur() {
+        let mut app = App::nouveau(Emplacement::CePC);
+        let n = app.numero_fond;
+        app.miller_parent = vec![crate::dossier::entree_fichier("ancien", 0, 0, true)];
+        app.miller_parent_demande = Some("parent B".to_string());
+        app.miller_parent_etat = EtatColonne::Lecture;
+        // Réponse (même en erreur) d'un parent qui n'est plus demandé : rien ne change
+        app.recevoir_fond(MessageFond { numero: n, quoi: Fond::MillerParent("parent A".to_string(), Err("vieille erreur".to_string())) });
+        assert_eq!(app.miller_parent.len(), 1);
+        assert!(matches!(app.miller_parent_etat, EtatColonne::Lecture));
+        // Erreur du bon parent : la colonne est vidée, l'état dit l'échec
+        app.recevoir_fond(MessageFond { numero: n, quoi: Fond::MillerParent("parent B".to_string(), Err("accès refusé".to_string())) });
+        assert!(app.miller_parent.is_empty(), "l'ancien parent ne reste pas affiché sous l'erreur");
+        assert!(matches!(&app.miller_parent_etat, EtatColonne::Echec(e) if e == "accès refusé"));
+        // Lecture réussie du bon parent
+        app.recevoir_fond(MessageFond { numero: n, quoi: Fond::MillerParent("parent B".to_string(), Ok(vec![crate::dossier::entree_fichier("nouveau", 0, 0, true)])) });
+        assert_eq!(app.miller_parent.len(), 1);
+        assert!(matches!(app.miller_parent_etat, EtatColonne::Repos));
     }
 
     #[test]
@@ -3565,6 +4490,25 @@ mod tests {
     }
 }
 
+/// Nettoie ce que l'utilisateur a tapé ou collé dans la barre d'adresse : espaces de début et guillemets enlevés. L'espace final
+/// n'est retiré que s'il est un résidu de collage : il reste si le texte est entre guillemets, ou si l'élément ainsi nommé existe
+/// (`existe` reçoit le chemin avec l'espace) : un dossier `x ` légitime reste atteignable (S3-12, lié à S3-03).
+fn nettoyer_saisie(brut: &str, existe: impl Fn(&str) -> bool) -> String {
+    let debut = brut.trim_start();
+    let fin = debut.trim_end();
+    if fin.len() >= 2 && fin.starts_with('"') && fin.ends_with('"') {
+        return fin[1..fin.len() - 1].to_string();
+    }
+    let net = fin.trim_matches('"');
+    if debut.len() != fin.len() {
+        let avec = debut.trim_matches('"');
+        if avec.ends_with(' ') && existe(avec) && !existe(net) {
+            return avec.to_string();
+        }
+    }
+    net.to_string()
+}
+
 /// Fin d'un long chemin pour la barre d'état, dans sa casse d'origine (audit P2-07 : les majuscules faussaient
 /// le nom d'un dossier, Windows distinguant l'affichage même s'il ignore la casse)
 pub(crate) fn fin_de_chemin(t: &str) -> String {
@@ -3582,5 +4526,62 @@ mod tests_fin_de_chemin {
         let long = format!(r"C:\{}\Fin", "a".repeat(50));
         let v = fin_de_chemin(&long);
         assert!(v.starts_with('…') && v.ends_with(r"\Fin") && v.chars().count() == 36);
+    }
+}
+
+#[cfg(test)]
+mod tests_saisie_adresse {
+    use super::nettoyer_saisie;
+
+    #[test]
+    fn residu_de_collage_retire() {
+        let rien = |_: &str| false;
+        assert_eq!(nettoyer_saisie("  C:\\a\\b  ", rien), "C:\\a\\b");
+        assert_eq!(nettoyer_saisie("\"C:\\a\\b\"", rien), "C:\\a\\b");
+        assert_eq!(nettoyer_saisie(" \"C:\\a\\b\" ", rien), "C:\\a\\b");
+    }
+
+    /// S3-12 : l'espace final d'un dossier qui existe ainsi est gardé
+    #[test]
+    fn espace_final_garde_si_l_element_existe() {
+        let existe = |c: &str| c == "C:\\a\\x ";
+        assert_eq!(nettoyer_saisie("C:\\a\\x ", existe), "C:\\a\\x ");
+        // Sans lui, le voisin `x` : le résidu de collage reste retiré
+        assert_eq!(nettoyer_saisie("C:\\a\\x ", |_| false), "C:\\a\\x");
+        // Si les deux existent, le nom sans espace gagne (ambiguïté : le collage est le cas le plus courant)
+        assert_eq!(nettoyer_saisie("C:\\a\\x ", |_| true), "C:\\a\\x");
+    }
+
+    /// S3-12 : entre guillemets, l'espace final est voulu
+    #[test]
+    fn espace_final_garde_entre_guillemets() {
+        assert_eq!(nettoyer_saisie("\"C:\\a\\x \"", |_| false), "C:\\a\\x ");
+    }
+}
+
+#[cfg(test)]
+mod tests_sauvegarde {
+    use super::preparer_sauvegarde;
+
+    #[test]
+    fn sauvegarde_verifie_sources_destination_et_cree_le_dossier_date() {
+        let base = std::env::temp_dir().join(format!("sf-sauvegarde-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (src, dest) = (base.join("src"), base.join("nas"));
+        std::fs::create_dir_all(&src).unwrap();
+        let s = src.to_string_lossy().into_owned();
+        let d = dest.to_string_lossy().into_owned();
+        // destination absente : refus, rien n'est créé
+        assert!(preparer_sauvegarde(&[s.clone()], &d, (2026, 11, 26)).is_err());
+        assert!(!dest.exists());
+        // sources absentes ou destination vide : à définir
+        assert!(preparer_sauvegarde(&[], &d, (2026, 11, 26)).is_err());
+        assert!(preparer_sauvegarde(&[s.clone()], "", (2026, 11, 26)).is_err());
+        // succès
+        std::fs::create_dir_all(&dest).unwrap();
+        let (sources, cible) = preparer_sauvegarde(&[s.clone(), r"Z:\absent-sf".into()], &d, (2026, 1, 5)).unwrap();
+        assert_eq!(sources, vec![s]);
+        assert!(cible.ends_with("SAUVEGARDE 2026-01-05") && std::path::Path::new(&cible).is_dir());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

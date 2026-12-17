@@ -162,7 +162,7 @@ pub fn depuis_octets(octets: &[u8]) -> (Partage, Etat) {
 /// Lit le fichier. Une erreur passagère (renommage en cours par un autre écrivain) est retentée quelques fois.
 pub fn lire_depuis(chemin: &Path) -> (Partage, Etat) {
     match std::fs::metadata(chemin) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Partage::default(), Etat::Absent),
+        // NotFound : pas de verdict ici, `lire_contenu` confirme l'absence après quelques essais (renommage concurrent)
         Ok(m) if m.len() > TAILLE_MAX => return (Partage::default(), Etat::Abime),
         _ => {}
     }
@@ -181,7 +181,14 @@ fn lire_contenu(chemin: &Path) -> (Partage, Etat) {
         match lu {
             Ok(octets) if octets.len() as u64 > TAILLE_MAX => return (Partage::default(), Etat::Abime),
             Ok(octets) => return depuis_octets(&octets),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Partage::default(), Etat::Absent),
+            // Un fichier « absent » peut n'être qu'un renommage en cours chez un autre écrivain (Hub, autre instance) : la
+            // disparition n'est confirmée qu'après quelques essais (5, 10 puis 20 ms). Un fichier vraiment absent coûte 35 ms.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if essai == 3 {
+                    return (Partage::default(), Etat::Absent);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5 << essai));
+            }
             Err(_) if essai < 3 => std::thread::sleep(std::time::Duration::from_millis(10)),
             Err(_) => {}
         }
@@ -651,24 +658,29 @@ mod tests {
                 let f = f.clone();
                 std::thread::spawn(move || {
                     let mut p = Partage { theme, ..Partage::default() };
-                    (0..60).all(|i| {
+                    for i in 0..60 {
                         p.raccourcis = vec![(format!("cmd.{i}"), "Ctrl+X".to_string())];
-                        ecrire_vers(&f, &p).is_ok()
-                    })
+                        if let Err(e) = ecrire_vers(&f, &p) {
+                            return Some(format!("écriture {i} : {e:?}"));
+                        }
+                    }
+                    None
                 })
             })
             .collect();
         let mut invalides = 0;
+        let mut etats = Vec::new();
         for _ in 0..200 {
             let (_, etat) = lire_depuis(&f);
             if etat != Etat::Lu {
                 invalides += 1;
+                etats.push(format!("{etat:?} meta={:?}", std::fs::metadata(&f).map(|m| m.len()).map_err(|e| e.raw_os_error())));
             }
         }
         for e in ecrivains {
-            assert_eq!(e.join().ok(), Some(true), "une ecriture a echoue");
+            assert_eq!(e.join().ok(), Some(None), "une ecriture a echoue");
         }
-        assert_eq!(invalides, 0, "un lecteur a vu un fichier absent ou abime");
+        assert_eq!(invalides, 0, "un lecteur a vu un fichier absent ou abime : {etats:?}");
         let (p, etat) = lire_depuis(&f);
         assert_eq!(etat, Etat::Lu);
         assert_eq!(p.raccourcis.len(), 1);

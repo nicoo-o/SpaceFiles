@@ -174,7 +174,10 @@ fn chercher_dans_corbeille(origine: &str) -> Option<String> {
     let temp = normaliser(&temp_long().to_string_lossy());
     let cible = normaliser(origine);
     for sid in std::fs::read_dir(format!("{}\\$Recycle.Bin", temp.get(..2)?)).ok()?.flatten() {
-        for f in std::fs::read_dir(sid.path()).ok()?.flatten() {
+        // Le dossier d'un autre utilisateur (illisible) est sauté : `?` ici faisait rendre « introuvable » à tort, et les
+        // tests `is_none()` passaient pour de mauvaises raisons
+        let Ok(contenu) = std::fs::read_dir(sid.path()) else { continue };
+        for f in contenu.flatten() {
             let nom = f.file_name().to_string_lossy().into_owned();
             let Some(suite) = nom.strip_prefix("$I") else { continue };
             let Some((_, _, o)) = std::fs::read(f.path()).ok().and_then(|c| crate::corbeille::analyser_i(&c)) else { continue };
@@ -264,6 +267,10 @@ impl Banc {
             if let Some(r) = &e.remplace {
                 garde(&self.racine, r);
             }
+        }
+        // Même refus préalable que `lancer` (le vrai chemin de l'app) : rien n'est confié au Shell
+        if let Some(message) = refus_avant(genre, elements) {
+            return Bilan { numero: 1, genre, nombre: elements.len(), annule: false, erreur: Some(message.to_string()), resultats: Vec::new(), remplaces: Vec::new() };
         }
         COUPURE.with(|c| c.set(false));
         let resultats: Notes = Arc::new(Mutex::new(Vec::new()));
@@ -465,6 +472,47 @@ fn garder_les_deux_ne_perd_rien() {
     assert_eq!(mesure_corbeille(), avant, "rien n'est parti à la corbeille");
 }
 
+// ───────────────────────── Métadonnées, liens, casse (QFIO8-a) ─────────────────────────
+
+#[test]
+fn copie_garde_flux_alternatif_attribut_et_date_de_modification() {
+    let mut b = Banc::nouveau("copie-metadonnees");
+    let source = b.ecrire("src/m.txt", &octets(2000, 20));
+    std::fs::write(format!("{source}:autre"), b"flux").unwrap();
+    let date = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_117_000_000);
+    std::fs::File::options().write(true).open(&source).unwrap().set_modified(date).unwrap();
+    let dst = b.dossier("dst");
+    let bilan = b.lancer(Genre::Copier, &[Element::simple(source.clone(), Some(dst))]);
+    assert!(bilan.erreur.is_none(), "{:?}", bilan.erreur);
+    let copie = b.p("dst/m.txt");
+    assert_eq!(std::fs::read(&copie).unwrap(), octets(2000, 20));
+    assert_eq!(std::fs::read(format!("{copie}:autre")).unwrap(), b"flux", "le flux alternatif suit la copie");
+    assert_eq!(std::fs::metadata(&copie).unwrap().modified().unwrap(), date, "la date de modification est conservée");
+}
+
+#[test]
+fn copie_d_un_dossier_avec_jonction_ne_touche_jamais_la_cible() {
+    let mut b = Banc::nouveau("copie-jonction");
+    let cible = b.ecrire("cible/precieux.txt", &octets(500, 21));
+    b.ecrire("arbre/x.txt", &octets(100, 22));
+    let jonction = b.p("arbre/jonction");
+    let cible_dossier = b.p("cible");
+    // `mklink /J` ne demande aucun droit particulier ; si la machine la refuse, le test n'a rien à vérifier
+    let ok = std::process::Command::new("cmd").args(["/C", "mklink", "/J", &jonction, &cible_dossier]).output().map(|o| o.status.success()).unwrap_or(false);
+    if !ok {
+        eprintln!("mklink /J indisponible : test ignoré");
+        return;
+    }
+    let dst = b.dossier("dst");
+    let bilan = b.lancer(Genre::Copier, &[Element::simple(b.p("arbre"), Some(dst))]);
+    assert!(bilan.erreur.is_none(), "{:?}", bilan.erreur);
+    assert_eq!(std::fs::read(b.p("dst/arbre/x.txt")).unwrap(), octets(100, 22));
+    // QFIO5-b : le Shell ne recopie pas le lien (dossier vide, ou lien) ; dans tous les cas la cible n'est ni copiée ni touchée
+    let bilan = b.lancer(Genre::SupprimerDefinitivement, &[Element::simple(b.p("dst/arbre"), None)]);
+    assert!(bilan.erreur.is_none(), "{:?}", bilan.erreur);
+    assert_eq!(std::fs::read(&cible).unwrap(), octets(500, 21), "supprimer la copie ne touche pas la cible de la jonction");
+}
+
 // ───────────────────────── Annuler (Ctrl+Z), geste par geste ─────────────────────────
 // `App::defaire` exige une fenêtre : on rejoue ce qu'il lance (app.rs, `defaire`) avec les mêmes fonctions.
 
@@ -481,6 +529,25 @@ fn annuler_une_copie_remet_l_etat_d_avant() {
     assert!(inverse.erreur.is_none(), "{:?}", inverse.erreur);
     assert!(!Path::new(&copie).exists(), "la copie est supprimée");
     assert_eq!(std::fs::read(&source).unwrap(), octets(3000, 12), "la source n'a pas bougé");
+}
+
+/// QFIO6-a : une source disparue n'annule plus le lot ; les autres sont copiées et le bilan dit combien manquent
+#[test]
+fn une_source_disparue_n_annule_pas_le_lot() {
+    let mut b = Banc::nouveau("source-disparue");
+    let a = b.ecrire("src/a.txt", &octets(2000, 21));
+    let manquante = b.p("src/disparue.txt");
+    let c = b.ecrire("src/c.txt", &octets(2500, 22));
+    let dst = b.dossier("dst");
+    let bilan = b.lancer(Genre::Copier, &[el(&a, Some(&dst)), el(&manquante, Some(&dst)), el(&c, Some(&dst))]);
+    assert!(bilan.erreur.is_none() && !bilan.annule, "{:?}", bilan.erreur);
+    assert_eq!(bilan.nombre, 3);
+    assert_eq!(bilan.resultats.len(), 2, "les deux sources présentes sont copiées");
+    assert_eq!(std::fs::read(b.p("dst/a.txt")).unwrap(), octets(2000, 21));
+    assert_eq!(std::fs::read(b.p("dst/c.txt")).unwrap(), octets(2500, 22));
+    // Tout a disparu : rien à faire, ni erreur ni panique
+    let rien = b.lancer(Genre::Copier, &[el(&manquante, Some(&dst))]);
+    assert!(rien.erreur.is_none() && rien.resultats.is_empty());
 }
 
 #[test]
@@ -840,26 +907,12 @@ fn chemin_de_plus_de_260_caracteres_pas_de_perte() {
         Some(e) => assert!(!e.is_empty(), "erreur lisible attendue"),
     }
     assert_eq!(std::fs::read(&f).unwrap(), octets(2000, 24), "la source d'une copie est intacte");
-    // Corbeille : récupérable ou intact avec erreur
+    // Corbeille : refusée proprement (le processus est longPathAware : le Shell ne sait plus mettre ce chemin à la corbeille)
     let bilan = b.lancer(Genre::Corbeille, &[el(&f, None)]);
-    eprintln!("OBSERVE long corbeille : erreur={:?}, existe encore={}", bilan.erreur, Path::new(&f).exists());
-    match (&bilan.erreur, Path::new(&f).exists()) {
-        (None, false) => {
-            // DÉFAUT CONSTATÉ (rapporté, non corrigé) : le fichier est bien à la corbeille mais le bilan ne le dit pas
-            // (`resultats` vide), donc Ctrl+Z n'aurait rien à restaurer. Le test retrouve l'élément par la corbeille.
-            eprintln!("OBSERVE long corbeille : resultats du bilan = {:?}", bilan.resultats);
-            // D4 (corrigé) : le bilan doit annoncer l'élément, sinon pas d'entrée d'historique donc pas de Ctrl+Z
-            assert_eq!(bilan.resultats.len(), 1, "D4 : le bilan doit annoncer la mise à la corbeille : {:?}", bilan.resultats);
-            let r = bilan.resultats.first().and_then(|x| x.1.clone()).or_else(|| chercher_dans_corbeille(&f)).expect("le fichier a disparu mais n'est nulle part dans la corbeille : PERTE");
-            // D5 (corrigé) : Ctrl+Z doit remettre le fichier lui-même, sans repli sur `std::fs`
-            let geste_de_ctrl_z = historique::restaurer(&[(f.clone(), r.clone())]);
-            eprintln!("OBSERVE long corbeille : historique::restaurer = {geste_de_ctrl_z:?}");
-            assert_eq!(geste_de_ctrl_z, Ok(1), "D5 : la restauration d'un chemin > 260 doit réussir");
-            assert_eq!(std::fs::read(&f).unwrap(), octets(2000, 24), "aucune perte de données");
-        }
-        (Some(e), true) => assert!(!e.is_empty()),
-        autre => panic!("état incohérent : {autre:?}"),
-    }
+    assert_eq!(bilan.erreur.as_deref(), Some(MESSAGE_CORBEILLE_CHEMIN_LONG), "message de refus attendu");
+    assert!(bilan.resultats.is_empty(), "aucune paire annoncée : {:?}", bilan.resultats);
+    assert_eq!(std::fs::read(&f).unwrap(), octets(2000, 24), "fichier intact après le refus");
+    assert!(chercher_dans_corbeille(&f).is_none(), "aucune entrée de corbeille créée");
 }
 
 // ───────────────────────── Chemins longs : appariement des éléments (B1, I1) ─────────────────────────
@@ -870,21 +923,17 @@ fn profond(nom: &str) -> String {
 }
 
 #[test]
-fn deux_fichiers_longs_voisins_donnent_deux_paires_distinctes_et_se_restaurent() {
+fn deux_fichiers_longs_voisins_sont_refuses_a_la_corbeille_et_restent_intacts() {
     let mut b = Banc::nouveau("long-voisins");
     let d = profond("dossier-long");
     let jan = b.ecrire(&format!("{d}/rapport-2025-janvier.docx"), &octets(1111, 30));
     let fev = b.ecrire(&format!("{d}/rapport-2025-fevrier.docx"), &octets(2222, 31));
     assert!(jan.len() > 260 && fev.len() > 260);
     let bilan = b.lancer(Genre::Corbeille, &[el(&jan, None), el(&fev, None)]);
-    assert!(bilan.erreur.is_none(), "{:?}", bilan.erreur);
-    assert_eq!(bilan.resultats.len(), 2, "{:?}", bilan.resultats);
-    assert_eq!(bilan.resultats[0].0, jan, "première paire = première source");
-    assert_eq!(bilan.resultats[1].0, fev, "seconde paire = seconde source");
-    assert_ne!(bilan.resultats[0].1, bilan.resultats[1].1, "deux éléments de corbeille distincts");
-    // Ctrl+Z : les deux reviennent, chacun avec son contenu
-    let paires: Vec<(String, String)> = bilan.resultats.iter().map(|(o, n)| (o.clone(), n.clone().expect("élément de corbeille"))).collect();
-    assert_eq!(historique::restaurer(&paires), Ok(2));
+    // Refus d'ensemble : aucun des deux n'est touché, aucune paire, aucune entrée de corbeille
+    assert_eq!(bilan.erreur.as_deref(), Some(MESSAGE_CORBEILLE_CHEMIN_LONG), "message de refus attendu");
+    assert!(bilan.resultats.is_empty(), "{:?}", bilan.resultats);
+    assert!(chercher_dans_corbeille(&jan).is_none() && chercher_dans_corbeille(&fev).is_none(), "aucune entrée de corbeille créée");
     assert_eq!(std::fs::read(&jan).unwrap(), octets(1111, 30));
     assert_eq!(std::fs::read(&fev).unwrap(), octets(2222, 31));
 }
@@ -956,4 +1005,119 @@ fn un_lecteur_retire_ou_endormi_se_reprend_comme_un_reseau_coupe() {
     assert!([21, 55, 1117, 1167, 64].iter().all(|&c| super::reseau(hr(c))));
     // Accès refusé (5) ou fichier introuvable (2) : une vraie erreur, pas une attente
     assert!(![5, 2, 32].iter().any(|&c| super::reseau(hr(c))));
+}
+
+// ───────────────────────── Noms qui finissent par un espace ou un point (QFIO2-a) ─────────────────────────
+
+/// `piege` (SANS-ESPACE) et `piege ` (AVEC-ESPACE) dans le même dossier ; le second ne se crée que par un chemin `\?\`
+fn deux_pieges(b: &Banc) -> (String, String) {
+    let sans = b.ecrire("piege", b"SANS-ESPACE");
+    let avec = format!("{sans} ");
+    std::fs::write(avec_prefixe_long(&avec), b"AVEC-ESPACE").unwrap();
+    (sans, avec)
+}
+
+fn lire(chemin: &str) -> String {
+    std::fs::read_to_string(avec_prefixe_long(chemin)).unwrap_or_else(|e| format!("<illisible : {e}>"))
+}
+
+#[test]
+fn renommer_un_nom_a_espace_final_ne_touche_pas_le_voisin() {
+    let b = Banc::nouveau("piege-renommer");
+    let (sans, avec) = deux_pieges(&b);
+    let dossier = b.racine.to_string_lossy().to_string();
+    renommer(&dossier, "piege ", "renomme").unwrap();
+    assert_eq!(lire(&sans), "SANS-ESPACE", "`piege` ne doit pas avoir bougé");
+    assert_eq!(lire(&b.p("renomme")), "AVEC-ESPACE", "c'est `piege ` qui doit avoir été renommé");
+    assert!(!Path::new(&avec).exists() || lire(&avec) != "AVEC-ESPACE");
+}
+
+#[test]
+fn renommer_un_nom_a_point_final_ne_touche_pas_le_voisin() {
+    let b = Banc::nouveau("piege-point");
+    let sans = b.ecrire("pt", b"SANS-POINT");
+    std::fs::write(avec_prefixe_long(&format!("{sans}.")), b"AVEC-POINT").unwrap();
+    let dossier = b.racine.to_string_lossy().to_string();
+    renommer(&dossier, "pt.", "autre").unwrap();
+    assert_eq!(lire(&sans), "SANS-POINT");
+    assert_eq!(lire(&b.p("autre")), "AVEC-POINT");
+}
+
+#[test]
+fn supprimer_un_nom_a_espace_final_est_refuse_sans_toucher_au_voisin() {
+    let mut b = Banc::nouveau("piege-supprimer");
+    let (sans, avec) = deux_pieges(&b);
+    let bilan = b.lancer(Genre::SupprimerDefinitivement, &[el(&avec, None)]);
+    // Win32 ne sait pas désigner `piege ` pour le Shell : refus lisible, et surtout rien de supprimé
+    let e = bilan.erreur.expect("un refus était attendu");
+    assert!(e.contains("ESPACE OU UN POINT"), "message inattendu : {e}");
+    assert_eq!(lire(&sans), "SANS-ESPACE", "`piege` doit rester : mauvais fichier supprimé");
+    assert_eq!(lire(&avec), "AVEC-ESPACE", "`piege ` ne devait pas être touché non plus");
+}
+
+#[test]
+fn copier_un_nom_a_espace_final_est_refuse_sans_rien_copier() {
+    let mut b = Banc::nouveau("piege-copier");
+    let (sans, avec) = deux_pieges(&b);
+    let dest = b.dossier("dest");
+    let bilan = b.lancer(Genre::Copier, &[el(&avec, Some(&dest))]);
+    let e = bilan.erreur.expect("un refus était attendu");
+    assert!(e.contains("ESPACE OU UN POINT"), "message inattendu : {e}");
+    assert_eq!(lire(&sans), "SANS-ESPACE");
+    assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0, "rien ne devait être copié (pas la copie du voisin)");
+}
+
+// ───────────────────────── S4 : « Tout nettoyer » avec la vraie Corbeille et un fichier verrouillé ─────────────────────────
+
+/// (g) du brief S4 : l'aperçu préparé puis appliqué règle par règle, avec la vraie Corbeille (IFileOperation) et un fichier
+/// verrouillé par un autre handle. Le verrouillé reste en place et est compté ; les autres sont dans la Corbeille, récupérables.
+/// Le dossier Téléchargements du test est sous le faux profil du banc : aucune vraie donnée de l'auteur n'est vue.
+#[test]
+fn tout_nettoyer_met_les_anciens_a_la_vraie_corbeille_et_laisse_le_fichier_verrouille() {
+    use crate::espace::{declencheurs, nettoyage, regles};
+    let mut b = Banc::nouveau("tout-nettoyer");
+    let dl = b.dossier("Downloads");
+    let (a1, a2) = (b.ecrire("Downloads/ancien-un.zip", &octets(3000, 71)), b.ecrire("Downloads/ancien-deux.zip", &octets(4000, 72)));
+    let verrouille = b.ecrire("Downloads/verrouille.zip", &octets(2000, 73));
+    let local = b.dossier("AppData/Local");
+    let temp = b.dossier("AppData/Local/Temp");
+    let ctx = regles::Contexte {
+        telechargements: Some(PathBuf::from(&dl)),
+        racines: nettoyage::Racines { profil: Some(b.racine.clone()), temp: Some(PathBuf::from(&temp)), local: Some(PathBuf::from(&local)) },
+        connus: Vec::new(),
+        sans_corbeille: None,
+    };
+    let params = [
+        regles::Params { active: false, jours: 14, dossier: None },
+        regles::Params { active: true, jours: 60, dossier: None },
+        regles::Params { active: false, jours: 0, dossier: None },
+        regles::Params { active: false, jours: 0, dossier: None },
+    ];
+    // Les fichiers viennent d'être créés : l'horloge du test avance de 100 jours pour qu'ils soient « anciens »
+    let plus_tard = std::time::SystemTime::now() + std::time::Duration::from_secs(100 * 86_400);
+    let pret = declencheurs::preparer(&ctx, &params, &|_| Vec::new(), plus_tard, &|| false, regles::Declencheur::Manuel).expect("aperçu");
+    assert_eq!(pret.parties.iter().map(|p| p.totaux().0).sum::<u64>(), 3, "les trois fichiers sont proposés");
+    let _verrou = std::fs::OpenOptions::new().read(true).share_mode(0).open(&verrouille).expect("verrou");
+    let libre = || Some(1u64);
+    let bilan = declencheurs::appliquer_tout(&pret, &ctx, &|_| Vec::new(), plus_tard, regles::Declencheur::Manuel, &libre, &|p| unsafe {
+        // SAFETY: COM est initialisé sur ce fil par `Banc::nouveau` (appartement monofil), comme pour `lancer`
+        nettoyage::vers_corbeille(windows::Win32::Foundation::HWND::default(), p)
+    });
+    let anciens = bilan.regles.iter().find(|r| r.regle == regles::Regle::Anciens).expect("bilan des anciens");
+    assert_eq!(anciens.supprimes, 2, "{anciens:?}");
+    assert!(!Path::new(&a1).exists() && !Path::new(&a2).exists(), "les deux fichiers libres sont partis");
+    assert!(Path::new(&verrouille).exists(), "le fichier verrouillé reste en place");
+    let mut recus = Vec::new();
+    for a in [&a1, &a2] {
+        let r = chercher_dans_corbeille(a).unwrap_or_else(|| panic!("{a} devrait être dans la Corbeille"));
+        b.corbeille.push(r.clone());
+        recus.push(r);
+    }
+    // Restauration : l'élément `$R` rendu à son origine retrouve son contenu exact (la Corbeille est bien récupérable)
+    std::fs::rename(&recus[0], &a1).expect("restauration de l'élément de la Corbeille");
+    assert_eq!(std::fs::read(&a1).expect("fichier restauré"), octets(3000, 71), "contenu intact après restauration");
+    assert!(chercher_dans_corbeille(&a2).is_some(), "le second reste à la Corbeille");
+    assert!(chercher_dans_corbeille(&verrouille).is_none(), "le verrouillé n'est pas dans la Corbeille");
+    assert!(bilan.lignes().iter().any(|(_, t)| t.starts_with("2 supprimés · ")), "{:?}", bilan.lignes());
+    assert!(bilan.regles.iter().all(|r| r.declencheur == regles::Declencheur::Manuel));
 }

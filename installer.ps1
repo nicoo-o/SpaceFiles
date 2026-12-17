@@ -13,11 +13,18 @@ param(
   [string]$DossierInstall = (Join-Path $env:LOCALAPPDATA "Programs\SpaceFiles"),
   [string]$MenuDemarrer = (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"),
   [string]$DossierEpingles = (Join-Path $env:APPDATA "Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"),
-  [switch]$SansLancement
+  [switch]$SansLancement,
+  # Case « Me prévenir des nouvelles versions » décochée dans le Setup.exe : miseajour.ps1 n'est pas posé (et part s'il y était)
+  [switch]$SansMiseAJour
 )
 $ErrorActionPreference = 'Stop'
 $projet = Split-Path $PSCommandPath
 $source = Join-Path $projet "target\release\spacefiles.exe"
+# QIN-01 : verifier l'exe compile AVANT de fermer le resident ou de toucher a l'exe installe. Sans cela, un build absent
+# ou rate laissait une machine sans application (resident arrete, exe supprime, puis echec de la copie).
+if (-not (Test-Path -LiteralPath $source)) {
+  throw "Exe introuvable : $source`nLancer d'abord 'cargo build --release' (le build a echoue ou n'a pas ete fait). Rien n'a ete modifie."
+}
 $dest = $DossierInstall
 $exe = Join-Path $dest "spacefiles.exe"
 $destAncien = Join-Path (Split-Path $dest) "NothingExplorer"
@@ -64,7 +71,16 @@ foreach ($classe in "SpaceFilesResident", "NothingExplorerResident") {
 }
 if ($fermes) { Start-Sleep -Milliseconds 800 }
 # Un resident qui ne s'est pas ferme garderait son crochet clavier (et l'ancienne version) : on l'arrete
-Get-CimInstance Win32_Process | Where-Object { ($_.Name -eq "spacefiles.exe" -or $_.Name -eq "nothing-explorer.exe") -and $_.CommandLine -like "*--resident*" } | ForEach-Object {
+# QIN-03 : seulement le resident de CETTE session et de CET utilisateur (un autre compte connecte sur le meme PC garde le sien)
+$maSession = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+$moi = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+function Est-A-Moi($p) {
+  if ($p.SessionId -ne $maSession) { return $false }
+  $o = Invoke-CimMethod -InputObject $p -MethodName GetOwner -ErrorAction SilentlyContinue
+  if ($null -eq $o -or -not $o.User) { return $false }
+  return ("$($o.Domain)\$($o.User)" -ieq $moi)
+}
+Get-CimInstance Win32_Process | Where-Object { ($_.Name -eq "spacefiles.exe" -or $_.Name -eq "nothing-explorer.exe") -and $_.CommandLine -like "*--resident*" -and (Est-A-Moi $_) } | ForEach-Object {
   "arret force du resident $($_.ProcessId)"; Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
 }
 Start-Sleep -Milliseconds 300
@@ -80,11 +96,59 @@ Copy-Item $source $exe
 [NE.W]::Icone($exe, [IO.File]::ReadAllBytes($icoSource))
 Get-ChildItem (Join-Path $dest "*") -Include "nothing-explorer*.ico", "spacefiles*.ico" -File | Where-Object { $_.FullName -ne $ico } | ForEach-Object { try { Remove-Item $_.FullName -Force } catch {} }
 Copy-Item $icoSource $ico -Force
+# S5-04 : licences qui accompagnent l'exe (les deux polices OFL y sont embarquees : l'OFL exige son texte avec elles).
+# Noms sans collision : OFL.txt est celui de JetBrains Mono, OFL-Doto.txt celui de Doto.
+$licences = @(
+  @("THIRD-PARTY.md", "THIRD-PARTY.md"),
+  @("LICENSE", "LICENSE"),
+  @("assets\fonts\OFL.txt", "OFL-JetBrainsMono.txt"),
+  @("assets\fonts\OFL-Doto.txt", "OFL-Doto.txt")
+)
+foreach ($l in $licences) {
+  $src = Join-Path $projet $l[0]
+  if (-not (Test-Path -LiteralPath $src)) { throw "Fichier de licence introuvable : $src" }
+  Copy-Item -LiteralPath $src (Join-Path $dest $l[1]) -Force
+}
+# S7-14 : le desinstalleur est copie a cote de l'exe, pour que "Applications installees" puisse le lancer meme si le
+# dossier du projet a disparu.
+$srcDesinstalleur = Join-Path $projet "desinstaller.ps1"
+if (-not (Test-Path -LiteralPath $srcDesinstalleur)) { throw "desinstaller.ps1 introuvable : $srcDesinstalleur" }
+$desinstalleur = Join-Path $dest "desinstaller.ps1"
+Copy-Item -LiteralPath $srcDesinstalleur $desinstalleur -Force
+
+# Recherche des nouvelles versions : le resident lance ce script s'il est a cote de l'exe ; Doto sert a sa fenetre.
+$miseAJour = Join-Path $dest "miseajour.ps1"
+if ($SansMiseAJour) {
+  if (Test-Path -LiteralPath $miseAJour) { Remove-Item -LiteralPath $miseAJour -Force }
+} else {
+  Copy-Item -LiteralPath (Join-Path $projet "miseajour.ps1") $miseAJour -Force
+  Copy-Item -LiteralPath (Join-Path $projet "assets\fonts\Doto.ttf") (Join-Path $dest "spacefiles-doto.ttf") -Force
+}
 
 # 3. Lancement avec Windows (resident) et Win+E : la valeur d'avant le renommage est remplacee, jamais gardee en double
 $run = "$RacineRegistre\Microsoft\Windows\CurrentVersion\Run"
 Set-ItemProperty $run -Name "SpaceFilesWinE" -Value "`"$exe`" --resident"
 Remove-ItemProperty $run -Name "NothingExplorerWinE" -ErrorAction SilentlyContinue
+
+# 3b. S7-14 : entree "Applications installees" (Parametres > Applications), dans HKCU : aucun droit administrateur.
+# La version vient de Cargo.toml (premiere ligne `version = "..."`, celle de [package]).
+$versionApp = "0.0.0"
+$cargo = Join-Path $projet "Cargo.toml"
+if (Test-Path -LiteralPath $cargo) {
+  $m = Select-String -LiteralPath $cargo -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+  if ($m) { $versionApp = $m.Matches[0].Groups[1].Value }
+}
+$cleDesinstall = "$RacineRegistre\Microsoft\Windows\CurrentVersion\Uninstall\SpaceFiles"
+New-Item $cleDesinstall -Force | Out-Null
+$commandeDesinstall = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$desinstalleur`""
+Set-ItemProperty $cleDesinstall -Name "DisplayName" -Value "SpaceFiles"
+Set-ItemProperty $cleDesinstall -Name "DisplayVersion" -Value $versionApp
+Set-ItemProperty $cleDesinstall -Name "Publisher" -Value "SpaceFiles"
+Set-ItemProperty $cleDesinstall -Name "InstallLocation" -Value $dest
+Set-ItemProperty $cleDesinstall -Name "DisplayIcon" -Value $ico
+Set-ItemProperty $cleDesinstall -Name "UninstallString" -Value $commandeDesinstall
+Set-ItemProperty $cleDesinstall -Name "NoModify" -Value 1 -Type DWord
+Set-ItemProperty $cleDesinstall -Name "NoRepair" -Value 1 -Type DWord
 
 # 4. Explorateur par defaut (E8) : si actif, les commandes suivent le nouvel emplacement. Meme regle que
 # defaut.rs (migrer_anciennes_entrees) : le nouveau verbe et la sauvegarde sont ecrits AVANT que l'ancien soit retire,

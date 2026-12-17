@@ -45,6 +45,7 @@ impl Drop for Cle {
 
 pub fn ouvrir(racine: HKEY, chemin: &str) -> Option<Cle> {
     let mut h = HKEY::default();
+    // SAFETY : le HSTRING temporaire vit jusqu'à la fin de l'appel ; `h` reçoit un HKEY que `Cle` ferme au Drop.
     unsafe { (RegOpenKeyExW(racine, &HSTRING::from(chemin), 0, KEY_READ, &mut h) == ERROR_SUCCESS).then_some(Cle(h)) }
 }
 
@@ -53,6 +54,7 @@ pub fn sous_cles(c: &Cle) -> Vec<String> {
     for i in 0.. {
         let mut nom = [0u16; 512];
         let mut n = nom.len() as u32;
+        // SAFETY : `n` est la taille de `nom` en caractères ; le HKEY est tenu ouvert par `Cle`.
         if unsafe { RegEnumKeyExW(c.0, i, PWSTR(nom.as_mut_ptr()), &mut n, None, PWSTR::null(), None, None) } != ERROR_SUCCESS {
             break;
         }
@@ -61,7 +63,35 @@ pub fn sous_cles(c: &Cle) -> Vec<String> {
     v
 }
 
-/// Valeurs texte d'une clé : (nom, donnée)
+/// Développe les `%VARIABLE%` d'un texte REG_EXPAND_SZ ; une variable inconnue reste telle quelle.
+fn developper_variables(s: &str) -> String {
+    let mut sortie = String::new();
+    let mut reste = s;
+    while let Some(i) = reste.find('%') {
+        sortie.push_str(&reste[..i]);
+        let apres = &reste[i + 1..];
+        match apres.find('%') {
+            Some(j) if j > 0 => match std::env::var(&apres[..j]) {
+                Ok(valeur) => {
+                    sortie.push_str(&valeur);
+                    reste = &apres[j + 1..];
+                }
+                Err(_) => {
+                    sortie.push('%');
+                    reste = apres;
+                }
+            },
+            _ => {
+                sortie.push('%');
+                reste = apres;
+            }
+        }
+    }
+    sortie.push_str(reste);
+    sortie
+}
+
+/// Valeurs texte d'une clé : (nom, donnée). Les REG_EXPAND_SZ sont développés.
 pub fn valeurs(c: &Cle) -> Vec<(String, String)> {
     let mut v = Vec::new();
     for i in 0.. {
@@ -70,18 +100,120 @@ pub fn valeurs(c: &Cle) -> Vec<(String, String)> {
         let mut donnees = vec![0u8; 4096];
         let mut taille = donnees.len() as u32;
         let mut genre = 0u32;
-        let r = unsafe { RegEnumValueW(c.0, i, PWSTR(nom.as_mut_ptr()), &mut n, None, Some(&mut genre), Some(donnees.as_mut_ptr()), Some(&mut taille)) };
+        // SAFETY : `n` est la taille de `nom` en caractères, `taille` celle de `donnees` en octets ; HKEY tenu par `Cle`.
+        let mut r = unsafe { RegEnumValueW(c.0, i, PWSTR(nom.as_mut_ptr()), &mut n, None, Some(&mut genre), Some(donnees.as_mut_ptr()), Some(&mut taille)) };
+        if r == ERROR_MORE_DATA && taille as usize > donnees.len() {
+            // Valeur plus longue que 4 Ko : une seule nouvelle tentative avec la taille annoncée
+            donnees = vec![0u8; taille as usize];
+            n = nom.len() as u32;
+            taille = donnees.len() as u32;
+            // SAFETY : mêmes tailles que ci-dessus, `donnees` vient d'être réallouée à `taille` octets.
+            r = unsafe { RegEnumValueW(c.0, i, PWSTR(nom.as_mut_ptr()), &mut n, None, Some(&mut genre), Some(donnees.as_mut_ptr()), Some(&mut taille)) };
+        }
         if r == ERROR_NO_MORE_ITEMS {
             break;
         }
-        if r != ERROR_SUCCESS || (genre != REG_SZ.0 && genre != REG_EXPAND_SZ.0) {
+        // Seule ERROR_MORE_DATA (valeur trop longue) saute à l'index suivant ; toute autre erreur
+        // (clé supprimée en route : ERROR_KEY_DELETED) échouerait à chaque index et bouclerait sans fin.
+        if r == ERROR_MORE_DATA {
+            continue;
+        }
+        if r != ERROR_SUCCESS {
+            break;
+        }
+        if genre != REG_SZ.0 && genre != REG_EXPAND_SZ.0 {
             continue;
         }
         let u: Vec<u16> = donnees[..taille as usize].as_chunks::<2>().0.iter().map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
         let fin = u.iter().position(|&x| x == 0).unwrap_or(u.len());
-        v.push((String::from_utf16_lossy(&nom[..n as usize]), String::from_utf16_lossy(&u[..fin])));
+        let mut texte = String::from_utf16_lossy(&u[..fin]);
+        if genre == REG_EXPAND_SZ.0 {
+            texte = developper_variables(&texte);
+        }
+        v.push((String::from_utf16_lossy(&nom[..n as usize]), texte));
     }
     v
+}
+
+/// Valeurs numériques (REG_DWORD) d'une clé : (nom, donnée)
+pub fn valeurs_dword(c: &Cle) -> Vec<(String, u32)> {
+    let mut v = Vec::new();
+    for i in 0.. {
+        let mut nom = [0u16; 512];
+        let mut n = nom.len() as u32;
+        let mut donnees = [0u8; 4];
+        let mut taille = donnees.len() as u32;
+        let mut genre = 0u32;
+        // SAFETY : `n` est la taille de `nom` en caractères, `taille` celle de `donnees` (4 octets) ; HKEY tenu par `Cle`.
+        let r = unsafe { RegEnumValueW(c.0, i, PWSTR(nom.as_mut_ptr()), &mut n, None, Some(&mut genre), Some(donnees.as_mut_ptr()), Some(&mut taille)) };
+        if r == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        // ERROR_MORE_DATA (donnée plus grande que 4 octets) ou autre genre : ce n'est pas un DWORD, on passe ;
+        // toute autre erreur (clé supprimée en route) arrête la boucle au lieu de tourner sans fin.
+        if r == ERROR_MORE_DATA {
+            continue;
+        }
+        if r != ERROR_SUCCESS {
+            break;
+        }
+        if genre != REG_DWORD.0 || taille != 4 {
+            continue;
+        }
+        v.push((String::from_utf16_lossy(&nom[..n as usize]), u32::from_le_bytes(donnees)));
+    }
+    v
+}
+
+/// Valeurs binaires (REG_BINARY) d'une clé : (nom, octets). Pour de petites données (< 256 octets) comme
+/// `StartupApproved` ; une valeur plus grande est ignorée.
+pub fn valeurs_binaires(c: &Cle) -> Vec<(String, Vec<u8>)> {
+    let mut v = Vec::new();
+    for i in 0.. {
+        let mut nom = [0u16; 512];
+        let mut n = nom.len() as u32;
+        let mut donnees = [0u8; 256];
+        let mut taille = donnees.len() as u32;
+        let mut genre = 0u32;
+        // SAFETY : `n` est la taille de `nom` en caractères, `taille` celle de `donnees` en octets ; HKEY tenu par `Cle`.
+        let r = unsafe { RegEnumValueW(c.0, i, PWSTR(nom.as_mut_ptr()), &mut n, None, Some(&mut genre), Some(donnees.as_mut_ptr()), Some(&mut taille)) };
+        if r == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if r == ERROR_MORE_DATA {
+            continue;
+        }
+        if r != ERROR_SUCCESS {
+            break;
+        }
+        if genre != REG_BINARY.0 {
+            continue;
+        }
+        v.push((String::from_utf16_lossy(&nom[..n as usize]), donnees[..taille as usize].to_vec()));
+    }
+    v
+}
+
+/// Écrit une valeur binaire dans HKCU\`chemin` (la clé est créée si besoin). Vrai si l'écriture a réussi.
+pub fn ecrire_binaire_hkcu(chemin: &str, nom: &str, octets: &[u8]) -> bool {
+    let mut h = HKEY::default();
+    // SAFETY : les HSTRING temporaires vivent jusqu'à la fin de chaque appel ; `h` est fermé avant de sortir.
+    unsafe {
+        if RegCreateKeyExW(HKEY_CURRENT_USER, &HSTRING::from(chemin), 0, None, REG_OPTION_NON_VOLATILE, KEY_WRITE, None, &mut h, None) != ERROR_SUCCESS {
+            return false;
+        }
+        let ok = RegSetValueExW(h, &HSTRING::from(nom), 0, REG_BINARY, Some(octets)) == ERROR_SUCCESS;
+        let _ = RegCloseKey(h);
+        ok
+    }
+}
+
+/// Supprime une clé HKCU **sans sous-clé** (RegDeleteKeyW) ; vrai si elle n'existe plus après l'appel.
+#[cfg(test)]
+pub fn supprimer_cle_hkcu(chemin: &str) -> bool {
+    // SAFETY : le HSTRING temporaire vit jusqu'à la fin de l'appel.
+    let r = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, &HSTRING::from(chemin)) };
+    r == ERROR_SUCCESS || r == ERROR_FILE_NOT_FOUND
 }
 
 /// Texte éventuellement indirect (« @fichier.dll,-123 »)
@@ -319,10 +451,10 @@ fn message_erreur(code: WIN32_ERROR) -> String {
     match code {
         ERROR_LOGON_FAILURE | ERROR_ACCESS_DENIED => "IDENTIFIANT OU MOT DE PASSE INCORRECT".into(),
         ERROR_BAD_NETPATH | ERROR_BAD_NET_NAME => "SERVEUR OU PARTAGE INTROUVABLE".into(),
-        ERROR_NO_NET_OR_BAD_PATH | ERROR_NO_NETWORK => "RESEAU INDISPONIBLE".into(),
-        ERROR_SESSION_CREDENTIAL_CONFLICT => "DEJA CONNECTE AVEC UN AUTRE IDENTIFIANT (DECONNECTEZ-VOUS D'ABORD)".into(),
+        ERROR_NO_NET_OR_BAD_PATH | ERROR_NO_NETWORK => "RÉSEAU INDISPONIBLE".into(),
+        ERROR_SESSION_CREDENTIAL_CONFLICT => "DÉJÀ CONNECTÉ AVEC UN AUTRE IDENTIFIANT (DÉCONNECTEZ-VOUS D'ABORD)".into(),
         ERROR_BAD_NET_RESP | ERROR_UNEXP_NET_ERR => "LE SERVEUR NE REPOND PAS".into(),
-        e => format!("ERREUR RESEAU {}", e.0),
+        e => format!("ERREUR RÉSEAU {}", e.0),
     }
 }
 
@@ -343,7 +475,7 @@ fn memoriser(hote: &str, utilisateur: &str, mot_de_passe: &[u16]) -> Result<(), 
     };
     let r = unsafe { CredWriteW(&cred, 0) };
     secret.iter_mut().for_each(|o| *o = 0);
-    r.map_err(|e| format!("IDENTIFIANT NON ENREGISTRE ({})", e.code().0 & 0xFFFF))
+    r.map_err(|e| format!("IDENTIFIANT NON ENREGISTRÉ · RÉESSAYEZ OU VÉRIFIEZ LE COFFRE WINDOWS (CODE {})", e.code().0 & 0xFFFF))
 }
 
 /// Oublie le mot de passe mémorisé pour ce serveur
@@ -357,7 +489,7 @@ pub fn oublier(hote: &str) {
 /// Renvoie l'adresse retenue (ZimaOS trouvé sur le réseau si elle était vide).
 pub fn verifier(sorte: Sorte, adresse: &str, utilisateur: &str, mot_de_passe: &[u16]) -> Result<String, String> {
     let adresse = if adresse.trim().is_empty() && sorte == Sorte::Zima {
-        trouver_zima().ok_or("AUCUN SERVEUR ZIMAOS TROUVE SUR LE RESEAU : TAPEZ SON ADRESSE")?
+        trouver_zima().ok_or("AUCUN SERVEUR ZIMAOS TROUVÉ SUR LE RÉSEAU : TAPEZ SON ADRESSE")?
     } else {
         adresse.trim().to_string()
     };
@@ -367,7 +499,7 @@ pub fn verifier(sorte: Sorte, adresse: &str, utilisateur: &str, mot_de_passe: &[
     // SFTP : l'utilisateur fait partie de l'adresse ; la clé SSH suffit, pas de mot de passe
     if sorte == Sorte::Sftp {
         if !mot_de_passe.is_empty() {
-            return Err("SFTP : CLE SSH SEULEMENT, PAS DE MOT DE PASSE".into());
+            return Err("SFTP : CLÉ SSH SEULEMENT, PAS DE MOT DE PASSE".into());
         }
         let a = chemin(sorte, &adresse);
         let (mut hote, chemin_distant) = crate::sftp::decouper(&a).ok_or("ADRESSE INVALIDE")?;
@@ -440,7 +572,7 @@ pub fn partages(hote: &str) -> Result<Vec<Entree>, String> {
                 let (mut libre, mut total) = (0u64, 0u64);
                 let mut e = dossier::entree_dossier(&nom, &serveur);
                 if windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(&HSTRING::from(format!("{racine}\\")), Some(&mut libre), Some(&mut total), None).is_ok() && total > 0 {
-                    e.genre = Genre::Disque { racine, libre, total };
+                    e.genre = Genre::Disque { racine, libre, total, fs: String::new(), indispo: false };
                     e.taille = total;
                 }
                 v.push(e);
@@ -454,6 +586,15 @@ pub fn partages(hote: &str) -> Result<Vec<Entree>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn variables_developpees() {
+        std::env::set_var("SF_TEST_VAR", r"C:\Prog");
+        assert_eq!(developper_variables(r"%SF_TEST_VAR%\x.exe /S"), r"C:\Prog\x.exe /S");
+        assert_eq!(developper_variables(r"%INCONNUE_SF%\x"), r"%INCONNUE_SF%\x");
+        assert_eq!(developper_variables("100% sur"), "100% sur");
+        assert_eq!(developper_variables("%%"), "%%");
+    }
 
     #[test]
     fn chemins() {

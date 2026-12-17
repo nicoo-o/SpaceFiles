@@ -30,6 +30,7 @@ use crate::icones::{self, Icone, TOUTES};
 use crate::systeme;
 use crate::mouvement::{self, EtatFenetre, Mouvements};
 use crate::barre::Outil;
+use crate::carte_conversion::{Carte, Element as ElementCarte};
 use crate::theme::*;
 
 /// Ce qui n'appartient pas à l'onglet affiché : la barre d'onglets, l'aperçu, les réglages
@@ -38,6 +39,10 @@ pub struct Vue<'a> {
     pub actif: usize,
     pub apercu_visible: bool,
     pub apercu: Option<&'a Apercu>,
+    /// Temps écoulé depuis la demande d'aperçu en cours (`None` : aucune demande en cours)
+    pub apercu_depuis: Option<std::time::Duration>,
+    /// Numéro de la dernière demande d'aperçu : un aperçu d'un autre numéro est celui d'un élément précédent
+    pub apercu_numero: u64,
     /// Panneau terminal intégré : `None` tant qu'il est fermé (aucune session n'existe alors)
     pub terminal: Option<VueTerminal<'a>>,
     /// Page des réglages (quand l'onglet affiché est sur Réglages)
@@ -46,11 +51,16 @@ pub struct Vue<'a> {
     pub espace: Option<VueEspace<'a>>,
     /// Double panneau (F6) : le panneau qui a le focus est-il celui de droite ?
     pub double: bool,
+    /// Le second panneau vient d'être fermé : `autre` est son dernier contenu, dessiné pendant sa sortie
+    pub sortie_second: bool,
     pub focus_droite: bool,
     /// Une touche a été utilisée depuis le dernier clic : le focus clavier se voit (anneau de 2 px).
     pub focus_clavier: bool,
     pub palette: Option<&'a Palette>,
     pub lot: Option<&'a Lot>,
+    pub carte_conv: Option<&'a Carte>,
+    /// Visite guidée (F2)
+    pub visite: Option<crate::visite::Visite>,
     /// Coup d'œil : l'élément, sa position et le nombre d'éléments
     pub galerie: Option<(&'a Galerie, usize, usize)>,
     /// Copie en attente de réponses (noms déjà pris)
@@ -89,6 +99,12 @@ mod historique;
 pub use historique::*;
 mod zones;
 pub use zones::*;
+mod sante;
+pub use sante::vue_tuile_sous;
+mod automatique;
+pub use automatique::auto_boutons;
+#[cfg(test)]
+pub use automatique::{auto_bouton_apercu, auto_bouton_principal};
 mod grille_terminal;
 pub use grille_terminal::VueTerminal;
 use historique::{hist_bas_liste, HIST_BOUTON_H, HIST_BOUTON_L, HIST_ENTETE, HIST_PAD, HIST_TEMPS_L};
@@ -255,9 +271,7 @@ const ESPACE_BARRE_L: f32 = 160.0;
 /// Largeur de chaque segment du contrôle de vue (DIP), dans l'ordre de `espace::VUES` : largeur mesurée du libellé
 /// (≈ 34, 34, 34, 74 et 24 DIP) + 28 de marge ; le texte y est centré, donc l'écart entre deux libellés est le même partout
 const ESPACE_VUE_LARGEURS: [f32; 5] = [62.0, 62.0, 62.0, 102.0, 52.0];
-/// Fond du segment de la vue montrée : plus net que `SELECTION` (7 %), qui se confondait avec le fond de la page
-const ESPACE_SEGMENT_ACTIF: D2D1_COLOR_F = rgba(255, 255, 255, 0.20);
-const ESPACE_SEGMENT_ACTIF_CLAIR: D2D1_COLOR_F = rgba(16, 16, 20, 0.14);
+// Fond du segment de la vue montrée : `ESPACE_SEGMENT_ACTIF` et `_CLAIR` (theme.rs, jetons S7-06)
 /// Largeur de tout le contrôle de vue
 fn espace_vues_largeur() -> f32 {
     ESPACE_VUE_LARGEURS.iter().sum()
@@ -355,18 +369,19 @@ pub fn espace_miettes(e: &espace::Etat, l: f32) -> Vec<(D2D_RECT_F, espace::Miet
 /// Couleur d'un genre d'élément sur la carte, avec l'opacité `a` : des teintes sourdes, qui laissent le blanc du texte lisible
 fn couleur_genre(g: espace::analyse::Genre, a: f32) -> D2D1_COLOR_F {
     use espace::analyse::Genre;
-    let (r, v, b) = match g {
-        Genre::Dossier => (150, 165, 195),
-        Genre::Image => (80, 200, 170),
-        Genre::Video => (175, 125, 235),
-        Genre::Audio => (235, 120, 175),
-        Genre::Document => (100, 160, 240),
-        Genre::Archive => (230, 190, 90),
-        Genre::Code => (120, 210, 110),
-        Genre::Programme => (235, 125, 95),
-        Genre::Autre => (165, 165, 165),
+    // Jetons de theme.rs : `vers_clair` y lit la version foncée du thème clair (audit S7-01)
+    let teinte = match g {
+        Genre::Dossier => GENRE_DOSSIER,
+        Genre::Image => GENRE_IMAGE,
+        Genre::Video => GENRE_VIDEO,
+        Genre::Audio => GENRE_AUDIO,
+        Genre::Document => GENRE_DOCUMENT,
+        Genre::Archive => GENRE_ARCHIVE,
+        Genre::Code => GENRE_CODE,
+        Genre::Programme => GENRE_PROGRAMME,
+        Genre::Autre => GENRE_AUTRE,
     };
-    rgba(r, v, b, a)
+    D2D1_COLOR_F { a, ..teinte }
 }
 
 
@@ -381,7 +396,7 @@ const MATRICE_DY: f32 = 32.0;
 const MATRICE_PAS: f32 = 12.0;
 const MATRICE_RAYON_POINT: f32 = 4.2;
 /// Marge égale des quatre côtés entre le contenu de la carte Corbeille et son bord (multiple de 4 : lot 1)
-const CORBEILLE_MARGE: f32 = 8.0;
+const CORBEILLE_MARGE: f32 = ESPACE_8;
 /// Écart entre la matrice et la colonne de texte de la Corbeille
 const CORBEILLE_ECART_TEXTE: f32 = 24.0;
 /// Hauteur d'une ligne de texte de la Corbeille et du titre
@@ -433,8 +448,8 @@ fn place_legende(lx_rel: f32) -> f32 {
 /// Textes de la colonne de droite de la Corbeille (le vide est omis)
 fn lignes_corbeille(e: &crate::corbeille::Etat) -> Vec<String> {
     [
-        if e.elements == 0 { "VIDE".to_string() } else { format!("{} · {} ELEMENT{}", systeme::taille(e.octets), e.elements, if e.elements > 1 { "S" } else { "" }) },
-        if e.capacite > 0 { format!("RESERVE {}", systeme::taille(e.capacite)) } else { String::new() },
+        if e.elements == 0 { "VIDE".to_string() } else { format!("{} · {} ÉLÉMENT{}", systeme::taille(e.octets), e.elements, if e.elements > 1 { "S" } else { "" }) },
+        if e.capacite > 0 { format!("RÉSERVÉ {}", systeme::taille(e.capacite)) } else { String::new() },
         "CLIC : OUVRIR".to_string(),
         "PALETTE : VIDER".to_string(),
     ]
@@ -453,7 +468,7 @@ fn bloc_carte(l: f32, y0: f32, k: usize) -> (f32, f32) {
 /// Disques de Ce PC qui ont une carte
 fn disques_carte(app: &App) -> impl Iterator<Item = (&str, u64, u64)> {
     app.entrees.iter().filter_map(|e| match &e.genre {
-        Genre::Disque { racine, libre, total } if *total > 0 => Some((racine.trim_end_matches('\\'), *libre, *total)),
+        Genre::Disque { racine, libre, total, .. } if *total > 0 => Some((racine.trim_end_matches('\\'), *libre, *total)),
         _ => None,
     })
 }
@@ -525,12 +540,13 @@ pub fn pixel_dans_palette(l: f32) -> (f32, f32) {
 // de texte, jamais en Doto sous 14). La chasse de JetBrains Mono est fixe (0,6 em) : la largeur d'un cadre se calcule sans
 // mesure, ce qui laisse `menu.rs` dimensionner ses cartes sans accès au rendu.
 /// Marge horizontale d'un segment du chemin (`.crumb`, 2 / 8) et espace de part et d'autre du séparateur (`.path`, gap 8)
-const CRUMB_MARGE: f32 = 8.0;
+const CRUMB_MARGE: f32 = ESPACE_8;
 const CRUMB_ECART: f32 = 8.0;
 const TOUCHE_TAILLE: f32 = 11.0;
 const TOUCHE_H: f32 = 18.0;
 const TOUCHE_MARGE: f32 = 6.0;
 const TOUCHE_ESPACE: f32 = 4.0;
+/// Exception documentée à l'échelle D-4 (8 / 12 / 16) : une touche de clavier fait 18 DIP de haut, 8 en ferait une pilule
 const TOUCHE_RAYON: f32 = 6.0;
 
 // ── Champ de filtre (`.spill`, lot 14) ──
@@ -540,7 +556,7 @@ pub const PUCES_FILTRE: [&str; 3] = ["ext:", "taille>", "modif:"];
 const FILTRE_GAUCHE: f32 = 30.0;
 const FILTRE_DROITE: f32 = 12.0;
 /// `.chip` : marge de 8 de chaque côté du texte, 20 de haut, 6 entre deux puces
-const PUCE_MARGE: f32 = 8.0;
+const PUCE_MARGE: f32 = ESPACE_8;
 const PUCE_H: f32 = 20.0;
 const PUCE_ECART: f32 = 6.0;
 /// Place du point de couleur devant le nom d'un groupe dans le chemin
@@ -616,17 +632,17 @@ fn noyau(mot: &str) -> (usize, usize) {
     (debut, fin)
 }
 
-/// Ce mot est-il un raccourci ? Une combinaison (`CTRL+F`, `MAJ+CLIC`) ou une touche seule des aides (`ENTREE`, `ECHAP`, `F2`).
+/// Ce mot est-il un raccourci ? Une combinaison (`CTRL+F`, `MAJ+CLIC`) ou une touche seule des aides (`ENTRÉE`, `ÉCHAP`, `F2`).
 /// Liste fermée : seuls ces noms de touches, jamais un mot quelconque d'un message.
 fn est_raccourci(mot: &str) -> bool {
     if let Some((tete, reste)) = mot.split_once('+') {
         return matches!(tete, "CTRL" | "ALT" | "MAJ" | "SHIFT" | "WIN") && !reste.is_empty();
     }
     let fonction = mot.strip_prefix('F').and_then(|n| n.parse::<u8>().ok()).is_some_and(|n| (1..=12).contains(&n)) && mot[1..].chars().all(|c| c.is_ascii_digit());
-    fonction || matches!(mot, "ENTREE" | "ENTRÉE" | "ECHAP" | "ÉCHAP" | "TAB" | "ESPACE" | "SUPPR")
+    fonction || matches!(mot, "ENTRÉE" | "ÉCHAP" | "TAB" | "ESPACE" | "SUPPR")
 }
 
-/// Coupe un texte d'aide (« ENTREE OUVRE · CTRL+F : SOUS-DOSSIERS ») en texte simple et raccourcis. Les espaces restent dans
+/// Coupe un texte d'aide (« ENTRÉE OUVRE · CTRL+F : SOUS-DOSSIERS ») en texte simple et raccourcis. Les espaces restent dans
 /// le texte simple : concaténés, les morceaux redonnent le texte d'entrée.
 pub fn segmenter_aide(texte: &str) -> Vec<Morceau<'_>> {
     let mut morceaux = Vec::new();
@@ -705,6 +721,8 @@ struct Formats {
     apercu_titre: IDWriteTextFormat,
     /// Grand « + » de l'aperçu « Nouveau dossier » (`.big`) : Doto 34 gras, centré
     apercu_grand: IDWriteTextFormat,
+    /// Grande valeur d'une tuile de la Vue d'ensemble : Doto 28 gras, à gauche
+    grand: IDWriteTextFormat,
 }
 
 /// Ressources liées à la cible de rendu (recréées si le pilote graphique la perd)
@@ -712,6 +730,8 @@ struct Cible2D {
     /// Thème clair au moment de la création : icônes et trame sont des images peintes dans ce thème, la cible est recréée
     /// au dessin dès que `theme::clair()` diffère
     clair: bool,
+    /// DPI posé sur `rt` : les icônes et la trame sont dessinées à cette échelle (voir `adapter_dpi`)
+    dpi: f32,
     rt: ID2D1HwndRenderTarget,
     pinceau: ID2D1SolidColorBrush,
     trame: ID2D1BitmapBrush,
@@ -722,8 +742,9 @@ struct Cible2D {
     miniature: RefCell<Option<(u64, ID2D1Bitmap)>>,
     /// Calque pour l'apparition en fondu des lignes
     couche: ID2D1Layer,
-    /// Vignettes de la grille déjà converties (chemin → image)
-    vignettes: RefCell<HashMap<String, ID2D1Bitmap>>,
+    /// Vignettes de la grille déjà converties (chemin → image, numéro de la dernière image où elle a servi : sert à évincer
+    /// les plus anciennes sans toucher à ce qui est dessiné maintenant)
+    vignettes: RefCell<HashMap<String, (ID2D1Bitmap, u64)>>,
     /// Image du coup d'œil (numéro, image)
     galerie: RefCell<Option<(u64, ID2D1Bitmap)>>,
     /// Pinceau radial du reflet, créé une fois avec la cible : blanc (encre en clair) de 100 % au centre à 0 % au rayon. Chaque
@@ -732,7 +753,16 @@ struct Cible2D {
     /// Dégradé de la pastille png (135°, bleu puis ambre à 55 %) dans le carré unité : chaque dessin n'en change que la
     /// transformation (échelle, position), jamais de pinceau créé par image
     degrade_png: ID2D1LinearGradientBrush,
+    /// Grandes icônes en points déjà peintes (O3, voir `motif_points`) : clé = motif, pas et couleurs résolues ; côté en pixels
+    motifs: RefCell<HashMap<CleMotif, (ID2D1Bitmap, u32)>>,
 }
+
+/// Clé d'une icône en points peinte une fois : adresse et longueur du motif (motifs `'static`), pas, couleurs de `#` et de `r`
+/// (après `theme::contraste` et l'opacité : un changement de contraste ou de thème donne une autre clé)
+type CleMotif = (usize, usize, u32, [u32; 8]);
+
+/// Plafond des icônes en points gardées : au-delà, la table est vidée (elle se remplit de nouveau en une image)
+const PLAFOND_MOTIFS: usize = 96;
 
 /// Élément que le reflet éclaire : sa zone (DIP, fenêtre), le rayon de coin de son fond, s'il est désactivé, et un rognage éventuel
 struct CibleReflet {
@@ -740,6 +770,68 @@ struct CibleReflet {
     coin: f32,
     desactive: bool,
     clip: Option<D2D_RECT_F>,
+}
+
+/// Le DPI de la cible diffère-t-il de celui demandé ? (écart d'un demi-point : les DPI sont des entiers, 96, 120, 144…)
+fn dpi_a_adapter(actuel: f32, demande: f32) -> bool {
+    (actuel - demande).abs() > 0.5
+}
+
+/// Motif d'un seul point, répété en mosaïque : la trame coûte un seul remplissage. Le motif est dessiné à l'échelle de `rt`.
+unsafe fn creer_trame(rt: &ID2D1HwndRenderTarget) -> Result<ID2D1BitmapBrush> {
+    let motif = rt.CreateCompatibleRenderTarget(
+        Some(&D2D_SIZE_F { width: PAS_TRAME, height: PAS_TRAME }),
+        None,
+        None,
+        D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE,
+    )?;
+    motif.BeginDraw();
+    motif.Clear(Some(&rgba(0, 0, 0, 0.0)));
+    let p = motif.CreateSolidColorBrush(&crate::theme::teinte_fixe(&POINT_TRAME), None)?;
+    motif.FillEllipse(&ellipse(PAS_TRAME / 2.0, PAS_TRAME / 2.0, 1.0), &p);
+    motif.EndDraw(None, None)?;
+    let bitmap = motif.GetBitmap()?;
+    rt.CreateBitmapBrush(
+        &bitmap,
+        Some(&D2D1_BITMAP_BRUSH_PROPERTIES {
+            extendModeX: D2D1_EXTEND_MODE_WRAP,
+            extendModeY: D2D1_EXTEND_MODE_WRAP,
+            interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+        }),
+        None,
+    )
+}
+
+/// Icônes à points pré-dessinées, avec accent rouge puis toutes blanches (ordre de `icones::TOUTES`), à l'échelle de `rt`
+unsafe fn creer_icones(rt: &ID2D1HwndRenderTarget) -> Result<(Vec<ID2D1Bitmap>, Vec<ID2D1Bitmap>)> {
+    let mut icones = Vec::new();
+    let mut icones_blanches = Vec::new();
+    for i in TOUTES {
+        icones.push(creer_icone(rt, i, false)?);
+        icones_blanches.push(creer_icone(rt, i, true)?);
+    }
+    Ok((icones, icones_blanches))
+}
+
+impl Cible2D {
+    /// Change l'échelle de la cible sans la recréer (S6-06). Ne sont refaites que les ressources dont les pixels dépendent du
+    /// DPI : la trame et les icônes (bitmaps créés par `CreateCompatibleRenderTarget`, dont la taille en pixels suit le DPI).
+    /// Gardées : vignettes, coup d'œil, miniature (bitmaps à 96 DPI, taille en pixels de la source), calque, pinceaux (unis ou
+    /// dégradés, sans pixels ; leur transformation est posée à chaque usage). En cas d'échec la cible est à jeter par l'appelant.
+    fn adapter_dpi(&mut self, dpi: f32) -> Result<()> {
+        // SAFETY: fil d'interface ; `self.rt` est la cible vivante que possède cette structure
+        unsafe {
+            self.rt.SetDpi(dpi, dpi);
+            self.trame = creer_trame(&self.rt)?;
+            let (icones, blanches) = creer_icones(&self.rt)?;
+            self.icones = icones;
+            self.icones_blanches = blanches;
+        }
+        // Peintes en pixels à l'ancien DPI : à repeindre
+        self.motifs.borrow_mut().clear();
+        self.dpi = dpi;
+        Ok(())
+    }
 }
 
 const COTE_ICONE: f32 = 22.0;
@@ -754,26 +846,33 @@ unsafe fn creer_icone(rt: &ID2D1HwndRenderTarget, icone: Icone, blanche: bool) -
     )?;
     cible.BeginDraw();
     cible.Clear(Some(&rgba(0, 0, 0, 0.0)));
-    // Images créées une fois : elles prennent la couleur du thème du moment, et la cible est recréée quand il change
-    let blanc = cible.CreateSolidColorBrush(&crate::theme::teinte_fixe(&BLANC), None)?;
-    let rouge = cible.CreateSolidColorBrush(&crate::theme::teinte_fixe(if blanche { &BLANC } else { &ACCENT }), None)?;
-    let motif = icone.motif();
-    let colonnes = motif.iter().map(|l| l.len()).max().unwrap_or(1) as f32;
-    let lignes = motif.len() as f32;
-    let pas = 2.8;
-    let ox = (COTE_ICONE - (colonnes - 1.0) * pas) / 2.0;
-    let oy = (COTE_ICONE - (lignes - 1.0) * pas) / 2.0;
-    for (j, ligne) in motif.iter().enumerate() {
-        for (i, c) in ligne.bytes().enumerate() {
-            let pinceau = match c {
-                b'#' => &blanc,
-                b'r' => &rouge,
-                _ => continue,
-            };
-            cible.FillEllipse(&ellipse(ox + i as f32 * pas, oy + j as f32 * pas, 1.05), pinceau);
+    // Le dessin est dans une fermeture : un `?` de création de pinceau ne doit pas sauter l'`EndDraw` qui apparie le `BeginDraw`
+    // (S2-10). L'erreur du dessin passe avant celle de `EndDraw`, qui la reprendrait sinon sans la cause.
+    let dessin = || -> Result<()> {
+        // Images créées une fois : elles prennent la couleur du thème du moment, et la cible est recréée quand il change
+        let blanc = cible.CreateSolidColorBrush(&crate::theme::teinte_fixe(&BLANC), None)?;
+        let rouge = cible.CreateSolidColorBrush(&crate::theme::teinte_fixe(if blanche { &BLANC } else { &ACCENT }), None)?;
+        let motif = icone.motif();
+        let colonnes = motif.iter().map(|l| l.len()).max().unwrap_or(1) as f32;
+        let lignes = motif.len() as f32;
+        let pas = 2.8;
+        let ox = (COTE_ICONE - (colonnes - 1.0) * pas) / 2.0;
+        let oy = (COTE_ICONE - (lignes - 1.0) * pas) / 2.0;
+        for (j, ligne) in motif.iter().enumerate() {
+            for (i, c) in ligne.bytes().enumerate() {
+                let pinceau = match c {
+                    b'#' => &blanc,
+                    b'r' => &rouge,
+                    _ => continue,
+                };
+                cible.FillEllipse(&ellipse(ox + i as f32 * pas, oy + j as f32 * pas, 1.05), pinceau);
+            }
         }
-    }
-    cible.EndDraw(None, None)?;
+        Ok(())
+    }();
+    let fin = cible.EndDraw(None, None);
+    dessin?;
+    fin?;
     cible.GetBitmap()
 }
 
@@ -785,7 +884,16 @@ pub const SECTIONS_VOLET: [&str; 6] = ["FAVORIS", "ÉPINGLES", "GROUPES", "CLOUD
 /// Un titre de section du volet : texte, y, repliée ?, nombre d'éléments, et bande verticale où il est visible
 pub type TitreVolet = (&'static str, f32, bool, usize, (f32, f32));
 
-/// Disposition du volet : trois zones. En haut, fixes : Ce PC et Espace disque. En bas, fixe : la section DISQUES entière (titre et
+/// Les deux entrées fixes en tête du volet : page affichée ou non, icône et libellé
+fn entete_volet(emplacement: &Emplacement, quoi: Cible) -> (bool, Icone, &'static str) {
+    if quoi == Cible::CePc {
+        (*emplacement == Emplacement::CePC, Icone::Bureau, "Ce PC")
+    } else {
+        (*emplacement == Emplacement::Espace, Icone::Disque, crate::espace::NOM)
+    }
+}
+
+/// Disposition du volet : trois zones. En haut, fixes : Ce PC et Santé du PC. En bas, fixe : la section DISQUES entière (titre et
 /// toutes les cartes), collée au bas du volet dès que le reste ne tient plus au-dessus. Au milieu, FAVORIS, ÉPINGLES, GROUPES,
 /// CLOUD, SERVEURS (et l'arbre) : elles se replient seules, les moins utiles d'abord, jusqu'à tenir ; si cela ne suffit pas, le
 /// milieu défile (molette) sous le haut et au-dessus des disques.
@@ -996,10 +1104,179 @@ fn placer_jours(app: &App, l: f32, h: f32) -> Vec<(D2D_RECT_F, u32, usize)> {
         .collect()
 }
 
+/// Cache des largeurs de texte mesurées, par (format, texte). Borné : au-delà de `MAX`, il est vidé d'un coup (les textes
+/// de l'écran courant se remesurent à l'image suivante, sans accumulation de noms de fichiers défilés).
+#[derive(Default)]
+struct CacheLargeurs {
+    /// Par adresse de format, puis par texte (la recherche par `&str` n'alloue rien)
+    table: HashMap<usize, HashMap<String, f32>>,
+    total: usize,
+}
+
+impl CacheLargeurs {
+    const MAX: usize = 2000;
+
+    fn vider(&mut self) {
+        self.table.clear();
+        self.total = 0;
+    }
+
+    /// Largeur en cache, sinon `mesure()` (qui rend `None` en cas d'échec : alors 0, sans mémoriser)
+    fn obtenir(&mut self, format: usize, texte: &str, mesure: impl FnOnce() -> Option<f32>) -> f32 {
+        if let Some(&w) = self.table.get(&format).and_then(|t| t.get(texte)) {
+            return w;
+        }
+        let Some(w) = mesure() else { return 0.0 };
+        if self.total >= Self::MAX {
+            self.table.clear();
+            self.total = 0;
+        }
+        self.table.entry(format).or_default().insert(texte.to_string(), w);
+        self.total += 1;
+        w
+    }
+}
+
+/// Mises en page DirectWrite des textes dessinés (O3). `DrawText` refait à chaque appel une mise en page complète (analyse du
+/// texte, choix des glyphes, coupure) : la moitié du coût de la grille venait des noms, et le reste de la fenêtre (volet,
+/// barre, en-têtes, barre d'état) redessine les mêmes textes à chaque image. Clé : format (adresse), largeur et hauteur de la
+/// zone (bits), texte en UTF-16 ; une empreinte de 64 bits sert d'index, le texte gardé est comparé à chaque usage (une
+/// collision n'est qu'un échec du cache). Deux générations : quand `actuel` atteint `DEMI`, il devient `ancien` et l'ancien
+/// est jeté ; un texte retrouvé dans `ancien` revient dans `actuel`. Le cache garde donc au plus `2 × DEMI` mises en page, et
+/// tout ce qui est à l'écran survit à la bascule. Vidé au changement de formats, de DPI, de dossier ou de taille de fenêtre.
+struct CacheMises<T> {
+    actuel: HashMap<u64, MiseGardee<T>>,
+    ancien: HashMap<u64, MiseGardee<T>>,
+}
+
+struct MiseGardee<T> {
+    format: usize,
+    largeur: u32,
+    hauteur: u32,
+    texte: Box<[u16]>,
+    mise: T,
+}
+
+impl<T> Default for CacheMises<T> {
+    fn default() -> Self {
+        Self { actuel: HashMap::new(), ancien: HashMap::new() }
+    }
+}
+
+impl<T: Clone> CacheMises<T> {
+    // Une image en liste plein écran dessine de l'ordre de 200 textes (estimation : 40 lignes × 4 colonnes, plus le volet et les barres) : 256
+    // par génération les garde tous, et le plafond (512 mises en page, quelques Mo au plus) borne la mémoire de la fenêtre
+    const DEMI: usize = 256;
+
+    fn vider(&mut self) {
+        self.actuel.clear();
+        self.ancien.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.actuel.len() + self.ancien.len()
+    }
+
+    /// Empreinte de la clé, calculée sans allouer (le texte est parcouru unité par unité)
+    fn empreinte(format: usize, largeur: u32, hauteur: u32, texte: impl Iterator<Item = u16>) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (format, largeur, hauteur).hash(&mut h);
+        for u in texte {
+            u.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// Mise en page gardée pour cette clé, ou `None`. `texte` est rejoué pour comparer au texte gardé.
+    fn obtenir<I: Iterator<Item = u16> + Clone>(&mut self, format: usize, largeur: u32, hauteur: u32, texte: I) -> Option<T> {
+        let empreinte = Self::empreinte(format, largeur, hauteur, texte.clone());
+        let pareil = |m: &MiseGardee<T>| m.format == format && m.largeur == largeur && m.hauteur == hauteur && m.texte.iter().copied().eq(texte.clone());
+        if let Some(m) = self.actuel.get(&empreinte) {
+            return pareil(m).then(|| m.mise.clone());
+        }
+        let m = self.ancien.remove(&empreinte)?;
+        if !pareil(&m) {
+            return None;
+        }
+        let mise = m.mise.clone();
+        self.ranger(empreinte, m);
+        Some(mise)
+    }
+
+    /// Garde une mise en page neuve (après un `obtenir` en échec)
+    fn garder(&mut self, format: usize, largeur: u32, hauteur: u32, texte: Box<[u16]>, mise: T) {
+        let empreinte = Self::empreinte(format, largeur, hauteur, texte.iter().copied());
+        self.ranger(empreinte, MiseGardee { format, largeur, hauteur, texte, mise });
+    }
+
+    fn ranger(&mut self, empreinte: u64, m: MiseGardee<T>) {
+        if self.actuel.len() >= Self::DEMI && !self.actuel.contains_key(&empreinte) {
+            self.ancien = std::mem::take(&mut self.actuel);
+        }
+        self.actuel.insert(empreinte, m);
+    }
+}
+
+/// Message du coup d'œil quand la lecture est finie sans image : un fichier qui n'en a jamais eu (pas de chemin) ne se confond
+/// plus avec une image que le décodage n'a pas pu lire. Le chargement en cours garde son « … » (voir `dessiner_galerie`).
+fn message_sans_image(g: &Galerie) -> &'static str {
+    if g.chemin.is_some() && !g.web && !g.systeme {
+        "APERÇU ILLISIBLE"
+    } else {
+        "PAS D'APERÇU"
+    }
+}
+
+/// Au-delà de ce délai sans réponse de la lecture de l'aperçu, le volet annonce qu'il est indisponible au lieu d'un « … » sans fin
+/// (S6-20). `preparer` répond toujours (une lecture ratée devient des lignes d'information) : seul un fil qui ne revient pas arrive ici.
+pub const DELAI_APERCU_INDISPONIBLE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Texte du volet d'aperçu tant qu'aucun aperçu n'est arrivé : « … » pendant la lecture, « APERCU INDISPONIBLE » une fois
+/// `DELAI_APERCU_INDISPONIBLE` écoulé depuis la demande (`depuis` : temps écoulé, `None` si aucune demande n'est partie).
+pub(crate) fn message_apercu_absent(depuis: Option<std::time::Duration>) -> &'static str {
+    match depuis {
+        Some(d) if d >= DELAI_APERCU_INDISPONIBLE => "APERÇU INDISPONIBLE",
+        _ => "…",
+    }
+}
+
+/// Délai de grâce : tant que la lecture du nouvel aperçu dure moins que ça, l'ancien reste affiché (un aperçu qui arrive vite ne
+/// fait pas clignoter le volet) ; au-delà, le volet passe à « … » puis au message d'indisponibilité.
+pub const DELAI_GRACE_APERCU: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// L'aperçu à dessiner : celui de la demande en cours, ou l'ancien pendant le délai de grâce (ou avant le départ de la demande).
+/// Sans cela, après un premier aperçu le volet gardait l'élément précédent sans jamais afficher « … » ni l'indisponibilité.
+pub(crate) fn apercu_a_montrer<'a>(apercu: Option<&'a Apercu>, numero_voulu: u64, depuis: Option<std::time::Duration>) -> Option<&'a Apercu> {
+    apercu.filter(|a| a.numero == numero_voulu || depuis.is_none_or(|d| d < DELAI_GRACE_APERCU))
+}
+
+/// Message d'une colonne Miller latérale : lecture en cours, erreur de lecture (texte du système, en rouge) ou « VIDE »
+/// (`afficher_vide` : seule la colonne du contenu le dit, le parent n'est jamais vide). `bool` vrai = erreur.
+fn message_colonne_miller(etat: &crate::app::EtatColonne, vide: bool, afficher_vide: bool) -> Option<(String, bool)> {
+    use crate::app::EtatColonne;
+    match etat {
+        EtatColonne::Lecture => Some(("LECTURE…".to_string(), false)),
+        EtatColonne::Echec(e) => Some((e.clone(), true)),
+        EtatColonne::Repos if vide && afficher_vide => Some(("VIDE".to_string(), false)),
+        EtatColonne::Repos => None,
+    }
+}
+
+/// Filtres de la recherche globale, rappelés quand elle ne trouve rien
+const ASTUCE_FILTRES: &str = "FILTRES : EXT:PDF  TAILLE>10MO  MODIF:7  DOSSIER:  DANS:C:\\  CONTENU:TEXTE";
+
 pub struct Rendu {
     d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
     f: Formats,
+    /// Largeurs de texte déjà mesurées (voir `mesurer`)
+    largeurs: RefCell<CacheLargeurs>,
+    /// Mises en page des textes dessinés (voir `CacheMises`)
+    mises: RefCell<CacheMises<IDWriteTextLayout>>,
+    /// Dossier et taille (DIP) de la dernière image : quand ils changent, `mises` est vidé
+    contexte_mises: RefCell<Option<(Emplacement, u32, u32)>>,
     cible: Option<Cible2D>,
     /// Largeur et hauteur d'une cellule du terminal en DIP, mesurées une fois avec la police réelle
     cellule_terminal: (f32, f32),
@@ -1007,10 +1284,22 @@ pub struct Rendu {
     images: RefCell<HashMap<String, Option<Image>>>,
     /// Vignettes demandées (pour ne pas les redemander)
     demandees: RefCell<HashSet<String>>,
+    /// Numéro de l'image en cours de dessin (croît à chaque `dessiner`) : date l'usage des vignettes
+    image_courante: Cell<u64>,
+    /// Décomposition de la dernière image (ms) : préparation avant `BeginDraw`, corps de la vue (liste, grille ou colonnes),
+    /// reste du dessin, `EndDraw` (qui rend l'image : vidage du lot Direct2D vers la carte, puis présentation). Lue par
+    /// `mesure_defilement` (O3) ; quatre lectures d'horloge par image, sans autre coût.
+    pub phases: Cell<[f64; 4]>,
+    /// Temps du corps de la vue dans l'image en cours (ms), posé par `dessiner_tout`
+    duree_vue: Cell<f64>,
     /// Vignettes à demander après le dessin
     pub a_demander: RefCell<Vec<String>>,
     /// Boutons de la carte des conflits, pour les clics
     pub zones_conflit: RefCell<Vec<(D2D_RECT_F, Choix)>>,
+    /// Éléments de la carte de conversion, posés au dessin : la souris et UI Automation ne visent qu'eux
+    pub zones_carte: RefCell<Vec<(D2D_RECT_F, ElementCarte)>>,
+    /// Boutons de la visite guidée, pour les clics ; `true` : « PASSER »
+    pub zones_visite: RefCell<Vec<(D2D_RECT_F, bool)>>,
     /// Pastilles posées au dernier dessin : le survol et les clics les lisent (en DIP, coordonnées de la fenêtre)
     pub zones_pastilles: RefCell<Disposition>,
     /// Zone éclairée par le reflet au dernier dessin (DIP, fenêtre) : `None` si aucun reflet. La souris l'invalide seule quand
@@ -1122,12 +1411,33 @@ fn format_texte(dw: &IDWriteFactory, taille: f32, graisse: DWRITE_FONT_WEIGHT, a
 
 /// Interface (libellés, colonnes, états, valeurs) : Segoe UI Variable Text, comme la maquette v6 ; repli sur Segoe UI
 fn format_sans(dw: &IDWriteFactory, taille: f32, graisse: DWRITE_FONT_WEIGHT, align: DWRITE_TEXT_ALIGNMENT) -> Result<IDWriteTextFormat> {
-    for famille in ["Segoe UI Variable Text", "Segoe UI"] {
-        if let Ok(f) = format_famille(dw, famille, taille, graisse, align) {
-            return Ok(f);
-        }
+    if !famille_systeme_presente(dw, "Segoe UI Variable Text") {
+        journaliser_repli("segoe", "Segoe UI Variable Text absente : repli sur Segoe UI");
+        return format_famille(dw, "Segoe UI", taille, graisse, align);
     }
-    format_famille(dw, "Segoe UI", taille, graisse, align)
+    format_famille(dw, "Segoe UI Variable Text", taille, graisse, align).or_else(|_| format_famille(dw, "Segoe UI", taille, graisse, align))
+}
+
+/// La famille `nom` est-elle installée ? `CreateTextFormat` ne dit rien d'une famille absente : il prend la police par défaut
+fn famille_systeme_presente(dw: &IDWriteFactory, nom: &str) -> bool {
+    thread_local! {
+        static CONNUES: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
+    }
+    CONNUES.with(|c| {
+        // SAFETY : fil d'interface ; les variables de sortie sont des sorties locales vivantes pendant les appels, `dw` est la fabrique valide
+        *c.borrow_mut().entry(nom.to_string()).or_insert_with(|| unsafe {
+            let mut col: Option<IDWriteFontCollection> = None;
+            if dw.GetSystemFontCollection(&mut col, false).is_err() {
+                // Doute : on ne prétend pas qu'elle manque
+                return true;
+            }
+            let (mut index, mut existe) = (0u32, windows::Win32::Foundation::BOOL(0));
+            match col {
+                Some(col) => col.FindFamilyName(&HSTRING::from(nom), &mut index, &mut existe).map(|_| existe.as_bool()).unwrap_or(true),
+                None => true,
+            }
+        })
+    })
 }
 
 thread_local! {
@@ -1141,28 +1451,71 @@ thread_local! {
 static JETBRAINS_MONO: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
 static DOTO: &[u8] = include_bytes!("../assets/fonts/Doto.ttf");
 
-/// Collection privée construite depuis une police embarquée (chargeur de polices en mémoire de DirectWrite 5, Windows 10 1809+)
+/// Collection privée construite depuis une police embarquée (chargeur de polices en mémoire de DirectWrite 5, Windows 10 1809+).
+/// Appelée au plus une fois par police et par fil (voir `collection_mono` et `collection_doto`, qui gardent le résultat) : le
+/// chargeur n'est donc enregistré qu'une fois, pas à chaque `Rendu::nouveau`. En cas de succès il reste enregistré exprès, tant
+/// que la collection sert (la fabrique en garde une référence) ; en cas d'échec il est retiré tout de suite.
 fn collection_embarquee(dw: &IDWriteFactory, octets: &'static [u8]) -> Option<IDWriteFontCollection> {
     unsafe {
         let f5: IDWriteFactory5 = dw.cast().ok()?;
         let chargeur = f5.CreateInMemoryFontFileLoader().ok()?;
         dw.RegisterFontFileLoader(&chargeur).ok()?;
-        // SAFETY: `octets` est 'static, donc vivant tant que le chargeur existe (il n'est jamais retiré)
-        let fichier = chargeur.CreateInMemoryFontFileReference(dw, octets.as_ptr() as *const _, octets.len() as u32, None).ok()?;
-        let b = f5.CreateFontSetBuilder().ok()?;
-        b.AddFontFile(&fichier).ok()?;
-        let jeu = b.CreateFontSet().ok()?;
-        let col: IDWriteFontCollection1 = f5.CreateFontCollectionFromFontSet(&jeu).ok()?;
-        col.cast().ok()
+        let construire = || -> Option<IDWriteFontCollection> {
+            // SAFETY: `octets` est 'static, donc vivant tant que le chargeur existe (il n'est retiré qu'en cas d'échec ici)
+            let fichier = chargeur.CreateInMemoryFontFileReference(dw, octets.as_ptr() as *const _, octets.len() as u32, None).ok()?;
+            let b = f5.CreateFontSetBuilder().ok()?;
+            b.AddFontFile(&fichier).ok()?;
+            let jeu = b.CreateFontSet().ok()?;
+            let col: IDWriteFontCollection1 = f5.CreateFontCollectionFromFontSet(&jeu).ok()?;
+            col.cast().ok()
+        };
+        let col = construire();
+        if col.is_none() {
+            // Rien ne s'en sert : le désenregistrer évite de laisser un chargeur orphelin dans la fabrique partagée
+            let _ = dw.UnregisterFontFileLoader(&chargeur);
+        }
+        col
     }
 }
 
+/// Note une fois par exécution (par `cle`) qu'une police a été remplacée : le rendu s'écarte alors de la maquette v6
+fn journaliser_repli(cle: &'static str, message: &str) {
+    use std::sync::Mutex;
+    static DEJA: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let Ok(mut deja) = DEJA.lock() else { return };
+    if deja.contains(&cle) {
+        return;
+    }
+    deja.push(cle);
+    crate::journal::ecrire(crate::journal::Niveau::Avert, "polices", message);
+}
+
 fn collection_mono(dw: &IDWriteFactory) -> Option<IDWriteFontCollection> {
-    COLLECTION_MONO.with(|c| c.borrow_mut().get_or_insert_with(|| collection_embarquee(dw, JETBRAINS_MONO)).clone())
+    COLLECTION_MONO.with(|c| {
+        c.borrow_mut()
+            .get_or_insert_with(|| {
+                let col = collection_embarquee(dw, JETBRAINS_MONO);
+                if col.is_none() {
+                    journaliser_repli("mono", "JetBrains Mono embarquée inutilisable : repli sur Cascadia Mono");
+                }
+                col
+            })
+            .clone()
+    })
 }
 
 fn collection_doto(dw: &IDWriteFactory) -> Option<IDWriteFontCollection> {
-    COLLECTION_DOTO.with(|c| c.borrow_mut().get_or_insert_with(|| collection_embarquee(dw, DOTO)).clone())
+    COLLECTION_DOTO.with(|c| {
+        c.borrow_mut()
+            .get_or_insert_with(|| {
+                let col = collection_embarquee(dw, DOTO);
+                if col.is_none() {
+                    journaliser_repli("doto", "Doto embarquée inutilisable : repli sur la Doto installée, sinon sur Segoe UI");
+                }
+                col
+            })
+            .clone()
+    })
 }
 
 /// Format en police mono (noms, chemins, dates, texte courant) : une seule graisse, donc jamais de gras simulé
@@ -1203,11 +1556,12 @@ pub fn boutons_nav() -> [(Cible, D2D_RECT_F); 3] {
     ]
 }
 
-impl Rendu {
-    pub fn nouveau() -> Result<Self> {
-        unsafe {
-            let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-            let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+/// Tous les formats de texte à l'échelle de texte courante (`reglages::echelle_texte`), avec la cellule du terminal mesurée.
+/// Partagée par `Rendu::nouveau` et `Rendu::reconstruire_formats` : rien n'est modifié si un format échoue (S6-04).
+fn construire_formats(dw: &IDWriteFactory) -> Result<(Formats, (f32, f32))> {
+    // SAFETY : fil d'interface ; `dw` (cloné ici) et les HSTRING temporaires vivent pendant chaque appel DirectWrite
+    unsafe {
+            let dw = dw.clone();
             let g = DWRITE_TEXT_ALIGNMENT_LEADING;
             let d = DWRITE_TEXT_ALIGNMENT_TRAILING;
             // Aperçu des fichiers texte : police à chasse fixe lisible, lignes non coupées, en haut à gauche
@@ -1217,7 +1571,7 @@ impl Rendu {
                 DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
-                11.0 * crate::reglages::echelle_texte(),
+                TAILLE_CODE * crate::reglages::echelle_texte(),
                 &HSTRING::from("fr-fr"),
             )?;
             code.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
@@ -1226,42 +1580,56 @@ impl Rendu {
             let f = Formats {
                 code,
                 terminal,
-                titre: format_texte(&dw, 18.0, DWRITE_FONT_WEIGHT_BOLD, g)?,
-                marque: format_texte(&dw, 18.0 / crate::reglages::echelle_texte(), DWRITE_FONT_WEIGHT_BOLD, g)?,
-                apercu_nom: format_sans(&dw, 18.0, DWRITE_FONT_WEIGHT_MEDIUM, g)?,
-                chemin: format_texte(&dw, 22.0, DWRITE_FONT_WEIGHT_BOLD, g)?,
+                titre: format_texte(&dw, TAILLE_TITRE, DWRITE_FONT_WEIGHT_BOLD, g)?,
+                marque: format_texte(&dw, TAILLE_TITRE / crate::reglages::echelle_texte(), DWRITE_FONT_WEIGHT_BOLD, g)?,
+                apercu_nom: format_sans(&dw, TAILLE_TITRE, DWRITE_FONT_WEIGHT_MEDIUM, g)?,
+                chemin: format_texte(&dw, TAILLE_PAGE, DWRITE_FONT_WEIGHT_BOLD, g)?,
                 // Libellés de l'interface : sans empattement, comme la maquette v6 (`--lab`, `.cols`, `.status`)
-                petit: format_sans(&dw, 12.0, DWRITE_FONT_WEIGHT_NORMAL, g)?,
-                petit_droite: format_sans(&dw, 12.0, DWRITE_FONT_WEIGHT_NORMAL, d)?,
+                petit: format_sans(&dw, TAILLE_PETIT, DWRITE_FONT_WEIGHT_NORMAL, g)?,
+                petit_droite: format_sans(&dw, TAILLE_PETIT, DWRITE_FONT_WEIGHT_NORMAL, d)?,
                 // Les touches de la maquette v6 sont en Segoe, pas en mono (lot 5)
                 touche: format_sans(&dw, TOUCHE_TAILLE, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER)?,
-                petit_centre: format_sans(&dw, 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER)?,
-                liste: format_sans(&dw, 14.0, DWRITE_FONT_WEIGHT_NORMAL, g)?,
-                liste_droite: format_sans(&dw, 13.0, DWRITE_FONT_WEIGHT_NORMAL, d)?,
-                volet: format_sans(&dw, 13.5, DWRITE_FONT_WEIGHT_NORMAL, g)?,
-                volet_nom: format_texte(&dw, 14.0, DWRITE_FONT_WEIGHT_BOLD, g)?,
-                repere_droite: format_texte(&dw, 14.0, DWRITE_FONT_WEIGHT_BOLD, d)?,
-                valeur: format_sans(&dw, 13.0, DWRITE_FONT_WEIGHT_NORMAL, g)?,
-                petit_mono: format_mono(&dw, 12.0, g)?,
-                volet_droite: format_sans(&dw, 12.0, DWRITE_FONT_WEIGHT_NORMAL, d)?,
-                mono_centre: format_mono(&dw, 12.0, DWRITE_TEXT_ALIGNMENT_CENTER)?,
-                h2: format_sans(&dw, 22.0, DWRITE_FONT_WEIGHT_MEDIUM, g)?,
-                carte_titre: format_sans(&dw, 14.0, DWRITE_FONT_WEIGHT_MEDIUM, g)?,
+                petit_centre: format_sans(&dw, TAILLE_PETIT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER)?,
+                liste: format_sans(&dw, TAILLE_LISTE, DWRITE_FONT_WEIGHT_NORMAL, g)?,
+                liste_droite: format_sans(&dw, TAILLE_TEXTE, DWRITE_FONT_WEIGHT_NORMAL, d)?,
+                volet: format_sans(&dw, TAILLE_VOLET, DWRITE_FONT_WEIGHT_NORMAL, g)?,
+                volet_nom: format_texte(&dw, TAILLE_LISTE, DWRITE_FONT_WEIGHT_BOLD, g)?,
+                repere_droite: format_texte(&dw, TAILLE_LISTE, DWRITE_FONT_WEIGHT_BOLD, d)?,
+                valeur: format_sans(&dw, TAILLE_TEXTE, DWRITE_FONT_WEIGHT_NORMAL, g)?,
+                petit_mono: format_mono(&dw, TAILLE_PETIT, g)?,
+                volet_droite: format_sans(&dw, TAILLE_PETIT, DWRITE_FONT_WEIGHT_NORMAL, d)?,
+                mono_centre: format_mono(&dw, TAILLE_PETIT, DWRITE_TEXT_ALIGNMENT_CENTER)?,
+                h2: format_sans(&dw, TAILLE_PAGE, DWRITE_FONT_WEIGHT_MEDIUM, g)?,
+                carte_titre: format_sans(&dw, TAILLE_LISTE, DWRITE_FONT_WEIGHT_MEDIUM, g)?,
                 carte_desc: {
-                    let d = format_sans(&dw, 12.0, DWRITE_FONT_WEIGHT_NORMAL, g)?;
+                    let d = format_sans(&dw, TAILLE_PETIT, DWRITE_FONT_WEIGHT_NORMAL, g)?;
                     d.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
                     d.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
                     d
                 },
-                vide: format_sans(&dw, 14.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER)?,
+                vide: format_sans(&dw, TAILLE_LISTE, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER)?,
                 apercu_titre: {
-                    let t = format_texte(&dw, 20.0, DWRITE_FONT_WEIGHT_BOLD, g)?;
+                    let t = format_texte(&dw, TAILLE_APERCU_TITRE, DWRITE_FONT_WEIGHT_BOLD, g)?;
                     t.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
                     t.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
                     t
                 },
-                apercu_grand: format_texte(&dw, 34.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)?,
+                apercu_grand: format_texte(&dw, TAILLE_GRAND, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)?,
+                grand: format_texte(&dw, TAILLE_GRAND - 6.0, DWRITE_FONT_WEIGHT_BOLD, g)?,
             };
+            Ok((f, cellule_terminal))
+    }
+}
+
+impl Rendu {
+    pub fn nouveau() -> Result<Self> {
+        unsafe {
+            let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            crate::chrono_demarrage::reperer("fabrique_d2d");
+            let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            crate::chrono_demarrage::reperer("fabrique_dwrite");
+            let (f, cellule_terminal) = construire_formats(&dw)?;
+            crate::chrono_demarrage::reperer("formats_texte");
             // Traits de Pixel et des signes des pastilles : bouts ronds
             let trait_rond = d2d.CreateStrokeStyle(
                 &D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 1.0, dashStyle: D2D1_DASH_STYLE_SOLID, dashOffset: 0.0 },
@@ -1271,12 +1639,20 @@ impl Rendu {
                 d2d,
                 dwrite: dw,
                 f,
+                largeurs: RefCell::new(CacheLargeurs::default()),
+                mises: RefCell::new(CacheMises::default()),
+                contexte_mises: RefCell::new(None),
                 cible: None,
                 cellule_terminal,
                 images: RefCell::new(HashMap::new()),
                 demandees: RefCell::new(HashSet::new()),
+                image_courante: Cell::new(0),
+                phases: Cell::new([0.0; 4]),
+                duree_vue: Cell::new(0.0),
                 a_demander: RefCell::new(Vec::new()),
                 zones_conflit: RefCell::new(Vec::new()),
+                zones_carte: RefCell::new(Vec::new()),
+                zones_visite: RefCell::new(Vec::new()),
                 zones_pastilles: RefCell::new(Disposition::default()),
                 zone_reflet: Cell::new(None),
                 zones_etiquettes: RefCell::new(Vec::new()),
@@ -1310,38 +1686,15 @@ impl Rendu {
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
             let rt = self.d2d.CreateHwndRenderTarget(&props, &props_hwnd)?;
+            crate::chrono_demarrage::reperer("cible_rt");
             rt.SetDpi(dpi, dpi);
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let pinceau = rt.CreateSolidColorBrush(&BLANC, None)?;
 
-            // Motif d'un seul point, répété en mosaïque : la trame coûte un seul remplissage
-            let motif = rt.CreateCompatibleRenderTarget(
-                Some(&D2D_SIZE_F { width: PAS_TRAME, height: PAS_TRAME }),
-                None,
-                None,
-                D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE,
-            )?;
-            motif.BeginDraw();
-            motif.Clear(Some(&rgba(0, 0, 0, 0.0)));
-            let p = motif.CreateSolidColorBrush(&crate::theme::teinte_fixe(&POINT_TRAME), None)?;
-            motif.FillEllipse(&ellipse(PAS_TRAME / 2.0, PAS_TRAME / 2.0, 1.0), &p);
-            motif.EndDraw(None, None)?;
-            let bitmap = motif.GetBitmap()?;
-            let trame = rt.CreateBitmapBrush(
-                &bitmap,
-                Some(&D2D1_BITMAP_BRUSH_PROPERTIES {
-                    extendModeX: D2D1_EXTEND_MODE_WRAP,
-                    extendModeY: D2D1_EXTEND_MODE_WRAP,
-                    interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-                }),
-                None,
-            )?;
-            let mut icones = Vec::new();
-            let mut icones_blanches = Vec::new();
-            for i in TOUTES {
-                icones.push(creer_icone(&rt, i, false)?);
-                icones_blanches.push(creer_icone(&rt, i, true)?);
-            }
+            let trame = creer_trame(&rt)?;
+            crate::chrono_demarrage::reperer("cible_trame");
+            let (icones, icones_blanches) = creer_icones(&rt)?;
+            crate::chrono_demarrage::reperer("cible_icones");
             let couche = rt.CreateLayer(None)?;
             let encre = crate::theme::teinte_fixe(&BLANC);
             let paliers = [
@@ -1372,6 +1725,7 @@ impl Rendu {
             )?;
             Ok(Cible2D {
                 clair: crate::theme::clair(),
+                dpi,
                 rt,
                 pinceau,
                 trame,
@@ -1383,6 +1737,7 @@ impl Rendu {
                 galerie: RefCell::new(None),
                 reflet,
                 degrade_png,
+                motifs: RefCell::new(HashMap::new()),
             })
         }
     }
@@ -1397,9 +1752,26 @@ impl Rendu {
         }
     }
 
-    /// Nouvel écran ou nouvelle échelle : tout est recréé pour garder des icônes nettes
+    /// Nouvel écran ou nouvelle échelle (S6-06). La cible Direct2D n'est plus jetée : `dessiner` voit que son DPI diffère et ne
+    /// refait que ce qui en dépend (`adapter_dpi`), de sorte que les vignettes converties, le coup d'œil, la miniature, le calque
+    /// et les pinceaux survivent (leurs bitmaps sont à 96 DPI, en pixels de la source, indépendants de l'échelle).
     pub fn changer_dpi(&mut self) {
-        self.cible = None;
+        // Les largeurs sont en DIP et ne dépendent pas du DPI ; vidées quand même : rien ne doit survivre à un changement d'échelle
+        self.largeurs.borrow_mut().vider();
+        self.mises.borrow_mut().vider();
+    }
+
+    /// Refait seulement les formats de texte (échelle de texte changée dans Windows, S6-04) : la cible, les vignettes, les
+    /// mouvements et les zones restent. Le cache de largeurs est vidé (sa clé est l'adresse du format, qui change). En cas
+    /// d'échec rien n'est remplacé : l'ancien rendu reste utilisable et l'erreur est rendue à l'appelant.
+    pub fn reconstruire_formats(&mut self) -> Result<()> {
+        let (f, cellule) = construire_formats(&self.dwrite)?;
+        self.f = f;
+        self.cellule_terminal = cellule;
+        self.largeurs.borrow_mut().vider();
+        // Clé par adresse de format, comme les largeurs
+        self.mises.borrow_mut().vider();
+        Ok(())
     }
 
     unsafe fn icone(&self, c: &Cible2D, icone: Icone, cx: f32, cy: f32, blanche: bool, opacite: f32) {
@@ -1470,6 +1842,7 @@ impl Rendu {
 
     /// Comme `texte`, avec l'espacement de 1 DIP entre les lettres. Trop long pour `zone` : coupé par « … » comme les autres formats
     unsafe fn texte_espace(&self, c: &Cible2D, format: &IDWriteTextFormat, texte: &str, zone: D2D_RECT_F) {
+        // Même choix assumé que `texte` (S6-08) : sous 4 DIP, rien n'est dessiné
         if zone.right - zone.left < 4.0 {
             return;
         }
@@ -1478,6 +1851,13 @@ impl Rendu {
             Some(layout) => c.rt.DrawTextLayout(D2D_POINT_2F { x: zone.left, y: zone.top }, &layout, &c.pinceau, D2D1_DRAW_TEXT_OPTIONS_CLIP),
             None => self.texte(c, format, texte, zone),
         }
+    }
+
+    /// Largeur moyenne d'une lettre des menus dans la police réellement chargée (Doto, ou le repli si elle manque) et à l'échelle de
+    /// texte courante : la mesure de 26 capitales, pour que `menu::largeur_sous` ne devine plus 9 DIP par lettre (QUI3-c)
+    pub fn largeur_lettre_menu(&self) -> f32 {
+        let capitales = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        self.mesurer(capitales, &self.f.petit) / capitales.len() as f32
     }
 
     /// Largeur du nom affiché d'une entrée (extension masquée comprise)
@@ -1515,32 +1895,57 @@ impl Rendu {
         std::iter::once('…').chain(car[bas.min(car.len())..].iter().copied()).collect()
     }
 
+    /// Largeur d'un texte dans un format (DIP). Mise en cache par (texte, format) : `raccourcir_a_gauche` et `tronquer_aux_mots`
+    /// mesurent à chaque image, et chaque mesure créait un `IDWriteTextLayout`. Le format sert de clé par son adresse : les formats
+    /// de `self.f` changent d'adresse quand `reconstruire_formats` les refait (changement d'échelle de texte) : c'est elle qui
+    /// vide ce cache, sans quoi une adresse réutilisée donnerait une largeur périmée. Une mesure en échec n'est pas retenue.
     fn mesurer(&self, texte: &str, format: &IDWriteTextFormat) -> f32 {
-        let w: Vec<u16> = texte.encode_utf16().collect();
-        unsafe {
-            let Ok(layout) = self.dwrite.CreateTextLayout(&w, format, 10_000.0, 100.0) else { return 0.0 };
-            let mut m = DWRITE_TEXT_METRICS::default();
-            if layout.GetMetrics(&mut m).is_ok() {
-                m.widthIncludingTrailingWhitespace
-            } else {
-                0.0
+        let cle = format.as_raw() as usize;
+        self.largeurs.borrow_mut().obtenir(cle, texte, || {
+            let w: Vec<u16> = texte.encode_utf16().collect();
+            // SAFETY : fil d'interface ; `w` et `format` (issu de `self.f`) vivent pendant l'appel, `m` est une sortie locale
+            unsafe {
+                let layout = self.dwrite.CreateTextLayout(&w, format, 10_000.0, 100.0).ok()?;
+                let mut m = DWRITE_TEXT_METRICS::default();
+                layout.GetMetrics(&mut m).ok().map(|_| m.widthIncludingTrailingWhitespace)
             }
-        }
+        })
     }
 
-    /// Dessine toute la fenêtre. `largeur`/`hauteur` en pixels physiques.
-    pub fn dessiner(&mut self, hwnd: HWND, largeur: u32, hauteur: u32, dpi: f32, app: &mut App, mut autre: Option<&mut App>, vue: &Vue) -> Result<()> {
+    /// Dessine toute la fenêtre. `largeur`/`hauteur` en pixels physiques. `Ok(true)` : image dessinée ; `Ok(false)` : cible
+    /// perdue ou absente, rien n'a été peint (à retenter) ; `Err` : échec de création ou de dessin.
+    pub fn dessiner(&mut self, hwnd: HWND, largeur: u32, hauteur: u32, dpi: f32, app: &mut App, mut autre: Option<&mut App>, vue: &Vue) -> Result<bool> {
+        let t0 = std::time::Instant::now();
+        self.duree_vue.set(0.0);
         self.zones_etiquettes.borrow_mut().clear();
+        self.image_courante.set(self.image_courante.get().wrapping_add(1));
         if self.cible.as_ref().is_some_and(|c| c.clair != crate::theme::clair()) {
             self.cible = None;
         }
+        // S6-06 : nouvelle échelle, même cible. Si l'adaptation échoue, on retombe sur la recréation complète ci-dessous.
+        if self.cible.as_ref().is_some_and(|c| dpi_a_adapter(c.dpi, dpi)) {
+            if let Some(Err(e)) = self.cible.as_mut().map(|c| c.adapter_dpi(dpi)) {
+                crate::journal::ecrire(crate::journal::Niveau::Avert, "rendu", &format!("adaptation de la cible au nouveau DPI impossible ({:?}) : cible recréée", e.code()));
+                self.cible = None;
+            }
+        }
         if self.cible.is_none() {
             self.cible = Some(self.creer_cible(hwnd, largeur, hauteur, dpi)?);
+            crate::chrono_demarrage::reperer("cible_d2d");
             // Nouvelles images : les vignettes déjà converties sont à redemander
             self.demandees.borrow_mut().clear();
         }
         let l = largeur as f32 * 96.0 / dpi;
         let h = hauteur as f32 * 96.0 / dpi;
+        {
+            // Autre dossier ou autre taille : les noms gardés ne reviendront pas, la place est rendue tout de suite
+            let mut contexte = self.contexte_mises.borrow_mut();
+            let pareil = contexte.as_ref().is_some_and(|(e, cl, ch)| *e == app.emplacement && *cl == l.to_bits() && *ch == h.to_bits());
+            if !pareil {
+                self.mises.borrow_mut().vider();
+                *contexte = Some((app.emplacement.clone(), l.to_bits(), h.to_bits()));
+            }
+        }
         // Le responsive est calculé à chaque image : 240 px de volet et pas d'aperçu à 1100 px ou moins.
         memoriser_largeur(l);
         // Lot 12D : le volet et l'aperçu glissent (`.body`, 500 ms au ressort) ; les largeurs affichées sont posées avant tout calcul
@@ -1604,21 +2009,38 @@ impl Rendu {
         }
 
         // La cible vient d'être (re)créée plus haut ; si elle manquait, `panic = "abort"` fermerait l'app sans rien dire
-        let Some(c) = self.cible.as_ref() else { return Ok(()) };
-        let res = unsafe {
+        let Some(c) = self.cible.as_ref() else { return Ok(false) };
+        let t1 = std::time::Instant::now();
+        let (res, t2) = unsafe {
             c.rt.BeginDraw();
             self.dessiner_tout(c, app, autre.as_deref(), l, h, vue);
-            c.rt.EndDraw(None, None)
+            crate::chrono_demarrage::reperer("dessin_tout");
+            let t2 = std::time::Instant::now();
+            (c.rt.EndDraw(None, None), t2)
         };
+        let ms = |a: std::time::Instant, b: std::time::Instant| b.duration_since(a).as_secs_f64() * 1000.0;
+        let vue_ms = self.duree_vue.get();
+        self.phases.set([ms(t0, t1), vue_ms, (ms(t1, t2) - vue_ms).max(0.0), ms(t2, std::time::Instant::now())]);
+        if res.is_ok() {
+            crate::chrono_demarrage::image_presentee();
+            crate::prechauffage_gpu::liberer();
+        }
         if let Err(e) = res {
-            // Cible perdue (changement de carte graphique, veille…) : on la recrée au prochain dessin
+            // Cible perdue (changement de carte graphique, veille…) : on la recrée au prochain dessin. Rien n'a été peint :
+            // `Ok(false)` pour que l'appelant programme une reprise au lieu de croire la fenêtre à jour
             if e.code() == D2DERR_RECREATE_TARGET {
                 self.cible = None;
-                return Ok(());
+                return Ok(false);
             }
             return Err(e);
         }
-        Ok(())
+        Ok(true)
+    }
+
+    /// Une cible Direct2D existe-t-elle ? Faux après un échec de création ou une cible perdue : seul cas où la fenêtre n'a
+    /// rien reçu et où l'appelant doit peindre un fond de secours
+    pub fn a_cible(&self) -> bool {
+        self.cible.is_some()
     }
 
     /// Place les segments du chemin (maquette `.path`) : chaque segment est un bouton `.crumb` de marge 2 / 8 en Doto 22 gras, séparés
@@ -1678,12 +2100,44 @@ impl Rendu {
     }
 
     unsafe fn texte(&self, c: &Cible2D, format: &IDWriteTextFormat, texte: &str, zone: D2D_RECT_F) {
-        // Colonne masquée (fenêtre étroite) : rien à dessiner
+        // Choix assumé (S6-08) : une colonne de moins de 4 DIP (fenêtre étroite, colonne repliée) reste masquée, sans point de suspension
+        // ni signe. Un « … » de 4 DIP serait lui-même coupé par DirectWrite, et DrawText sur une zone aussi mince laissait des
+        // artefacts de pixels ; la colonne réapparaît d'elle-même dès qu'elle retrouve de la place, rien à signaler de plus.
         if zone.right - zone.left < 4.0 {
             return;
         }
-        let utf16: Vec<u16> = texte.encode_utf16().collect();
-        c.rt.DrawText(&utf16, format, &zone, &c.pinceau, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+        self.dessiner_texte(c, format, texte.encode_utf16(), zone);
+    }
+
+    /// Dessine `unites` (UTF-16) dans `zone` comme `DrawText` (rognage à la zone, mesure naturelle), avec une mise en page gardée
+    /// d'une image à l'autre (`CacheMises`) : `DrawText` n'est qu'une mise en page de la taille de la zone suivie de
+    /// `DrawTextLayout` à son coin, d'où des pixels identiques. Si DirectWrite refuse la mise en page (zone de taille négative),
+    /// `DrawText` direct, comme avant.
+    ///
+    /// # Safety
+    /// Fil d'interface, `c.rt` vivante et entre `BeginDraw` et `EndDraw`. `format` doit venir de `self.f` : la clé du cache est
+    /// son adresse, et un format libéré puis recréé à la même adresse ressortirait une mise en page fausse (`reconstruire_formats`
+    /// vide le cache pour cette raison).
+    unsafe fn dessiner_texte<I: Iterator<Item = u16> + Clone>(&self, c: &Cible2D, format: &IDWriteTextFormat, unites: I, zone: D2D_RECT_F) {
+        let (largeur, hauteur) = (zone.right - zone.left, zone.bottom - zone.top);
+        let cle = (format.as_raw() as usize, largeur.to_bits(), hauteur.to_bits());
+        let gardee = self.mises.borrow_mut().obtenir(cle.0, cle.1, cle.2, unites.clone());
+        let mise = match gardee {
+            Some(m) => Some(m),
+            None => {
+                let texte: Box<[u16]> = unites.collect();
+                let neuve = self.dwrite.CreateTextLayout(&texte, format, largeur, hauteur).ok();
+                if let Some(m) = &neuve {
+                    self.mises.borrow_mut().garder(cle.0, cle.1, cle.2, texte, m.clone());
+                } else {
+                    c.rt.DrawText(&texte, format, &zone, &c.pinceau, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                }
+                neuve
+            }
+        };
+        if let Some(m) = mise {
+            c.rt.DrawTextLayout(D2D_POINT_2F { x: zone.left, y: zone.top }, &m, &c.pinceau, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
     }
 
     /// Une touche dessinée à `x` (bord gauche), centrée sur `cy` ; rend le bord droit du cadre.
@@ -1734,7 +2188,7 @@ impl Rendu {
     }
 
     /// Trois gestes du pied de la maquette v6, en Segoe 11 : glyphe puis libellé.
-    const GROUPES_PIED: [(&'static str, &'static str); 3] = [("↵", "OUVRIR"), ("ESPACE", "APERCU"), ("CTRL+,", "RÉGLAGES")];
+    const GROUPES_PIED: [(&'static str, &'static str); 3] = [("↵", "OUVRIR"), ("ESPACE", "APERÇU"), ("CTRL+,", "RÉGLAGES")];
     const PIED_ECART: f32 = 14.0;
     const PIED_TOUCHE_LABEL: f32 = 6.0;
 
@@ -1743,7 +2197,7 @@ impl Rendu {
         let etat = app.operation.as_ref().map(|_| {
             let pause = match app.phase_operation() {
                 // Le pied garde sa phrase longue pour le réseau : elle dit aussi ce qui va se passer
-                Some(crate::pastilles::PhaseOp::Reseau) => "RESEAU OU LECTEUR COUPE · REPRISE DES SON RETOUR",
+                Some(crate::pastilles::PhaseOp::Reseau) => "RÉSEAU OU LECTEUR COUPÉ · REPRISE DES SON RETOUR",
                 Some(phase) => phase.libelle().unwrap_or(""),
                 None => "",
             };
@@ -1761,7 +2215,7 @@ impl Rendu {
         groupes + Self::PIED_ECART * (Self::GROUPES_PIED.len() - 1) as f32
     }
 
-    /// Pied de la maquette : les trois gestes dessinés en touches, pas la phrase « ENTREE OUVRIR · … ».
+    /// Pied de la maquette : les trois gestes dessinés en touches, pas la phrase « ENTRÉE OUVRIR · … ».
     /// Chaque geste est une seule touche (`CTRL+,` ne se coupe pas en deux cadres).
     unsafe fn pied(&self, c: &Cible2D, droite: f32, ys: f32, couleur: &D2D1_COLOR_F) {
         let mut x = droite - self.largeur_pied();
@@ -1775,7 +2229,7 @@ impl Rendu {
         }
     }
 
-    /// Texte d'aide (Doto) dont les raccourcis (`CTRL+F`, `ENTREE`, `F2`) sont dessinés en touches, dans `zone`. Trop long : le
+    /// Texte d'aide (Doto) dont les raccourcis (`CTRL+F`, `ENTRÉE`, `F2`) sont dessinés en touches, dans `zone`. Trop long : le
     /// texte est coupé par « … » puis la suite est omise, jamais une touche à moitié.
     unsafe fn aide(&self, c: &Cible2D, texte: &str, zone: D2D_RECT_F, pose: Pose, couleur: &D2D1_COLOR_F) {
         let morceaux = segmenter_aide(texte);
@@ -1863,7 +2317,15 @@ impl Rendu {
         }
         let u: Vec<u16> = texte.encode_utf16().collect();
         let Ok(mise) = self.dwrite.CreateTextLayout(&u, &self.f.code, zone.right - zone.left, zone.bottom - zone.top) else { return };
+        if teintes.iter().any(|t| t.2 == Teinte::Tableau) {
+            let _ = mise.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        }
+        // Journal suivi (N20) : la dernière ligne reste visible, le début sort par le haut (zone rognée par l'appelant)
+        if teintes.iter().any(|t| t.2 == Teinte::Fin) {
+            let _ = mise.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_FAR);
+        }
         let teinte = |t: Teinte| match t {
+            Teinte::Tableau | Teinte::Fin => BLANC_DOUX,
             Teinte::MotCle | Teinte::Lien => ACCENT,
             Teinte::Chaine | Teinte::Titre | Teinte::Gras => BLANC,
             Teinte::Commentaire | Teinte::Discret => BLANC_DOUX,
@@ -1891,7 +2353,7 @@ impl Rendu {
     }
 
     unsafe fn texte_w(&self, c: &Cible2D, format: &IDWriteTextFormat, texte: &[u16], zone: D2D_RECT_F) {
-        c.rt.DrawText(texte, format, &zone, &c.pinceau, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+        self.dessiner_texte(c, format, texte.iter().copied(), zone);
     }
 
     /// Triangle plein pointe en haut, centré en (cx, cy) : le `▲` de `.st.wr`, sans dépendre d'une police
@@ -2008,6 +2470,22 @@ impl Rendu {
     unsafe fn couleur(&self, c: &Cible2D, col: &D2D1_COLOR_F) {
         // Point de passage unique : thème clair, contraste renforcé, Contraste élevé de Windows (identité sinon)
         c.pinceau.SetColor(&crate::theme::contraste(col));
+    }
+
+    /// Accent ou erreur à alpha variable (animation, fondu) : en Contraste élevé la teinte est décidée sur le rôle opaque, l'alpha
+    /// d'animation s'applique ensuite (voir `theme::contraste_anime`) ; ailleurs, comme `couleur`.
+    unsafe fn couleur_anime(&self, c: &Cible2D, role: &D2D1_COLOR_F, alpha: f32) {
+        c.pinceau.SetColor(&crate::theme::contraste_anime(role, alpha));
+    }
+
+    /// Mélange de `de` vers `role` (à l'alpha `alpha_role`) au degré `k`. En Contraste élevé les deux bouts passent par le thème
+    /// avant le mélange : mélangés avant, leur teinte intermédiaire n'était plus reconnue et restait aux couleurs d'origine.
+    unsafe fn couleur_melange_accent(&self, c: &Cible2D, de: &D2D1_COLOR_F, role: &D2D1_COLOR_F, alpha_role: f32, k: f32) {
+        if crate::theme::contraste_windows_actif() {
+            c.pinceau.SetColor(&melange_couleurs(&crate::theme::contraste(de), &crate::theme::contraste_anime(role, alpha_role), k));
+        } else {
+            self.couleur(c, &melange_couleurs(de, &D2D1_COLOR_F { a: alpha_role, ..*role }, k));
+        }
     }
 
     /// Intensité (0 à 1) du fond de survol de `cible` à cette image : fondu de 120 ms (lignes) ou 160 ms (chrome)
@@ -2176,8 +2654,16 @@ impl Rendu {
     pub fn recevoir_vignette(&self, chemin: String, image: Option<Image>) {
         let mut m = self.images.borrow_mut();
         // Trop d'images en attente (dossier quitté) : on les oublie, elles seront redemandées si besoin
-        if m.values().filter(|v| v.is_some()).count() > 200 {
-            let cles: Vec<String> = m.iter().filter(|(_, v)| v.is_some()).map(|(k, _)| k.clone()).collect();
+        // Les « sans vignette » (None) comptent aussi (S6-10) : sans plafond propre, un très gros dossier de fichiers sans
+        // vignette les accumulait sans fin. Plafond plus large (ce sont des marqueurs sans pixels) : quand il saute, ils sortent
+        // aussi de `demandees` et seront redemandés si leur fichier est encore dessiné.
+        let (avec, sans) = m.values().fold((0usize, 0usize), |(a, s), v| if v.is_some() { (a + 1, s) } else { (a, s + 1) });
+        if avec > PLAFOND_IMAGES_EN_ATTENTE || sans > PLAFOND_MARQUEURS_SANS_VIGNETTE {
+            let cles: Vec<String> = m
+                .iter()
+                .filter(|(_, v)| (v.is_some() && avec > PLAFOND_IMAGES_EN_ATTENTE) || (v.is_none() && sans > PLAFOND_MARQUEURS_SANS_VIGNETTE))
+                .map(|(k, _)| k.clone())
+                .collect();
             let mut d = self.demandees.borrow_mut();
             for k in cles {
                 m.remove(&k);
@@ -2206,20 +2692,35 @@ impl Rendu {
 
     /// Vignette d'un fichier pour la grille : convertie si elle est arrivée, demandée sinon
     unsafe fn vignette(&self, c: &Cible2D, chemin: &str) -> Option<ID2D1Bitmap> {
-        if let Some(b) = c.vignettes.borrow().get(chemin) {
+        let courante = self.image_courante.get();
+        if let Some((b, usage)) = c.vignettes.borrow_mut().get_mut(chemin) {
+            *usage = courante;
             return Some(b.clone());
         }
         let mut images = self.images.borrow_mut();
         match images.get(chemin) {
-            Some(Some(_)) => {
-                let img = images.remove(chemin).flatten()?;
-                let b = self.bitmap(c, &img)?;
+            Some(Some(img)) => {
+                // S6-02 : l'image ne quitte `images` qu'une fois le bitmap créé. Un refus de `CreateBitmap` la remplace par un
+                // marqueur sans pixels (`Some(None)`) : on ne garde pas des pixels inutilisables en mémoire, on ne les convertit
+                // pas à chaque image, et le chemin reste dans `demandees` (aucune redemande au fil de préparation). Le fichier
+                // garde sa grande icône ; le marqueur sort avec le plafond des marqueurs (`recevoir_vignette`).
+                let Some(b) = self.bitmap(c, img) else {
+                    images.insert(chemin.to_string(), None);
+                    return None;
+                };
+                images.remove(chemin);
                 let mut v = c.vignettes.borrow_mut();
-                if v.len() > 500 {
-                    v.clear();
-                    self.demandees.borrow_mut().clear();
+                // S6-03 : plafond atteint, on évince la moitié la plus ancienne (hors de ce qui est dessiné à l'image courante)
+                // au lieu de tout vider, ce qui faisait clignoter toute la grille puis la redemandait d'un bloc
+                if v.len() > PLAFOND_VIGNETTES {
+                    let usages: Vec<(String, u64)> = v.iter().map(|(k, (_, u))| (k.clone(), *u)).collect();
+                    let mut d = self.demandees.borrow_mut();
+                    for k in plus_anciennes(&usages, courante, PLAFOND_VIGNETTES / 2) {
+                        v.remove(&k);
+                        d.remove(&k);
+                    }
                 }
-                v.insert(chemin.to_string(), b.clone());
+                v.insert(chemin.to_string(), (b.clone(), courante));
                 Some(b)
             }
             Some(None) => None,
@@ -2234,25 +2735,112 @@ impl Rendu {
 
     /// Icône en points agrandie (grille, coup d'œil) : `pas` = écart entre deux points
     unsafe fn icone_grande(&self, c: &Cible2D, icone: Icone, cx: f32, cy: f32, pas: f32, blanche: bool, opacite: f32) {
-        self.motif_points(c, icone.motif(), cx, cy, pas, blanche, opacite);
+        self.motif_points(c, icone.motif(), cx, cy, pas, blanche, opacite, 1.0);
     }
 
-    /// Motif de points centré en (cx, cy) : `#` blanc, `r` rouge (blanc si `blanche`)
-    unsafe fn motif_points(&self, c: &Cible2D, motif: &[&str], cx: f32, cy: f32, pas: f32, blanche: bool, opacite: f32) {
+    /// Motif de points centré en (cx, cy) : `#` blanc, `r` rouge (blanc si `blanche`).
+    /// O3 : la grille en dessinait un par case, soit 20 à 40 `FillEllipse` chacun (la moitié du coût de la grille, mesuré par
+    /// ablation). Le motif est peint une fois dans une image (`motif_en_image`) puis posé d'un `DrawBitmap`, son centre calé sur
+    /// une frontière de pixel : un centre déjà entier donne les mêmes pixels qu'avant ; sinon l'icône se décale de moins d'un
+    /// demi-pixel (et ne scintille plus d'une image à l'autre pendant le défilement). Sans image (échec), point par point.
+    /// `opacite` est un palier fixe (0,4, 0,8, 1…) qui entre dans la clé de l'image ; `fondu` est la part animée (survol, 150 ms),
+    /// appliquée au `DrawBitmap` : sinon chaque image d'un fondu créait une texture neuve et remplissait la table (relecture O3).
+    ///
+    /// # Safety
+    /// Fil d'interface, `c.rt` vivante et entre `BeginDraw` et `EndDraw`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn motif_points(&self, c: &Cible2D, motif: &[&str], cx: f32, cy: f32, pas: f32, blanche: bool, opacite: f32, fondu: f32) {
+        let teinte = |col: D2D1_COLOR_F| crate::theme::contraste(&D2D1_COLOR_F { a: col.a * opacite, ..col });
+        let (dieze, r) = (teinte(BLANC), teinte(if blanche { BLANC } else { ACCENT }));
+        if let Some((image, cote_px)) = self.motif_en_image(c, motif, pas, dieze, r) {
+            let k = c.dpi / 96.0;
+            let demi = cote_px as f32 / 2.0;
+            // Le calage se fait en pixels de l'écran : une translation en cours (glissement du lot 12B, volet) est comptée. Sous une
+            // mise à l'échelle (sortie à 0,92) l'image est de toute façon rééchantillonnée : pas de calage.
+            let mut m = Matrix3x2::default();
+            c.rt.GetTransform(&mut m);
+            let zone = if m.M11 == 1.0 && m.M22 == 1.0 && m.M12 == 0.0 && m.M21 == 0.0 {
+                let (gx, gy) = (((cx + m.M31) * k).round() - demi, ((cy + m.M32) * k).round() - demi);
+                rect(gx / k - m.M31, gy / k - m.M32, cote_px as f32 / k, cote_px as f32 / k)
+            } else {
+                let cote = cote_px as f32 / k;
+                rect(cx - cote / 2.0, cy - cote / 2.0, cote, cote)
+            };
+            // Linéaire : à 1 pour 1 sur la grille de pixels il rend les pixels tels quels ; il lisse seulement pendant un glissement
+            // mis à l'échelle (lot 12B/12D)
+            c.rt.DrawBitmap(&image, Some(&zone), fondu, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+            return;
+        }
+        let (dieze, r) = (D2D1_COLOR_F { a: dieze.a * fondu, ..dieze }, D2D1_COLOR_F { a: r.a * fondu, ..r });
         let colonnes = motif.iter().map(|l| l.len()).max().unwrap_or(1) as f32;
         let (ox, oy) = (cx - (colonnes - 1.0) * pas / 2.0, cy - (motif.len() as f32 - 1.0) * pas / 2.0);
         for (j, ligne) in motif.iter().enumerate() {
             for (i, ch) in ligne.bytes().enumerate() {
                 let col = match ch {
-                    b'#' => BLANC,
-                    b'r' if !blanche => ACCENT,
-                    b'r' => BLANC,
+                    b'#' => dieze,
+                    b'r' => r,
                     _ => continue,
                 };
-                self.couleur(c, &D2D1_COLOR_F { a: col.a * opacite, ..col });
+                c.pinceau.SetColor(&col);
                 c.rt.FillEllipse(&ellipse(ox + i as f32 * pas, oy + j as f32 * pas, pas * 0.36), &c.pinceau);
             }
         }
+    }
+
+    /// Image carrée (côté pair, en pixels de la cible) du motif centré au milieu, peinte une fois par motif, pas et couleurs.
+    /// `None` si Direct2D refuse la petite cible : l'appelant dessine alors point par point.
+    ///
+    /// # Safety
+    /// Fil d'interface, `c.rt` vivante ; `motif` est `'static` (sa clé est son adresse).
+    unsafe fn motif_en_image(&self, c: &Cible2D, motif: &[&str], pas: f32, dieze: D2D1_COLOR_F, r: D2D1_COLOR_F) -> Option<(ID2D1Bitmap, u32)> {
+        let bits = |c: D2D1_COLOR_F| [c.r.to_bits(), c.g.to_bits(), c.b.to_bits(), c.a.to_bits()];
+        let (bd, br) = (bits(dieze), bits(r));
+        let cle: CleMotif = (motif.as_ptr() as usize, motif.len(), pas.to_bits(), [bd[0], bd[1], bd[2], bd[3], br[0], br[1], br[2], br[3]]);
+        if let Some((image, cote)) = c.motifs.borrow().get(&cle) {
+            return Some((image.clone(), *cote));
+        }
+        let colonnes = motif.iter().map(|l| l.len()).max().unwrap_or(1) as f32;
+        let rayon = pas * 0.36;
+        // Demi-étendue du motif depuis son centre (DIP), plus un pixel de marge pour l'anticrénelage
+        let k = c.dpi / 96.0;
+        let demi = ((colonnes - 1.0).max(motif.len() as f32 - 1.0) * pas / 2.0 + rayon) * k + 1.0;
+        let cote_px = (demi.ceil() as u32).max(1) * 2;
+        let cote_dip = cote_px as f32 / k;
+        // SAFETY : fil d'interface, `c.rt` est la cible vivante ; la petite cible est appariée `BeginDraw` / `EndDraw` ci-dessous
+        let cible = c
+            .rt
+            .CreateCompatibleRenderTarget(Some(&D2D_SIZE_F { width: cote_dip, height: cote_dip }), Some(&D2D_SIZE_U { width: cote_px, height: cote_px }), None, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE)
+            .ok()?;
+        cible.SetDpi(c.dpi, c.dpi);
+        cible.BeginDraw();
+        cible.Clear(Some(&rgba(0, 0, 0, 0.0)));
+        // Même `EndDraw` que `BeginDraw` même si un pinceau manque (S2-10)
+        let dessin = (|| -> Option<()> {
+            let p_dieze = cible.CreateSolidColorBrush(&dieze, None).ok()?;
+            let p_r = cible.CreateSolidColorBrush(&r, None).ok()?;
+            let (ox, oy) = (cote_dip / 2.0 - (colonnes - 1.0) * pas / 2.0, cote_dip / 2.0 - (motif.len() as f32 - 1.0) * pas / 2.0);
+            for (j, ligne) in motif.iter().enumerate() {
+                for (i, ch) in ligne.bytes().enumerate() {
+                    let pinceau = match ch {
+                        b'#' => &p_dieze,
+                        b'r' => &p_r,
+                        _ => continue,
+                    };
+                    cible.FillEllipse(&ellipse(ox + i as f32 * pas, oy + j as f32 * pas, rayon), pinceau);
+                }
+            }
+            Some(())
+        })();
+        let fin = cible.EndDraw(None, None);
+        dessin?;
+        fin.ok()?;
+        let image = cible.GetBitmap().ok()?;
+        let mut table = c.motifs.borrow_mut();
+        if table.len() >= PLAFOND_MOTIFS {
+            table.clear();
+        }
+        table.insert(cle, (image.clone(), cote_px));
+        Some((image, cote_px))
     }
 
     /// Case à cocher en points : anneau, et point plein quand l'élément est choisi
@@ -2269,7 +2857,7 @@ impl Rendu {
     pub fn couleur_groupe(c: char) -> D2D1_COLOR_F {
         match c {
             'b' => BLANC,
-            'g' => rgba(140, 140, 140, 1.0),
+            'g' => GRIS_GROUPE,
             'a' => GROUPE_AMBRE,
             'v' => GROUPE_VERT,
             'u' => GROUPE_BLEU,
@@ -2283,7 +2871,7 @@ impl Rendu {
         match b {
             Balise::Rouge => GROUPE_ROUGE,
             Balise::Blanc => BLANC,
-            Balise::Gris => rgba(140, 140, 140, 1.0),
+            Balise::Gris => GRIS_GROUPE,
         }
     }
 
@@ -2339,7 +2927,7 @@ impl Rendu {
                         self.points(c, r.right - 13.0, (r.top + r.bottom) / 2.0, 2.6, 1.1, &[(0, 0), (-1, -1), (1, -1), (-1, 1), (1, 1)]);
                     }
                     // Le document actif porte l'anneau quand rien dans la liste n'a le focus clavier.
-                    if actif && vue.focus_clavier && app.selection.is_none() && !app.arbre_focus && app.emplacement != Emplacement::Reglages {
+                    if actif && vue.focus_clavier && app.selection.is_none() && !app.arbre_focus && app.barre_focus.is_none() && app.emplacement != Emplacement::Reglages {
                         self.anneau(c, r, 12.0);
                     }
                 }
@@ -2357,8 +2945,14 @@ impl Rendu {
         }
     }
 
+    /// Le volet d'aperçu a-t-il de la place à la dernière largeur dessinée ? (lecteur d'écran : ne rien lire d'invisible)
+    pub(crate) fn apercu_dessine(&self) -> bool {
+        crate::theme::largeur_apercu(self.largeur_fenetre.get(), true) > 0.5
+    }
+
     /// Volet d'aperçu, à droite de la liste
-    unsafe fn dessiner_apercu(&self, c: &Cible2D, x0: f32, l: f32, h: f32, apercu: Option<&Apercu>) {
+    unsafe fn dessiner_apercu(&self, c: &Cible2D, x0: f32, l: f32, h: f32, apercu: Option<&Apercu>, numero_voulu: u64, depuis: Option<std::time::Duration>) {
+        let apercu = apercu_a_montrer(apercu, numero_voulu, depuis);
         let rt = &c.rt;
         let f = &self.f;
         self.couleur(c, &LIGNE);
@@ -2373,7 +2967,7 @@ impl Rendu {
         self.texte_espace(c, &f.volet_nom, "APERÇU", rect(gauche, haut, largeur, 20.0 * crate::theme::elasticite()));
         let Some(a) = apercu else {
             self.couleur(c, &BLANC_FAIBLE);
-            self.texte(c, &f.petit, "…", rect(gauche, haut + 40.0, largeur, 30.0));
+            self.texte(c, &f.petit, message_apercu_absent(depuis), rect(gauche, haut + 40.0, largeur, 30.0));
             return;
         };
 
@@ -2480,7 +3074,7 @@ impl Rendu {
         let larg = zone.right - zone.left;
         if operations.is_empty() {
             self.couleur(c, &BLANC_FAIBLE);
-            self.texte(c, &self.f.petit, "AUCUNE OPERATION POUR L'INSTANT · COPIES, DEPLACEMENTS, CORBEILLE ET RENOMMAGES S'AFFICHENT ICI", rect(zone.left, zone.top + 4.0, larg, RANGEE));
+            self.texte(c, &self.f.petit, "AUCUNE OPÉRATION POUR L'INSTANT · COPIES, DÉPLACEMENTS, CORBEILLE ET RENOMMAGES S'AFFICHENT ICI", rect(zone.left, zone.top + 4.0, larg, RANGEE));
             return;
         }
         let places = ((zone.bottom - zone.top) / RANGEE).floor().max(0.0) as usize;
@@ -2614,7 +3208,7 @@ impl Rendu {
             self.dessiner_journal_operations(c, grille, operations);
         } else if let Some(erreur) = vt.panneau.erreur() {
             self.couleur(c, &ACCENT);
-            self.texte(c, &self.f.petit, "LE TERMINAL N'A PAS PU DEMARRER", rect(grille.left, grille.top + 4.0, grille.right - grille.left, 20.0));
+            self.texte(c, &self.f.petit, "LE TERMINAL N'A PAS PU DÉMARRER", rect(grille.left, grille.top + 4.0, grille.right - grille.left, 20.0));
             self.couleur(c, &BLANC_FAIBLE);
             self.texte(c, &self.f.petit_mono, erreur, rect(grille.left, grille.top + 28.0, grille.right - grille.left, 20.0));
         } else {
@@ -2627,7 +3221,7 @@ impl Rendu {
                 self.couleur(c, &LIGNE);
                 rt.FillRectangle(&rect(bandeau.left, bandeau.top, bandeau.right - bandeau.left, 1.0), &c.pinceau);
                 self.couleur(c, &ACCENT);
-                self.texte(c, &self.f.petit, &format!("SHELL TERMINE (CODE {code}) · ENTREE POUR RELANCER"), rect(grille.left, bandeau.top, grille.right - grille.left, 24.0));
+                self.texte(c, &self.f.petit, &format!("SHELL TERMINÉ (CODE {code}) · ENTRÉE POUR RELANCER"), rect(grille.left, bandeau.top, grille.right - grille.left, 24.0));
             }
         }
 
@@ -2642,7 +3236,7 @@ impl Rendu {
         self.couleur(c, if possible { &LIGNE } else { &BLANC_TRES_FAIBLE });
         rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: action, radiusX: RAYON_PETIT, radiusY: RAYON_PETIT }, &c.pinceau, 1.0, None);
         self.reflet_sous(c, Cible::TerminalExterne);
-        self.couleur(c, if !possible { &BLANC_TRES_FAIBLE } else if survole_action { &BLANC } else { &BLANC_DOUX });
+        self.couleur(c, if !possible { &DESACTIVE } else if survole_action { &BLANC } else { &BLANC_DOUX });
         self.texte(c, &self.f.petit, "OUVRIR DANS WINDOWS TERMINAL", rect(action.left + 10.0, action.top, action.right - action.left - 20.0, action.bottom - action.top));
     }
 
@@ -2790,11 +3384,7 @@ impl Rendu {
             rogne = true;
             let r = decaler(r, decalage_chrome(app, vue, quoi));
             if quoi == Cible::CePc || quoi == Cible::EspaceVolet {
-                let (actif, icone, nom) = if quoi == Cible::CePc {
-                    (app.emplacement == Emplacement::CePC, Icone::Bureau, "Ce PC")
-                } else {
-                    (app.emplacement == Emplacement::Espace, Icone::Disque, "Espace disque")
-                };
+                let (actif, icone, nom) = entete_volet(&app.emplacement, quoi);
                 let survole = app.survol == quoi;
                 let fondu = self.survol_k(quoi);
                 if actif || fondu > 0.0 {
@@ -2925,7 +3515,7 @@ impl Rendu {
             rt.PushAxisAlignedClip(&col, D2D1_ANTIALIAS_MODE_ALIASED);
             let garde_apercu = self.flip_pousser(c, &mouvement::Decalage { dx: 0.0, dy: 0.0, echelle: 1.0, opacite: self.fondu_volets.get().1 }, (0.0, 0.0), col, &self.couche_opacite(c, self.fondu_volets.get().1));
             let x_plein = if crate::theme::largeur_apercu(l, vue.apercu_visible) < crate::theme::LARGEUR_APERCU { largeur_totale - crate::theme::LARGEUR_APERCU } else { ll };
-            self.dessiner_apercu(c, x_plein, largeur_totale, h - statut_h(), vue.apercu);
+            self.dessiner_apercu(c, x_plein, largeur_totale, h - statut_h(), vue.apercu, vue.apercu_numero, vue.apercu_depuis);
             self.flip_retirer(c, garde_apercu);
             rt.PopAxisAlignedClip();
             if x_plein != ll {
@@ -2940,27 +3530,44 @@ impl Rendu {
                 let lp = largeur_panneau(ll, true);
                 let moitie = lp - largeur_volet();
                 // Lot 12C : à l'ouverture (F6) le panneau de droite arrive de 30 DIP à droite en fondu, 420 ms au ressort
-                let arrivee = self.mouvements.borrow_mut().second_panneau(true, t_image, crate::reglages::animations_actives());
+                // Panneau qui vient d'être fermé : sa valeur redescend de 1 à 0 en 240 ms au lieu de monter
+                let arrivee = self.mouvements.borrow_mut().second_panneau(!vue.sortie_second, t_image, crate::reglages::animations_actives());
                 let (gauche, droite) = if vue.focus_droite { (o, app) } else { (app, o) };
-                rt.PushAxisAlignedClip(&rect(largeur_volet() + 1.0, HAUTEUR_TITRE + 1.0, moitie - 1.0, h), D2D1_ANTIALIAS_MODE_ALIASED);
-                self.dessiner_contenu(c, gauche, lp, h, vue, !vue.focus_droite, true);
-                rt.PopAxisAlignedClip();
+                // Fermeture : c'est le panneau qui part qui glisse vers son propre bord, pas toujours celui de droite
+                let anime_droite = mouvement::second_anime_a_droite(vue.sortie_second, vue.focus_droite);
+                let zone = rect(largeur_volet() + 1.0, HAUTEUR_TITRE + 1.0, moitie - 1.0, h);
+                let centre = ((zone.left + zone.right) / 2.0, (zone.top + zone.bottom) / 2.0);
+                let bornes = rect(zone.left - 40.0, zone.top, zone.right - zone.left + 80.0, zone.bottom - zone.top);
+                let d = mouvement::Decalage { dx: mouvement::SECOND_PANNEAU_DECALAGE * (1.0 - arrivee) * if anime_droite { 1.0 } else { -1.0 }, dy: 0.0, echelle: 1.0, opacite: arrivee.clamp(0.0, 1.0) };
+                let dessiner_gauche = || {
+                    rt.PushAxisAlignedClip(&zone, D2D1_ANTIALIAS_MODE_ALIASED);
+                    self.dessiner_contenu(c, gauche, lp, h, vue, !vue.focus_droite, true);
+                    rt.PopAxisAlignedClip();
+                };
+                if anime_droite {
+                    dessiner_gauche();
+                } else {
+                    self.avec_decalage(c, &d, centre, bornes, dessiner_gauche);
+                }
                 self.couleur(c, &LIGNE);
                 rt.FillRectangle(&rect(lp, HAUTEUR_TITRE + 1.0, 1.0, h - HAUTEUR_TITRE - 1.0), &c.pinceau);
                 rt.SetTransform(&Matrix3x2::translation(moitie, 0.0));
-                let d = mouvement::Decalage { dx: mouvement::SECOND_PANNEAU_DECALAGE * (1.0 - arrivee), dy: 0.0, echelle: 1.0, opacite: arrivee.clamp(0.0, 1.0) };
-                let zone = rect(largeur_volet() + 1.0, HAUTEUR_TITRE + 1.0, moitie - 1.0, h);
-                self.avec_decalage(c, &d, ((zone.left + zone.right) / 2.0, (zone.top + zone.bottom) / 2.0), rect(zone.left - 40.0, zone.top, zone.right - zone.left + 80.0, zone.bottom - zone.top), || {
+                let dessiner_droite = || {
                     rt.PushAxisAlignedClip(&zone, D2D1_ANTIALIAS_MODE_ALIASED);
                     self.dessiner_contenu(c, droite, lp, h, vue, vue.focus_droite, false);
                     rt.PopAxisAlignedClip();
-                });
+                };
+                if anime_droite {
+                    self.avec_decalage(c, &d, centre, bornes, dessiner_droite);
+                } else {
+                    dessiner_droite();
+                }
                 rt.SetTransform(&Matrix3x2::identity());
             }
         }
         if autre.is_none() {
             let mut m = self.mouvements.borrow_mut();
-            m.second_panneau(false, t_image, true);
+            m.second_panneau(false, t_image, crate::reglages::animations_actives());
         }
         // Lot 12C : la page des Réglages qu'on vient de quitter s'efface encore 160 ms (opacité 1 → 0, échelle 1 → .98)
         if let (Some(sortie), None) = (&vue.page_sortie, autre) {
@@ -3018,9 +3625,17 @@ impl Rendu {
         // Lot 12C : renommage par lot (`translateY(14) scale(.96)`, 420 ms), palette (descend de 10 DIP, 480 ms) et menu contextuel
         // (`scale(.94) translateY(-4)`, 260 ms) apparaissent en glissant ; leur sortie n'est pas animée (voir l'inventaire)
         let plein = rect(0.0, 0.0, largeur_totale, h);
-        let d_lot = self.decalage_apparition(mouvement::APPARU_LOT, vue.lot.is_some(), mouvement::APPARU_CARTE_MS, 14.0, 0.96);
+        let d_lot = self.decalage_apparition(mouvement::APPARU_LOT, vue.lot.is_some() || vue.carte_conv.is_some() || vue.visite.is_some(), mouvement::APPARU_CARTE_MS, 14.0, 0.96);
         if let Some(lot) = vue.lot {
             self.avec_decalage(c, &d_lot, (largeur_totale / 2.0, h / 2.0), plein, || self.dessiner_lot(c, lot, ll, h));
+        }
+        self.zones_carte.borrow_mut().clear();
+        if let Some(carte) = vue.carte_conv {
+            self.avec_decalage(c, &d_lot, (largeur_totale / 2.0, h / 2.0), plein, || self.dessiner_carte_conversion(c, carte, largeur_totale, h));
+        }
+        self.zones_visite.borrow_mut().clear();
+        if let Some(v) = vue.visite {
+            self.avec_decalage(c, &d_lot, (largeur_totale / 2.0, h / 2.0), plein, || self.dessiner_visite(c, v, largeur_totale, h));
         }
         // Lot 12D : le coup d'œil se déploie depuis la ligne choisie (l. 504, 460 ms au ressort) ; son contenu paraît ensuite en 180 ms
         // et il se replie sur la ligne en 240 ms (l. 497)
@@ -3030,7 +3645,7 @@ impl Rendu {
         let etat_galerie = self.mouvements.borrow_mut().morph_galerie.maj(vue.galerie.is_some(), source_galerie, cible_galerie, t_image, animer_cadres);
         if etat_galerie.visible {
             // Carte flottante sur un voile quasi opaque : à 0,45 la liste transparaissait derrière l'aperçu (audit P2-03)
-            self.couleur(c, &rgba(0, 0, 0, 0.88));
+            self.couleur(c, &VOILE_MODAL_GALERIE);
             rt.FillRectangle(&rect(0.0, HAUTEUR_TITRE + 1.0, largeur_totale, h - HAUTEUR_TITRE - 1.0), &c.pinceau);
             if let Some(cadre) = etat_galerie.cadre {
                 self.carte(c, rect(cadre[0], cadre[1], cadre[2], cadre[3]));
@@ -3050,8 +3665,13 @@ impl Rendu {
             *self.zones_palette.borrow_mut() = ZonesPalette::default();
         }
         if let Some(p) = vue.palette {
-            *self.derniere_palette.borrow_mut() = Some(p.clone());
-            self.couleur(c, &rgba(0, 0, 0, 0.45));
+            // La copie gardée pour la fermeture ne retient pas un constat en cours
+            let mut copie = p.clone();
+            if let crate::palette::Mode::Constat(d) = &mut copie.mode {
+                d.lacher();
+            }
+            *self.derniere_palette.borrow_mut() = Some(copie);
+            self.couleur(c, &VOILE_MODAL_PALETTE);
             rt.FillRectangle(&rect(0.0, HAUTEUR_TITRE + 1.0, largeur_totale, h - HAUTEUR_TITRE - 1.0), &c.pinceau);
             let zone = Self::rect_palette(p, largeur_totale, h);
             let decalage = mouvement::Decalage { opacite: 1.0, ..d_palette };
@@ -3083,7 +3703,7 @@ impl Rendu {
         let etat_conflit = self.mouvements.borrow_mut().morph_conflit.maj(vue.conflits.is_some(), source_conflit, cible_conflit, t_image, animer_cadres);
         if etat_conflit.visible {
             if let Some(cadre) = etat_conflit.cadre {
-                self.couleur(c, &rgba(0, 0, 0, 0.6 * etat_conflit.voile));
+                self.couleur(c, &D2D1_COLOR_F { a: VOILE_MODAL_CONFLIT.a * etat_conflit.voile, ..VOILE_MODAL_CONFLIT });
                 rt.FillRectangle(&rect(0.0, HAUTEUR_TITRE + 1.0, largeur_totale, h - HAUTEUR_TITRE - 1.0), &c.pinceau);
                 self.carte(c, rect(cadre[0], cadre[1], cadre[2], cadre[3]));
             } else if let Some(cf) = vue.conflits {
@@ -3160,7 +3780,7 @@ impl Rendu {
             let (px, py) = vue.pointeur?;
             return self.zones_conflit.borrow().iter().find(|(r, _)| reflet::contient(r, px, py)).and_then(|(r, _)| libre(*r, RAYON_PETIT));
         }
-        if vue.palette.is_some() || vue.lot.is_some() || vue.galerie.is_some() {
+        if vue.palette.is_some() || vue.lot.is_some() || vue.carte_conv.is_some() || vue.visite.is_some() || vue.galerie.is_some() {
             return None;
         }
         let ll = largeur_liste(l, vue.apercu_visible);
@@ -3412,9 +4032,9 @@ impl Rendu {
         }
         if survol {
             self.couleur(c, &BLANC_DOUX);
-            let aide = if sec.replie { "CLIC : TOUT CHOISIR · CHEVRON : DEPLIER" } else { "CLIC : TOUT CHOISIR · CHEVRON : REPLIER" };
+            let aide = if sec.replie { "CLIC : TOUT CHOISIR · CHEVRON : DÉPLIER" } else { "CLIC : TOUT CHOISIR · CHEVRON : REPLIER" };
             let wa = self.mesurer(aide, &self.f.petit) + 20.0;
-            self.couleur(c, &rgba(16, 16, 16, 0.95));
+            self.couleur(c, &D2D1_COLOR_F { a: 0.95, ..CARTE_MENU });
             rt.FillRectangle(&rect(x0 + largeur - wa - 8.0, y + 6.0, wa, hauteur_ligne() - 12.0), &c.pinceau);
             self.couleur(c, &BLANC_DOUX);
             self.texte(c, &self.f.petit_droite, aide, rect(x0, y, largeur - 18.0, hauteur_ligne()));
@@ -3431,11 +4051,13 @@ impl Rendu {
             // Ombre douce, puis la carte
             self.ombre_flottante(c, cadre, RAYON_MOYEN, 14.0);
             let arrondi = D2D1_ROUNDED_RECT { rect: cadre, radiusX: RAYON_MOYEN, radiusY: RAYON_MOYEN };
-            self.couleur(c, &rgba(16, 16, 16, 0.98));
+            self.couleur(c, &CARTE_MENU);
             rt.FillRoundedRectangle(&arrondi, &c.pinceau);
             self.trame_arrondie(c, &arrondi);
             self.couleur(c, &BLANC_TRES_FAIBLE);
             rt.DrawRoundedRectangle(&arrondi, &c.pinceau, 1.0, None);
+            // Un niveau plus haut que la zone visible défile : ses lignes sont rognées au cadre (QUI3-b)
+            rt.PushAxisAlignedClip(&cadre, D2D1_ANTIALIAS_MODE_ALIASED);
             // Ligne du parent qui a ouvert ce sous-menu : reste allumée
             let ouvert = m.niveaux.get(i + 1).map(|s| s.origine);
             for (k, l) in n.lignes.iter().enumerate() {
@@ -3459,12 +4081,12 @@ impl Rendu {
                             self.couleur(c, &SURVOL_FORT);
                             rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: RAYON_PETIT, radiusY: RAYON_PETIT }, &c.pinceau);
                         }
-                        let couleur = if !possible { &BLANC_TRES_FAIBLE } else if survolee { &BLANC } else { &BLANC_DOUX };
+                        let couleur = if !possible { &DESACTIVE } else if survolee { &BLANC } else { &BLANC_DOUX };
                         self.couleur(c, couleur);
                         self.points(c, (r.left + r.right) / 2.0, r.top + 16.0, 2.5, 0.95, o.motif());
-                        // Libellé court sous l'icône (« COPIER · CTRL+C » → « COPIER »)
-                        let nom = o.bulle().split(" · ").next().unwrap_or("");
-                        self.couleur(c, if !possible { &BLANC_TRES_FAIBLE } else if survolee { &BLANC } else { &BLANC_DOUX });
+                        // Libellé court sous l'icône
+                        let nom = o.nom();
+                        self.couleur(c, if !possible { &DESACTIVE } else if survolee { &BLANC } else { &BLANC_DOUX });
                         self.texte(c, &f.petit_centre, nom, rect(r.left - 4.0, r.top + 30.0, r.right - r.left + 8.0, 18.0));
                     }
                     continue;
@@ -3479,7 +4101,9 @@ impl Rendu {
                     rt.FillEllipse(&ellipse(z.left + 13.0, (z.top + z.bottom) / 2.0, 3.0), &c.pinceau);
                 }
                 let plus = matches!(l.genre, menu::Genre::PlusOptions);
-                self.couleur(c, if !l.actif { &BLANC_TRES_FAIBLE } else if plus { &BLANC_DOUX } else { &BLANC });
+                // « FFMPEG REQUIS » est grisé comme les formats qu'il débloque, mais s'active
+                let grise = !l.actif || matches!(l.genre, menu::Genre::Autre(menu::Autre::FfmpegRequis));
+                self.couleur(c, if grise { &DESACTIVE } else if plus { &BLANC_DOUX } else { &BLANC });
                 self.texte(c, &f.petit, &l.libelle, rect(z.left + 28.0, z.top + 6.0, z.right - z.left - 40.0, z.bottom - z.top - 6.0));
                 if !l.raccourci.is_empty() {
                     // Le libellé garde sa place : le raccourci n'est dessiné que s'il tient à droite de lui
@@ -3491,6 +4115,12 @@ impl Rendu {
                     self.couleur(c, if allume { &ACCENT } else { &BLANC_DOUX });
                     self.points(c, z.right - 14.0, (z.top + z.bottom) / 2.0, 2.6, 1.0, &[(-1, -1), (0, 0), (-1, 1)]);
                 }
+            }
+            rt.PopAxisAlignedClip();
+            // Poignée de défilement, seulement si le niveau est plus haut que ce qu'il montre
+            if let Some((haut, bas)) = n.poignee() {
+                self.couleur(c, &BLANC_FAIBLE);
+                rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(cadre.right - 5.0, haut, 2.0, bas - haut), radiusX: 1.0, radiusY: 1.0 }, &c.pinceau);
             }
         }
     }
@@ -3533,6 +4163,11 @@ impl Rendu {
             let possible = app.outil_possible(o);
             let allume = app.outil_allume(o) || (o == Outil::Double && double);
             let survole = possible && (app.survol == Cible::Outil(o) || app.menu_barre == Some(o));
+            if app.barre_focus == Some(o) {
+                let (fond, rayon) = o.forme(r);
+                self.couleur(c, &ACCENT);
+                rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: fond, radiusX: rayon, radiusY: rayon }, &c.pinceau, 1.5, None);
+            }
             // Fondu du fond de survol (160 ms) ; un menu de la barre ouvert garde l'outil allumé
             let fondu = if !possible { 0.0 } else if app.menu_barre == Some(o) { 1.0 } else { self.survol_k(Cible::Outil(o)) };
             if o == Outil::Nouveau {
@@ -3567,7 +4202,7 @@ impl Rendu {
                 rt.FillRoundedRectangle(&arrondi, &c.pinceau);
             }
             let couleur = if !possible {
-                &BLANC_TRES_FAIBLE
+                &DESACTIVE
             } else if allume {
                 &ACCENT
             } else if survole {
@@ -3587,7 +4222,7 @@ impl Rendu {
             }
             if menu {
                 if p.texte {
-                    self.couleur(c, if !possible { &BLANC_TRES_FAIBLE } else if survole { &BLANC } else { &BLANC_DOUX });
+                    self.couleur(c, if !possible { &DESACTIVE } else if survole { &BLANC } else { &BLANC_DOUX });
                     self.texte(c, &self.f.petit, o.libelle(), rect(r.left + 29.0, r.top, r.right - r.left - 29.0 - 14.0, r.bottom - r.top));
                 }
                 self.couleur(c, if survole { &BLANC } else { &BLANC_DOUX });
@@ -3629,16 +4264,22 @@ impl Rendu {
         c.rt.DrawRoundedRectangle(&forme, &c.pinceau, 1.0, None);
     }
 
-    /// Bulle sous le bouton survolé de la barre : nom et raccourci
+    /// Bulle sous le bouton de la barre qui a le focus clavier, sinon sous le bouton survolé : nom et raccourci
     unsafe fn dessiner_bulle(&self, c: &Cible2D, app: &App, l: f32) {
-        let Cible::Outil(o) = app.survol else { return };
+        let o = match (app.barre_focus, app.survol) {
+            (Some(o), _) | (None, Cible::Outil(o)) => o,
+            _ => return,
+        };
         if app.menu_barre.is_some() {
             return;
         }
         let Some(p) = app.zones.barre.iter().find(|p| p.outil == o) else { return };
         // Lot 12C (`[data-tip]`) : l'infobulle paraît après 500 ms de survol, 240 ms au ressort depuis 5 DIP plus haut
-        let Some((opacite, dy)) = self.mouvements.borrow().survols.bulle(self.t_image.get()) else { return };
+        // Au clavier, la bulle est là tout de suite : le focus est un choix, pas un passage
+        let delai = if app.barre_focus.is_some() { Some((1.0, 0.0)) } else { self.mouvements.borrow().survols.bulle(self.t_image.get()) };
+        let Some((opacite, dy)) = delai else { return };
         let texte = o.bulle();
+        let texte = texte.as_str();
         let w = self.largeur_aide(&segmenter_aide(texte)) + 24.0;
         let x = ((p.zone.left + p.zone.right) / 2.0 - w / 2.0).clamp(largeur_volet() + 8.0, (l - w - 8.0).max(largeur_volet() + 8.0));
         let r = rect(x, p.zone.bottom + 6.0, w, 26.0);
@@ -3707,7 +4348,7 @@ impl Rendu {
                 rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: RAYON_PETIT, radiusY: RAYON_PETIT }, &c.pinceau);
             }
             self.reflet_sous_contenu(c, vue, quoi);
-            self.couleur(c, if !possible { &BLANC_TRES_FAIBLE } else if app.survol == quoi { &BLANC } else { &BLANC_DOUX });
+            self.couleur(c, if !possible { &DESACTIVE } else if app.survol == quoi { &BLANC } else { &BLANC_DOUX });
             let motif: &[(i32, i32)] = match quoi {
                 Cible::Precedent => &[(1, -2), (0, -1), (-1, 0), (0, 1), (1, 2)],
                 Cible::Suivant => &[(-1, -2), (0, -1), (1, 0), (0, 1), (-1, 2)],
@@ -3726,11 +4367,11 @@ impl Rendu {
             rt.FillRoundedRectangle(&arrondi, &c.pinceau);
             self.couleur(c, &ACCENT);
             rt.DrawRoundedRectangle(&arrondi, &c.pinceau, 1.2, None);
-            let aide = "TAB : COMPLETER · ENTREE : ALLER · ECHAP";
+            let aide = "TAB : COMPLÉTER · ENTRÉE : ALLER · ÉCHAP";
             let wa = self.largeur_aide(&segmenter_aide(aide)) + 16.0;
             let place_aide = r.right - r.left > wa + 260.0;
             if place_aide {
-                self.aide(c, aide, rect(r.left, r.top, r.right - r.left - 12.0, r.bottom - r.top), Pose::Droite, &BLANC_TRES_FAIBLE);
+                self.aide(c, aide, rect(r.left, r.top, r.right - r.left - 12.0, r.bottom - r.top), Pose::Droite, &BLANC_FAIBLE);
             }
             self.champ(c, ed, rect(r.left + 10.0, r.top, r.right - r.left - 20.0 - if place_aide { wa } else { 0.0 }, r.bottom - r.top));
         } else if app.survol == Cible::Chemin {
@@ -3835,7 +4476,7 @@ impl Rendu {
         }
 
         // ── Terminal : bouton « >_ » à droite du chemin ──
-        if app.emplacement != Emplacement::Reglages {
+        if app.emplacement != Emplacement::Reglages && crate::profil::terminal_permis(crate::profil::actuel()) {
             let r = decaler(zone_terminal(l), decalage_chrome(app, vue, Cible::Terminal));
             let possible = app.dossier_ici().is_some();
             let ouvert = vue.terminal.is_some();
@@ -3892,11 +4533,13 @@ impl Rendu {
 
         self.dessiner_barre(c, app, vue, vue.double);
 
+        let debut_vue = std::time::Instant::now();
         match app.affichage {
             Affichage::Liste => self.dessiner_liste(c, app, l, !vue.double || focus, vue.focus_clavier, vue),
             Affichage::Grille => self.dessiner_grille(c, app, l, vue.focus_clavier && focus),
             Affichage::Colonnes => self.dessiner_miller(c, app, l),
         }
+        self.duree_vue.set(self.duree_vue.get() + debut_vue.elapsed().as_secs_f64() * 1000.0);
         if !app.zones.jours.is_empty() {
             self.dessiner_chronologie(c, app, l, h);
         }
@@ -3957,24 +4600,24 @@ impl Rendu {
         } else if app.vide() && app.chargement && globale {
             Some(("RECHERCHE DANS L'INDEX…", &BLANC_DOUX))
         } else if app.vide() && globale {
-            Some(("AUCUN RESULTAT · FILTRES : EXT:PDF  TAILLE>10MO  MODIF:7  DOSSIER:  DANS:C:\\  CONTENU:TEXTE", &BLANC_DOUX))
+            Some(("AUCUN RÉSULTAT · TAPEZ D'AUTRES MOTS PUIS F3", &BLANC_DOUX))
         } else if app.vide() && app.chargement {
             Some((if recherche { "RECHERCHE DANS LES SOUS-DOSSIERS…" } else { "LECTURE…" }, &BLANC_DOUX))
-        } else if app.vide() && app.filtre.is_empty() && matches!(app.emplacement, Emplacement::Serveur(_)) {
-            Some(("AUCUN DOSSIER PARTAGE VISIBLE SUR CE SERVEUR", &BLANC_DOUX))
-        } else if app.vide() && app.filtre.is_empty() && recherche {
-            Some(("AUCUN RESULTAT", &BLANC_DOUX))
         } else {
             None
         };
         if let Some((m, col)) = message {
             self.aide(c, m, rect(largeur_volet(), liste_y() + 40.0, l - largeur_volet(), 40.0), Pose::Centre, col);
+            // Recherche globale sans résultat : l'astuce des filtres tient sur sa propre ligne (une seule ligne était coupée par « … »)
+            if globale && app.erreur.is_none() && !app.chargement && app.vide() {
+                self.aide(c, ASTUCE_FILTRES, rect(largeur_volet(), liste_y() + 76.0, l - largeur_volet(), 24.0), Pose::Centre, &BLANC_FAIBLE);
+            }
         } else if app.vide() {
             // État vide de la maquette (`.empty`) : dossier vide, ou filtre sans résultat. Les yeux ouverts au-dessus d'une phrase,
             // centrés dans la liste (liste, grille et colonnes : la zone est celle de la liste dans les trois vues)
             // Colonnes : le dossier ouvert est la colonne du milieu, c'est elle qui est vide (pas la largeur entière de la liste)
             let (gauche, largeur) = if app.affichage == Affichage::Colonnes { colonnes_miller(l)[1] } else { (largeur_volet(), l - largeur_volet()) };
-            self.dessiner_etat_vide(c, &pixel::texte_vide(&app.filtre), vue.pixel.periode, rect(gauche, liste_y(), largeur, app.hauteur_liste));
+            self.dessiner_etat_vide(c, pixel::etat_vide(&app.emplacement, &app.filtre), vue.pixel.periode, rect(gauche, liste_y(), largeur, app.hauteur_liste));
         }
 
         // Barre de défilement fine
@@ -4009,16 +4652,26 @@ impl Rendu {
                 rt.FillEllipse(&ellipse(zone_gauche.left + 3.0, ys + statut_h() / 2.0, 2.5), &c.pinceau);
                 self.aide(c, texte, rect(zone_gauche.left + 12.0, ys, zone_gauche.right - zone_gauche.left - 12.0, statut_h()), Pose::Gauche, if *erreur { &ERREUR } else { &BLANC });
             }
+            None if crate::secours::actif() => {
+                self.aide(c, crate::secours::TEXTE, zone_gauche, Pose::Gauche, &ERREUR);
+            }
             None if !app.filtre.is_empty() => {
-                let texte = format!("{} TROUVES · ENTREE OUVRE · CTRL+F : SOUS-DOSSIERS · ECHAP : EFFACER", systeme::nombre(app.entrees.len()));
+                let texte = format!("{} TROUVÉS · ENTRÉE OUVRE · CTRL+F : SOUS-DOSSIERS · ÉCHAP : EFFACER", systeme::nombre(app.entrees.len()));
                 self.aide(c, &texte, zone_gauche, Pose::Gauche, &BLANC_DOUX);
             }
             None if globale => {
-                let texte = format!("{} RESULTATS EN {} MS · {}", systeme::nombre(app.entrees.len()), systeme::nombre(app.duree_ms as usize), crate::index::etat());
+                let contenu = matches!(&app.emplacement, Emplacement::Globale { motif } if crate::index::analyser(motif).contenu.is_some());
+                let texte = format!(
+                    "{} RÉSULTATS EN {} MS{} · {}",
+                    systeme::nombre(app.entrees.len()),
+                    systeme::nombre(app.duree_ms as usize),
+                    crate::index::annonces_recherche(app.entrees.len(), contenu),
+                    crate::index::etat()
+                );
                 self.aide(c, &texte, zone_gauche, Pose::Gauche, &BLANC_DOUX);
             }
             None if matches!(app.emplacement, Emplacement::Sftp { .. }) => {
-                let texte = format!("SFTP · {} ÉLÉMENTS · LECTURE SEULE · ENTRÉE OUVRE UNE COPIE · CLIC DROIT : TELECHARGER", systeme::nombre(app.entrees.len()));
+                let texte = format!("SFTP · {} ÉLÉMENTS · LECTURE SEULE · ENTRÉE OUVRE UNE COPIE · CLIC DROIT : TÉLÉCHARGER", systeme::nombre(app.entrees.len()));
                 self.aide(c, &texte, zone_gauche, Pose::Gauche, &BLANC_DOUX);
             }
             None if matches!(app.emplacement, Emplacement::Archive { .. }) => {
@@ -4035,17 +4688,25 @@ impl Rendu {
                 };
                 self.aide(c, &texte, zone_gauche, Pose::Gauche, &BLANC_DOUX);
             }
+            None if matches!(app.emplacement, Emplacement::Orphelins(_)) => {
+                let texte = if app.chargement {
+                    "RECHERCHE DES ORPHELINS…".to_string()
+                } else {
+                    crate::orphelins::resume(&app.tout, app.orphelins.tronque())
+                };
+                self.aide(c, &texte, zone_gauche, Pose::Gauche, &BLANC_DOUX);
+            }
             None if app.calcul_tailles > 0 => {
                 let texte = format!("CALCUL DES TAILLES · {} DOSSIERS RESTANTS", systeme::nombre(app.calcul_tailles));
                 self.aide(c, &texte, zone_gauche, Pose::Gauche, &BLANC_DOUX);
             }
             None if app.marques.len() > 1 => {
-                let texte = format!("{} SELECTIONNES · {}", systeme::nombre(app.marques.len()), systeme::taille(app.taille_choisie()));
+                let texte = format!("{} SÉLECTIONNÉS · {}", systeme::nombre(app.marques.len()), systeme::taille(app.taille_choisie()));
                 self.aide(c, &texte, zone_gauche, Pose::Gauche, &BLANC);
             }
             None if recherche => {
                 let texte = format!(
-                    "{} RESULTATS EN {} MS{}",
+                    "{} RÉSULTATS EN {} MS{}",
                     systeme::nombre(app.entrees.len()),
                     systeme::nombre(app.duree_ms as usize),
                     if app.entrees.len() >= 20_000 { " · LIMITE ATTEINTE" } else { "" }
@@ -4061,7 +4722,7 @@ impl Rendu {
                     systeme::nombre(dossiers),
                     if dossiers > 1 { "DOSSIERS" } else { "DOSSIER" },
                     format!("{:.1}", app.duree_ms).replace('.', ","),
-                    if app.caches { " · FICHIERS CACHES VISIBLES" } else { "" },
+                    if app.caches { " · FICHIERS CACHÉS VISIBLES" } else { "" },
                     if app.non_fiable { " · DOSSIER NON FIABLE" } else { "" }
                 );
                 self.aide(c, &resume, zone_gauche, Pose::Gauche, &BLANC_DOUX);
@@ -4137,10 +4798,10 @@ impl Rendu {
                 (Colonne::Taille, Emplacement::CePC) => "LIBRE",
                 (Colonne::Taille, _) => "TAILLE",
                 (Colonne::Dimensions, _) => "DIMENSIONS",
-                (Colonne::Duree, _) => "DUREE",
+                (Colonne::Duree, _) => "DURÉE",
                 (Colonne::Auteur, _) => "AUTEUR",
                 (Colonne::Origine, _) => "ORIGINE",
-                (Colonne::Signature, _) => "SIGNE PAR",
+                (Colonne::Signature, _) => "SIGNÉ PAR",
             };
             let droite = col == Colonne::Taille;
             let zone = if col == Colonne::Nom { rect(x + 28.0, entete_y(), w - 36.0, entete_h()) } else { rect(x, entete_y(), w - 8.0, entete_h()) };
@@ -4282,7 +4943,7 @@ impl Rendu {
             let coupe = !app.coupes.is_empty() && app.chemin_de(e).is_some_and(|p| app.coupes.contains(&p));
             let attenue = (e.cache || coupe) && !choisie;
             let principal = if attenue { &BLANC_FAIBLE } else { &BLANC };
-            let secondaire = if choisie { &BLANC } else if attenue { &BLANC_TRES_FAIBLE } else { &BLANC_DOUX };
+            let secondaire = if choisie { &BLANC } else if attenue { &DESACTIVE } else { &BLANC_DOUX };
 
             // Icône à points du type de fichier
             let (cx, cy) = (cols[0].1 + 10.0, y + hauteur_ligne() / 2.0);
@@ -4303,7 +4964,7 @@ impl Rendu {
             let part_icone = 1.0 - opacite_case;
             if part_icone > 0.003 {
                 if let Some(m) = Self::glyphe_de(app, e) {
-                    self.motif_points(c, m, cx, cy, 2.8, choisie, opacite * part_icone);
+                    self.motif_points(c, m, cx, cy, 2.8, choisie, opacite, part_icone);
                 } else if let Some(p) = icones::pastille_de(e) {
                     // `.thumb` 22 px, rayon 5 ; légèrement décalée pour que la balise de couleur garde sa place à gauche
                     self.pastille(c, p, cx + 1.0, cy, 22.0, 5.0, if attenue { 0.4 } else { 1.0 } * part_icone);
@@ -4431,7 +5092,7 @@ impl Rendu {
                         xg += largeur_nouveau + 6.0;
                     }
                     // Groupe ouvert : le dossier de chaque élément, en pâle, après le nom
-                    if let (Some(p), Emplacement::Groupe(_) | Emplacement::Recents | Emplacement::Corbeille | Emplacement::Doublons(_)) = (&e.parent, &app.emplacement) {
+                    if let (Some(p), Emplacement::Groupe(_) | Emplacement::Recents | Emplacement::Corbeille | Emplacement::Doublons(_) | Emplacement::Orphelins(_)) = (&e.parent, &app.emplacement) {
                         let w = xg - zone_nom.left - 2.0;
                         if w < zone_nom.right - zone_nom.left - 40.0 {
                             self.couleur(c, if choisie { &BLANC } else { &BLANC_DOUX });
@@ -4453,7 +5114,11 @@ impl Rendu {
 
             self.couleur(c, secondaire);
             match &e.genre {
-                Genre::Disque { libre, total, racine } => {
+                Genre::Disque { indispo: true, .. } => {
+                    // Lecteur réseau déconnecté, lecteur vide : un mot, pas des points ni « 0 o libre »
+                    self.texte(c, &f.petit, "Indisponible", rect(cols[2].1, y, cols[2].2 - 8.0, hauteur_ligne()));
+                }
+                Genre::Disque { libre, total, racine, .. } => {
                     // Remplissage du disque en 12 points, rouges si presque plein
                     let rempli = if *total > 0 { 1.0 - *libre as f64 / *total as f64 } else { 0.0 };
                     let n = (rempli * 12.0).round() as i32;
@@ -4469,7 +5134,7 @@ impl Rendu {
                     if presque_plein && !choisie {
                         self.couleur(c, &ERREUR);
                     }
-                    let etiquette = crate::dossier::etiquette_disque(presque_plein, racine.starts_with("\\\\"), *libre, &|t| self.mesurer(t, &f.petit) <= cols[2].2 - 8.0);
+                    let etiquette = crate::dossier::etiquette_disque(presque_plein, racine.starts_with("\\\\") && !racine.starts_with("\\\\?\\"), *libre, &|t| self.mesurer(t, &f.petit) <= cols[2].2 - 8.0);
                     self.texte(c, &f.petit, &etiquette, rect(cols[2].1, y, cols[2].2 - 8.0, hauteur_ligne()));
                     self.couleur(c, secondaire);
                     self.texte(c, &f.liste_droite, &systeme::taille(*libre), rect(cols[3].1, y, cols[3].2 - 8.0, hauteur_ligne()));
@@ -4555,7 +5220,7 @@ impl Rendu {
         }
         let (cx, cy) = (cols[0].1 + 10.0, y + h / 2.0);
         if let Some(m) = Self::glyphe_de(app, e) {
-            self.motif_points(c, m, cx, cy, 2.8, choisie, 1.0);
+            self.motif_points(c, m, cx, cy, 2.8, choisie, 1.0, 1.0);
         } else if let Some(p) = icones::pastille_de(e) {
             self.pastille(c, p, cx + 1.0, cy, 22.0, 5.0, 1.0);
         } else {
@@ -4710,7 +5375,7 @@ impl Rendu {
                 // « + Ajouter un stockage » : centré, atténué
                 self.couleur(c, if survol { &BLANC } else { &BLANC_DOUX });
                 let texte = match quoi {
-                    Cible::OuvrirEspace => "ESPACE DISQUE : OÙ EST PASSÉE LA PLACE".to_string(),
+                    Cible::OuvrirEspace => "SANTÉ DU PC : OÙ EST PASSÉE LA PLACE".to_string(),
                     Cible::OuvrirNettoyage => crate::espace::instantane::resume()
                         .map(|(i, p)| crate::espace::instantane::libelle_carte(&i, p.as_ref(), crate::systeme::taille))
                         .unwrap_or_default(),
@@ -4808,7 +5473,7 @@ impl Rendu {
             let (bx, by) = bloc_carte(l, y0, k);
             let familles = carte.iter().find(|d| d.0.eq_ignore_ascii_case(racine)).map(|d| d.1);
             self.couleur(c, &BLANC_DOUX);
-            let titre = if familles.is_some() { format!("{racine} · CARTE") } else { format!("{racine} · NON INDEXE") };
+            let titre = if familles.is_some() { format!("{racine} · CARTE") } else { format!("{racine} · NON INDEXÉ") };
             self.texte(c, &f.petit, &titre, rect(bx, by, BLOC_L - 20.0, 18.0));
             // Parts : familles, reste occupé non indexé (système, dossiers exclus), libre
             let occupe = total.saturating_sub(libre);
@@ -4859,7 +5524,7 @@ impl Rendu {
                     continue;
                 }
                 let nom = match fam {
-                    6 => "SYSTEME, NON INDEXE",
+                    6 => "SYSTÈME, NON INDEXÉ",
                     7 => "LIBRE",
                     _ => crate::index::FAMILLES_CARTE[fam],
                 };
@@ -4946,7 +5611,7 @@ impl Rendu {
                     // Icône de 40 DIP, indépendante du zoom de la vignette
                     let pas = 6.6;
                     match Self::glyphe_de(app, e) {
-                        Some(m) => self.motif_points(c, m, x + cote / 2.0, y + cote / 2.0, pas, choisie, if e.cache { 0.4 } else { 1.0 }),
+                        Some(m) => self.motif_points(c, m, x + cote / 2.0, y + cote / 2.0, pas, choisie, if e.cache { 0.4 } else { 1.0 }, 1.0),
                         None => match icones::pastille_de(e) {
                             // 40 DIP, rayon 10 (brief du lot 11 ; la maquette dit 9)
                             Some(p) => self.pastille(c, p, x + cote / 2.0, y + cote / 2.0, 40.0, 10.0, if e.cache { 0.4 } else { 1.0 }),
@@ -4992,7 +5657,7 @@ impl Rendu {
             }
             let (cx, cy) = (x + r[2] / 2.0, y + r[2] / 2.0);
             match Self::glyphe_de(app, e) {
-                Some(m) => self.motif_points(c, m, cx, cy, 6.6, ligne.choisie, 1.0),
+                Some(m) => self.motif_points(c, m, cx, cy, 6.6, ligne.choisie, 1.0, 1.0),
                 None => match icones::pastille_de(e) {
                     Some(p) => self.pastille(c, p, cx, cy, 40.0, 10.0, 1.0),
                     None => self.icone_grande(c, icones::pour(e), cx, cy, 6.6, ligne.choisie, 1.0),
@@ -5025,6 +5690,10 @@ impl Rendu {
                 self.couleur(c, &ACCENT_SELECTION);
                 rt.FillRoundedRectangle(&arrondi, &c.pinceau);
                 self.couleur(c, &ACCENT);
+                // Contraste élevé : la ligne est sur COLOR_HIGHLIGHT, le point prend la couleur de son texte
+                if crate::reglages::CONTRASTE_WINDOWS.load(std::sync::atomic::Ordering::Relaxed) {
+                    c.pinceau.SetColor(&crate::theme::texte_ligne_choisie(&BLANC));
+                }
                 rt.FillEllipse(&ellipse(x + 5.0, y + hauteur_ligne() / 2.0, 2.2), &c.pinceau);
             } else if focus {
                 self.couleur(c, &SURVOL_FORT);
@@ -5041,6 +5710,9 @@ impl Rendu {
             }
             let fleche = if e.est_conteneur() { 16.0 } else { 0.0 };
             self.couleur(c, if marque { &BLANC } else if e.cache { &BLANC_FAIBLE } else if focus { &BLANC } else { &BLANC_DOUX });
+            if marque {
+                c.pinceau.SetColor(&crate::theme::texte_ligne_choisie(&BLANC));
+            }
             self.texte_w(c, &self.f.liste, nom_vu(e), rect(x + 34.0, y, w - 40.0 - fleche, hauteur_ligne()));
             self.souligner(c, &self.f.liste, nom_vu(e), surlignage, rect(x + 34.0, y, w - 40.0 - fleche, hauteur_ligne()));
             if let Some(n) = etiquette(e) {
@@ -5051,9 +5723,20 @@ impl Rendu {
             }
             if fleche > 0.0 {
                 self.couleur(c, if marque { &BLANC } else { &BLANC_TRES_FAIBLE });
+                if marque {
+                    c.pinceau.SetColor(&crate::theme::texte_ligne_choisie(&BLANC));
+                }
                 self.points(c, x + w - 10.0, cy, 2.6, 1.0, &[(-1, -1), (0, 0), (-1, 1)]);
             }
             self.flip_retirer(c, garde);
+        }
+    }
+
+    /// Dessine le message d'état d'une colonne Miller latérale, s'il y en a un (voir `message_colonne_miller`)
+    unsafe fn message_miller(&self, c: &Cible2D, etat: &crate::app::EtatColonne, vide: bool, afficher_vide: bool, (x, w): (f32, f32)) {
+        if let Some((texte, erreur)) = message_colonne_miller(etat, vide, afficher_vide) {
+            self.couleur(c, if erreur { &ERREUR } else { &BLANC_FAIBLE });
+            self.texte(c, &self.f.petit, &texte, rect(x + 10.0, liste_y() + 6.0, w - 20.0, 24.0));
         }
     }
 
@@ -5090,6 +5773,7 @@ impl Rendu {
         let i_courant = app.miller_parent.iter().position(|e| Some(e.nom.to_lowercase()) == courant);
         let max0 = (app.miller_parent.len() as f32 * hauteur_ligne() - app.hauteur_liste).max(0.0);
         let dec0 = i_courant.map_or(0.0, |i| ((i as f32 + 0.5) * hauteur_ligne() - app.hauteur_liste / 2.0).clamp(0.0, max0));
+        self.message_miller(c, &app.miller_parent_etat, app.miller_parent.is_empty(), false, cols[0]);
         self.colonne_miller(c, &app.miller_parent, cols[0], dec0, app.hauteur_liste, |i| (false, Some(i) == i_courant), None, |_| None, |_| None, &[], "");
 
         // Dossier ouvert : sélection et défilement de l'onglet
@@ -5113,6 +5797,9 @@ impl Rendu {
             }
             self.icone(c, icones::pour(&ligne.entree), x + 16.0, y + r[3] / 2.0, ligne.choisie, 1.0);
             self.couleur(c, if ligne.choisie { &BLANC } else { &BLANC_DOUX });
+            if ligne.choisie {
+                c.pinceau.SetColor(&crate::theme::texte_ligne_choisie(&BLANC));
+            }
             self.texte_w(c, &f.liste, nom_vu(&ligne.entree), rect(x + 34.0, y, r[2] - 40.0, r[3]));
             self.flip_retirer(c, garde);
         }
@@ -5121,10 +5808,7 @@ impl Rendu {
         let (x, w) = cols[2];
         match choisi {
             Some(e) if e.est_conteneur() => {
-                if app.miller_enfant.is_empty() {
-                    self.couleur(c, &BLANC_FAIBLE);
-                    self.texte(c, &f.petit, "VIDE", rect(x + 10.0, liste_y() + 6.0, w - 20.0, 24.0));
-                }
+                self.message_miller(c, &app.miller_enfant_etat, app.miller_enfant.is_empty(), true, cols[2]);
                 self.colonne_miller(c, &app.miller_enfant, cols[2], 0.0, app.hauteur_liste, |_| (false, false), None, |_| None, |_| None, &[], "");
             }
             Some(e) => {
@@ -5207,9 +5891,22 @@ impl Rendu {
         // (`scaleY(.14)`), les yeux contents de la palette les ramènent à 5 DIP
         let forme = pixel::forme_affichee(v.etat, v.phase, v.yeux.aplatie).contente(v.yeux.contents).decalee(v.yeux.dx, v.yeux.dy);
         // Fondu de couleur de 200 ms entre l'ancienne teinte et la nouvelle (`transition: background-color .2s`)
-        let (avant, apres, k) = (couleur_teinte(v.yeux.teinte_avant), couleur_teinte(v.yeux.teinte), v.yeux.fondu);
+        // Contraste élevé : chaque teinte passe par le thème avant le mélange (une teinte intermédiaire n'est plus reconnue ensuite)
+        let contraste_eleve = crate::theme::contraste_windows_actif();
+        let themee = |t: pixel::Teinte| if contraste_eleve { crate::theme::contraste(&couleur_teinte(t)) } else { couleur_teinte(t) };
+        let apres = themee(v.yeux.teinte);
+        let mut avant = D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
+        for (teinte, poids) in pixel::Teinte::TOUTES.iter().zip(v.yeux.depart) {
+            let ct = themee(*teinte);
+            avant = D2D1_COLOR_F { r: avant.r + ct.r * poids, g: avant.g + ct.g * poids, b: avant.b + ct.b * poids, a: avant.a + ct.a * poids };
+        }
+        let k = v.yeux.fondu;
         let couleur = D2D1_COLOR_F { r: avant.r + (apres.r - avant.r) * k, g: avant.g + (apres.g - avant.g) * k, b: avant.b + (apres.b - avant.b) * k, a: avant.a + (apres.a - avant.a) * k };
-        self.couleur(c, &couleur);
+        if contraste_eleve {
+            c.pinceau.SetColor(&couleur);
+        } else {
+            self.couleur(c, &couleur);
+        }
         for e in &forme.elements {
             match *e {
                 pixel::Element::Barre { cx: bx, cy: by, l: bl, h: bh, rayon } => {
@@ -5226,11 +5923,11 @@ impl Rendu {
     /// État vide de la liste (`.empty` de la maquette) : les yeux ouverts (`eyeSvg('open')`, 26 × 14, deux barres de 5 × 12 à rayon 1,5
     /// en x = 4 et 17) puis, 14 DIP plus bas, la phrase en Segoe 14 couleur `--i2`. Le bloc est centré dans `zone`. La couleur suit la
     /// période de Pixel (`--px`) ; la nuit écrase les yeux à 14 % comme ceux de la barre d'état.
-    unsafe fn dessiner_etat_vide(&self, c: &Cible2D, phrase: &str, periode: Periode, zone: D2D_RECT_F) {
+    unsafe fn dessiner_etat_vide(&self, c: &Cible2D, (phrase, suite): (String, Vec<String>), periode: Periode, zone: D2D_RECT_F) {
         const YEUX_H: f32 = 14.0;
         const ECART: f32 = 14.0;
         const TEXTE_H: f32 = 20.0;
-        let bloc = YEUX_H + ECART + TEXTE_H;
+        let bloc = YEUX_H + ECART + TEXTE_H * (1 + suite.len()) as f32;
         let cx = (zone.left + zone.right) / 2.0;
         let haut = ((zone.top + zone.bottom) / 2.0 - bloc / 2.0).max(zone.top);
         let (teinte, echelle) = pixel::yeux_vides(periode);
@@ -5242,7 +5939,12 @@ impl Rendu {
             c.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: rayon, radiusY: rayon }, &c.pinceau);
         }
         self.couleur(c, &BLANC_DOUX);
-        self.texte(c, &self.f.vide, phrase, rect(zone.left + 24.0, haut + YEUX_H + ECART, (zone.right - zone.left - 48.0).max(0.0), TEXTE_H));
+        let large = (zone.right - zone.left - 48.0).max(0.0);
+        let y = haut + YEUX_H + ECART;
+        self.texte(c, &self.f.vide, &phrase, rect(zone.left + 24.0, y, large, TEXTE_H));
+        for (k, ligne) in suite.iter().enumerate() {
+            self.aide(c, ligne, rect(zone.left + 24.0, y + TEXTE_H * (k + 1) as f32, large, TEXTE_H), Pose::Centre, &BLANC_FAIBLE);
+        }
     }
 
     /// Un trait de bouts ronds (signes des pastilles : coche, croix, flèche)
@@ -5322,8 +6024,11 @@ impl Rendu {
             self.couleur(c, &CHAMP_FOND);
             rt.FillRoundedRectangle(&corps, &c.pinceau);
             // Trait : discret ; en échec, la couleur d'erreur (avec le mot ERREUR et la croix : jamais seule)
-            let trait_ = if p.genre == GenrePastille::Erreur { D2D1_COLOR_F { a: 0.55, ..ERREUR } } else if attente { LIGNE } else { BLANC_TRES_FAIBLE };
-            self.couleur(c, &trait_);
+            if p.genre == GenrePastille::Erreur {
+                self.couleur_anime(c, &ERREUR, 0.55);
+            } else {
+                self.couleur(c, if attente { &LIGNE } else { &BLANC_TRES_FAIBLE });
+            }
             rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(z.x + 0.5, z.y + 0.5, z.l - 1.0, z.h - 1.0), radiusX: pastilles::RAYON, radiusY: pastilles::RAYON }, &c.pinceau, 1.0, None);
             // Liseré clair en haut (maquette : inset 0 1px 0)
             self.couleur(c, &SURVOL_FORT);
@@ -5354,7 +6059,7 @@ impl Rendu {
                                 (_, true) => 0.5,
                                 (None, false) => 1.0,
                             };
-                            self.couleur(c, &D2D1_COLOR_F { a: alpha, ..ACCENT });
+                            self.couleur_anime(c, &ACCENT, alpha);
                             let (px, py) = (tx + (col as f32 - 1.0) * 6.0, ty + (ligne as f32 - 1.0) * 6.0);
                             rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(px - 2.0, py - 2.0, 4.0, 4.0), radiusX: 0.8, radiusY: 0.8 }, &c.pinceau);
                         }
@@ -5432,7 +6137,7 @@ impl Rendu {
             // Boutons de la pastille déployée
             for (b, bz, texte) in &pl.boutons {
                 let survole = survol == Cible::BoutonPastille(pl.index, *b);
-                let forme = D2D1_ROUNDED_RECT { rect: rect(bz.x, bz.y, bz.l, bz.h), radiusX: if *b == Bouton::Destination { 8.0 } else { 10.0 }, radiusY: if *b == Bouton::Destination { 8.0 } else { 10.0 } };
+                let forme = D2D1_ROUNDED_RECT { rect: rect(bz.x, bz.y, bz.l, bz.h), radiusX: RAYON_PETIT, radiusY: RAYON_PETIT };
                 self.couleur(c, if survole { &SURVOL_FORT } else { &SURVOL });
                 rt.FillRoundedRectangle(&forme, &c.pinceau);
                 self.couleur(c, &BLANC_TRES_FAIBLE);
@@ -5545,7 +6250,7 @@ impl Rendu {
         } else {
             self.champ(c, &p.saisie, rect(champ.left + 6.0, champ.top, champ.right - champ.left - 6.0, 40.0));
         }
-        self.touches_droite(c, "ECHAP", x + w - 22.0, y + 32.0, champ.right, true);
+        self.touches_droite(c, "ÉCHAP", x + w - 22.0, y + 32.0, champ.right, true);
 
         // ── Mise en page de la liste, et réglage des glissements pour cette image ──
         let lignes = p.lignes();
@@ -5602,8 +6307,7 @@ impl Rendu {
         let trait_l = ((ja_l - 3.0 * (mouvement::JAUGE_TRAITS - 1) as f32) / mouvement::JAUGE_TRAITS as f32).max(1.0);
         for i in 0..mouvement::JAUGE_TRAITS {
             let (k, echelle) = anim.jauge(i, t);
-            let col = melange_couleurs(&LIGNE, &ACCENT, k);
-            self.couleur(c, &col);
+            self.couleur_melange_accent(c, &LIGNE, &ACCENT, 1.0, k);
             let hh = 2.0 * echelle;
             let r = rect(ja_x + i as f32 * (trait_l + 3.0), y + PALETTE_CHAMP_H - hh / 2.0, trait_l, hh);
             rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 1.0, radiusY: 1.0 }, &c.pinceau);
@@ -5631,10 +6335,17 @@ impl Rendu {
                 rt.FillRoundedRectangle(&arrondi, &c.pinceau);
             }
             // Une étape posée a le bord de l'accent à demi et le texte blanc ; la courante passe de gris à accent
-            let bord = if *courante { melange_couleurs(&LIGNE, &D2D1_COLOR_F { a: 0.6, ..ACCENT }, on) } else { D2D1_COLOR_F { a: 0.35, ..ACCENT } };
-            self.couleur(c, &bord);
+            if *courante {
+                self.couleur_melange_accent(c, &LIGNE, &ACCENT, 0.6, on);
+            } else {
+                self.couleur_anime(c, &ACCENT, 0.35);
+            }
             rt.DrawRoundedRectangle(&arrondi, &c.pinceau, 1.0, None);
-            self.couleur(c, &if *courante { melange_couleurs(&BLANC_DOUX, &ACCENT, on) } else { BLANC });
+            if *courante {
+                self.couleur_melange_accent(c, &BLANC_DOUX, &ACCENT, 1.0, on);
+            } else {
+                self.couleur(c, &BLANC);
+            }
             self.texte(c, &f.petit, libelle, rect(cx + 13.0, cy, wl + 2.0, 28.0));
             // Les puces posées se cliquent : retour à cette étape ; sur « Élément », la recherche d'un autre élément rouvre
             if !*courante && p.etape != crate::assistant::Etape::Progression {
@@ -5656,7 +6367,7 @@ impl Rendu {
         }
         if p.items.is_empty() {
             self.couleur(c, &BLANC_FAIBLE);
-            self.texte_espace(c, &f.petit, "AUCUN RÉSULTAT", rect(lx + 26.0, ly + palette::LISTE_HAUT, largeur_liste - 52.0, palette::TITRE_H));
+            self.texte_espace(c, &f.petit, "AUCUN RÉSULTAT · RETOUR ARRIÈRE POUR CORRIGER", rect(lx + 26.0, ly + palette::LISTE_HAUT, largeur_liste - 52.0, palette::TITRE_H));
         }
         for (ligne, &(haut, hauteur)) in lignes.iter().zip(&geo) {
             let yr = ly + haut - defil;
@@ -5676,11 +6387,11 @@ impl Rendu {
                     let cur = anim.puce(k, t);
                     // Puce d'icône `.pt` : 30 × 30, rayon 10, bord et couleur passent à l'accent sur la ligne courante
                     let puce = rect(ligne_x + 16.0, yr + (hauteur - 30.0) / 2.0, 30.0, 30.0);
-                    self.couleur(c, &melange_couleurs(&LIGNE, &D2D1_COLOR_F { a: 0.6, ..ACCENT }, cur));
+                    self.couleur_melange_accent(c, &LIGNE, &ACCENT, 0.6, cur);
                     rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: puce.left + 0.5, top: puce.top + 0.5, right: puce.right - 0.5, bottom: puce.bottom - 0.5 }, radiusX: RAYON_MOYEN, radiusY: RAYON_MOYEN }, &c.pinceau, 1.0, None);
                     self.icone(c, it.icone, puce.left + 15.0, puce.top + 15.0, false, if it.grise { 0.35 } else { 0.7 + 0.3 * cur });
                     // Libellé (surligné par la requête, `hlq`), détail, raccourci
-                    let wr = largeur_touches(it.raccourci) + 20.0;
+                    let wr = largeur_touches(&it.raccourci) + 20.0;
                     let x_texte = puce.right + 14.0;
                     let wl = (self.mesurer(&it.libelle, &f.liste) + 16.0).min((ligne_x + ligne_l - 14.0 - x_texte - wr) * 0.8).max(0.0);
                     self.couleur(c, if it.grise { &BLANC_FAIBLE } else { &BLANC });
@@ -5692,7 +6403,7 @@ impl Rendu {
                         self.couleur(c, &BLANC_FAIBLE);
                         self.texte(c, &f.petit_mono, &it.detail, rect(x_texte + wl + 4.0, yr, (ligne_x + ligne_l - 14.0 - wr - x_texte - wl - 4.0).max(0.0), hauteur));
                     }
-                    self.touches_droite(c, it.raccourci, ligne_x + ligne_l - 14.0, yr + hauteur / 2.0, x_texte + wl, true);
+                    self.touches_droite(c, &it.raccourci, ligne_x + ligne_l - 14.0, yr + hauteur / 2.0, x_texte + wl, true);
                     let visible = rect(ligne_x, yr.max(ly), ligne_l, (yr + hauteur).min(ly + corps) - yr.max(ly));
                     {
                         let mut z = self.zones_palette.borrow_mut();
@@ -5753,9 +6464,13 @@ impl Rendu {
                             }
                         }
                         if lignes.len() >= 2 {
-                            lignes.last_mut().unwrap().push_str(&courant);
+                            if let Some(l) = lignes.last_mut() {
+                                l.push_str(&courant);
+                            }
                         } else if lignes.last().is_some_and(|l| l.is_empty()) {
-                            *lignes.last_mut().unwrap() = courant.clone();
+                            if let Some(l) = lignes.last_mut() {
+                                *l = courant.clone();
+                            }
                             lignes.push(String::new());
                         } else {
                             lignes.push(courant.clone());
@@ -5765,7 +6480,9 @@ impl Rendu {
                         courant = essai;
                     }
                 }
-                lignes.last_mut().unwrap().push_str(&courant);
+                if let Some(l) = lignes.last_mut() {
+                    l.push_str(&courant);
+                }
                 continue;
             }
             let essai = match lignes.last() {
@@ -5774,7 +6491,9 @@ impl Rendu {
             };
             let premier_mot = lignes.last().is_some_and(|l| l.is_empty());
             if premier_mot || lignes.len() >= 2 || self.mesurer_espace(&essai, format) <= largeur {
-                *lignes.last_mut().unwrap() = essai;
+                if let Some(l) = lignes.last_mut() {
+                    *l = essai;
+                }
             } else {
                 lignes.push(mot.to_string());
             }
@@ -5994,7 +6713,7 @@ impl Rendu {
             y += 26.0;
         } else if contenu.elements.is_empty() {
             self.couleur(c, &BLANC_FAIBLE);
-            self.texte(c, &self.f.petit, "Dossier vide", rect(d.left, y, l, 22.0));
+            self.texte(c, &self.f.petit, "Dossier vide · ENTRÉE pour l'ouvrir", rect(d.left, y, l, 22.0));
             y += 26.0;
         }
         for (nom, taille, dossier) in contenu.elements.iter().take(elements) {
@@ -6034,7 +6753,7 @@ impl Rendu {
         let debut = (p.choix + 1).saturating_sub(n);
         if p.items.is_empty() {
             self.couleur(c, &BLANC_DOUX);
-            self.texte(c, &f.petit, "AUCUN RESULTAT", rect(x + 24.0, y + 70.0, w - 48.0, RANG));
+            self.texte(c, &f.petit, "AUCUN RÉSULTAT · RETOUR ARRIÈRE POUR CORRIGER", rect(x + 24.0, y + 70.0, w - 48.0, RANG));
         }
         for (k, it) in p.items.iter().enumerate().skip(debut).take(n) {
             let yr = y + 68.0 + (k - debut) as f32 * RANG;
@@ -6047,24 +6766,24 @@ impl Rendu {
                 rt.FillRectangle(&rect(fond.left, fond.top + 9.0, 2.0, RANG - 20.0), &c.pinceau);
             }
             self.icone(c, it.icone, x + 32.0, yr + RANG / 2.0, false, if choisi { 1.0 } else { 0.7 });
-            let wr = largeur_touches(it.raccourci) + 20.0;
+            let wr = largeur_touches(&it.raccourci) + 20.0;
             let wl = (self.mesurer(&it.libelle, &f.liste) + 16.0).min((w - 90.0 - wr) * 0.7);
             self.couleur(c, if choisi { &BLANC } else { &BLANC_DOUX });
             self.texte(c, &f.liste, &it.libelle, rect(x + 52.0, yr, wl, RANG));
             self.couleur(c, &BLANC_DOUX);
             self.texte(c, &f.petit_mono, &it.detail, rect(x + 56.0 + wl, yr, (w - 90.0 - wr - wl).max(0.0), RANG));
             // Touches (une par cadre) ; si la place manque entre le libellé et le bord, le libellé garde la priorité
-            self.touches_droite(c, it.raccourci, x + w - 20.0, yr + RANG / 2.0, x + 56.0 + wl, true);
+            self.touches_droite(c, &it.raccourci, x + w - 20.0, yr + RANG / 2.0, x + 56.0 + wl, true);
         }
-        let aide = format!("{} RESULTATS · ↑↓ CHOISIR · ENTREE EXECUTER · ECHAP FERMER", p.items.len());
-        self.aide(c, &aide, rect(x + 24.0, y + hc - 34.0, w - 48.0, 24.0), Pose::Gauche, &BLANC_TRES_FAIBLE);
+        let aide = format!("{} RÉSULTATS · ↑↓ CHOISIR · ENTRÉE EXÉCUTER · ÉCHAP FERMER", p.items.len());
+        self.aide(c, &aide, rect(x + 24.0, y + hc - 34.0, w - 48.0, 24.0), Pose::Gauche, &BLANC_FAIBLE);
     }
 
     /// Renommage par lot : motif, chercher / remplacer, aperçu avant / après
     unsafe fn dessiner_lot(&self, c: &Cible2D, lot: &Lot, l: f32, h: f32) {
         let rt = &c.rt;
         let f = &self.f;
-        self.couleur(c, &rgba(0, 0, 0, 0.55));
+        self.couleur(c, &VOILE_MODAL_LOT);
         rt.FillRectangle(&rect(largeur_volet() + 1.0, HAUTEUR_TITRE + 1.0, l - largeur_volet() - 1.0, h - HAUTEUR_TITRE - 1.0), &c.pinceau);
         let w = (l - largeur_volet() - 60.0).clamp(420.0, 920.0);
         let x = largeur_volet() + (l - largeur_volet() - w) / 2.0;
@@ -6074,7 +6793,7 @@ impl Rendu {
         self.couleur(c, &ACCENT);
         rt.FillEllipse(&ellipse(x + 28.0, y + 34.0, 4.0), &c.pinceau);
         self.couleur(c, &BLANC);
-        self.texte(c, &f.titre, &format!("RENOMMER PAR LOT · {} ELEMENTS", lot.noms.len()), rect(x + 42.0, y + 18.0, w - 60.0, 32.0));
+        self.texte(c, &f.titre, &format!("RENOMMER PAR LOT · {} ÉLÉMENTS", lot.noms.len()), rect(x + 42.0, y + 18.0, w - 60.0, 32.0));
         let lw = 150.0;
         for k in 0..3 {
             let yc = y + 64.0 + k as f32 * 46.0;
@@ -6129,9 +6848,137 @@ impl Rendu {
             }
             Ok(v) => {
                 let n = v.iter().zip(&lot.noms).filter(|(a, b)| a != b).count();
-                self.aide(c, &format!("{n} A RENOMMER · ENTREE : VALIDER · TAB : CHAMP SUIVANT · PAGE ↑↓ : DEFILER · ECHAP : ANNULER"), rect(x + 24.0, yb, w - 48.0, 24.0), Pose::Gauche, &BLANC_DOUX);
+                self.aide(c, &format!("{n} À RENOMMER · ENTRÉE : VALIDER · TAB : CHAMP SUIVANT · PAGE ↑↓ : DÉFILER · ÉCHAP : ANNULER"), rect(x + 24.0, yb, w - 48.0, 24.0), Pose::Gauche, &BLANC_DOUX);
             }
         }
+    }
+
+    /// Carte de conversion : format, réglage de l'encodeur, destination, case « Corbeille après », deux boutons
+    unsafe fn dessiner_carte_conversion(&self, c: &Cible2D, carte: &Carte, l: f32, h: f32) {
+        let rt = &c.rt;
+        let f = &self.f;
+        self.couleur(c, &VOILE_MODAL_LOT);
+        rt.FillRectangle(&rect(0.0, HAUTEUR_TITRE + 1.0, l, h - HAUTEUR_TITRE - 1.0), &c.pinceau);
+        let reglage = carte.sortie.reglage();
+        let consentement = carte.lignes_consentement();
+        let notes = carte.notes();
+        let avec_case = carte.elements().contains(&ElementCarte::Corbeille);
+        let w = (l - 40.0).clamp(360.0, 540.0);
+        let hc = if !consentement.is_empty() {
+            // en-tête 82, lignes, 16 d'air, boutons 40, puis 8 et le pied de 32, comme les cartes de conversion
+            178.0 + 24.0 * consentement.len() as f32
+        } else {
+            // Deux cents soixante-six avec la case et une note ; puis le réglage, chaque note de plus, et la case absente
+            let base = if reglage.is_some() { 314.0 } else { 266.0 };
+            base + 20.0 * notes.len().saturating_sub(1) as f32 - if avec_case { 0.0 } else { 40.0 }
+        };
+        let x = (l - w) / 2.0;
+        let y = HAUTEUR_TITRE + ((h - HAUTEUR_TITRE - hc) / 2.0).max(10.0);
+        self.carte(c, rect(x, y, w, hc));
+        self.couleur(c, &ACCENT);
+        rt.FillEllipse(&ellipse(x + 28.0, y + 34.0, 4.0), &c.pinceau);
+        self.couleur(c, &BLANC);
+        self.texte(c, &f.titre, &carte.titre(), rect(x + 42.0, y + 18.0, w - 60.0, 32.0));
+        self.couleur(c, &BLANC_DOUX);
+        self.texte(c, &f.petit, &carte.texte_fichiers(), rect(x + 42.0, y + 50.0, w - 66.0, 20.0));
+
+        let mut zones = self.zones_carte.borrow_mut();
+        // Cadre d'un élément, rouge et plus épais quand il a le focus, et sa zone de clic
+        let mut cadre = |element: ElementCarte, r: D2D_RECT_F| {
+            let arrondi = D2D1_ROUNDED_RECT { rect: r, radiusX: RAYON_PETIT, radiusY: RAYON_PETIT };
+            let focus = carte.focus == element;
+            self.couleur(c, if focus { &ACCENT } else { &BLANC_TRES_FAIBLE });
+            rt.DrawRoundedRectangle(&arrondi, &c.pinceau, if focus { 1.5 } else { 1.0 }, None);
+            zones.push((r, element));
+        };
+        let mut yl = y + 82.0;
+        if let Some(r) = reglage {
+            self.couleur(c, &BLANC_DOUX);
+            self.texte(c, &f.petit, r.libelle, rect(x + 24.0, yl, 110.0, 40.0));
+            cadre(ElementCarte::Reglage, rect(x + 140.0, yl + 2.0, w - 164.0, 36.0));
+            self.couleur(c, &BLANC);
+            self.texte(c, &f.liste, &format!("‹  {}  ›", carte.texte_valeur()), rect(x + 154.0, yl + 2.0, w - 190.0, 36.0));
+            yl += 48.0;
+        }
+        if consentement.is_empty() {
+            self.couleur(c, &BLANC_DOUX);
+            self.texte(c, &f.petit, "DESTINATION : À CÔTÉ DE L'ORIGINAL", rect(x + 24.0, yl, w - 48.0, 24.0));
+            yl += 34.0;
+            if avec_case {
+                cadre(ElementCarte::Corbeille, rect(x + 16.0, yl, w - 32.0, 36.0));
+                let boite = D2D1_ROUNDED_RECT { rect: rect(x + 28.0, yl + 10.0, 16.0, 16.0), radiusX: 2.0, radiusY: 2.0 };
+                if carte.jeter {
+                    self.couleur(c, &ACCENT);
+                    rt.FillRoundedRectangle(&boite, &c.pinceau);
+                }
+                self.couleur(c, if carte.jeter { &ACCENT } else { &BLANC_DOUX });
+                rt.DrawRoundedRectangle(&boite, &c.pinceau, 1.0, None);
+                self.couleur(c, &BLANC);
+                self.texte(c, &f.petit, carte.texte_corbeille(), rect(x + 54.0, yl, w - 78.0, 36.0));
+                yl += 40.0;
+            }
+            self.couleur(c, &BLANC_DOUX);
+            for note in &notes {
+                self.texte(c, &f.petit, note, rect(x + 24.0, yl, w - 48.0, 20.0));
+                yl += 20.0;
+            }
+            yl += 10.0;
+        } else {
+            self.couleur(c, &BLANC);
+            for ligne in &consentement {
+                self.texte(c, &f.petit, ligne, rect(x + 24.0, yl, w - 48.0, 24.0));
+                yl += 24.0;
+            }
+            yl += 16.0;
+        }
+        let lb = (w - 48.0 - 10.0) / 2.0;
+        for (k, (element, libelle)) in [(ElementCarte::Convertir, carte.libelle_action()), (ElementCarte::Annuler, "ANNULER")].into_iter().enumerate() {
+            let r = rect(x + 24.0 + k as f32 * (lb + 10.0), yl, lb, 40.0);
+            self.couleur(c, &SURVOL);
+            rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: RAYON_PETIT, radiusY: RAYON_PETIT }, &c.pinceau);
+            cadre(element, r);
+            self.couleur(c, &BLANC);
+            self.texte(c, &f.petit_centre, libelle, r);
+        }
+        let aide = if consentement.is_empty() { "ENTRÉE : CONVERTIR · TAB · ← → · ESPACE · ÉCHAP : ANNULER" } else { "ENTRÉE : BOUTON CHOISI · TAB · ← → · ESPACE · ÉCHAP : ANNULER" };
+        self.aide(c, aide, rect(x + 24.0, y + hc - 32.0, w - 48.0, 22.0), Pose::Gauche, &BLANC_FAIBLE);
+    }
+
+    /// Visite guidée (F2), même carte que les conversions : voile, titre, trois phrases (les touches en pastilles), deux boutons
+    unsafe fn dessiner_visite(&self, c: &Cible2D, v: crate::visite::Visite, l: f32, h: f32) {
+        let rt = &c.rt;
+        let f = &self.f;
+        self.couleur(c, &VOILE_MODAL_LOT);
+        rt.FillRectangle(&rect(0.0, HAUTEUR_TITRE + 1.0, l, h - HAUTEUR_TITRE - 1.0), &c.pinceau);
+        let w = (l - 40.0).clamp(360.0, 540.0);
+        let hc = 266.0;
+        let x = (l - w) / 2.0;
+        let y = HAUTEUR_TITRE + ((h - HAUTEUR_TITRE - hc) / 2.0).max(10.0);
+        self.carte(c, rect(x, y, w, hc));
+        self.couleur(c, &ACCENT);
+        rt.FillEllipse(&ellipse(x + 28.0, y + 34.0, 4.0), &c.pinceau);
+        self.couleur(c, &BLANC);
+        self.texte(c, &f.titre, v.titre(), rect(x + 42.0, y + 18.0, w - 60.0, 32.0));
+        self.couleur(c, &BLANC_DOUX);
+        self.texte(c, &f.petit, &format!("ÉCRAN {} SUR {}", v.ecran + 1, crate::visite::NB_ECRANS), rect(x + 42.0, y + 50.0, w - 66.0, 20.0));
+        for (k, ligne) in v.lignes().iter().enumerate() {
+            self.aide(c, ligne, rect(x + 24.0, y + 86.0 + 30.0 * k as f32, w - 48.0, 24.0), Pose::Gauche, &BLANC);
+        }
+        let lb = (w - 48.0 - 10.0) / 2.0;
+        let mut zones = self.zones_visite.borrow_mut();
+        for (k, (passer, libelle)) in [(false, v.libelle_suivant()), (true, "PASSER")].into_iter().enumerate() {
+            let r = rect(x + 24.0 + k as f32 * (lb + 10.0), y + 184.0, lb, 40.0);
+            let arrondi = D2D1_ROUNDED_RECT { rect: r, radiusX: RAYON_PETIT, radiusY: RAYON_PETIT };
+            self.couleur(c, &SURVOL);
+            rt.FillRoundedRectangle(&arrondi, &c.pinceau);
+            let choisi = v.passer_choisi == passer;
+            self.couleur(c, if choisi { &ACCENT } else { &BLANC_TRES_FAIBLE });
+            rt.DrawRoundedRectangle(&arrondi, &c.pinceau, if choisi { 1.5 } else { 1.0 }, None);
+            self.couleur(c, &BLANC);
+            self.texte(c, &f.petit_centre, libelle, r);
+            zones.push((r, passer));
+        }
+        self.aide(c, &format!("ENTRÉE : {} · ← → · TAB · ÉCHAP : PASSER", v.libelle_suivant()), rect(x + 24.0, y + hc - 32.0, w - 48.0, 22.0), Pose::Gauche, &BLANC_FAIBLE);
     }
 
     /// Conflits de noms : le fichier qui arrive et celui qui est déjà là, côte à côte
@@ -6162,7 +7009,7 @@ impl Rendu {
         let Some(x) = cf.liste.get(cf.rang) else { return };
         let [x0, y0, w, hc] = Self::rect_conflit(l, h);
         if cadre {
-            self.couleur(c, &rgba(0, 0, 0, 0.6));
+            self.couleur(c, &VOILE_MODAL_CONFLIT);
             rt.FillRectangle(&rect(0.0, HAUTEUR_TITRE + 1.0, l, h - HAUTEUR_TITRE - 1.0), &c.pinceau);
             self.carte(c, rect(x0, y0, w, hc));
         }
@@ -6175,7 +7022,7 @@ impl Rendu {
         rt.FillEllipse(&ellipse(x0 + 28.0, y0 + 34.0, 4.0), &c.pinceau);
         self.couleur(c, &BLANC);
         let n = cf.liste.len();
-        let titre = if n > 1 { format!("{} NOMS DEJA PRIS · {} / {}", n, cf.rang + 1, n) } else { "NOM DEJA PRIS".to_string() };
+        let titre = if n > 1 { format!("{} NOMS DÉJÀ PRIS · {} / {}", n, cf.rang + 1, n) } else { "NOM DÉJÀ PRIS".to_string() };
         self.texte(c, &f.titre, &titre, rect(x0 + 42.0, y0 + 18.0, w - 60.0, 32.0));
         self.couleur(c, &BLANC_DOUX);
         let libres = if cf.libres.is_empty() { String::new() } else { format!(" · {} AUTRES SANS CONFLIT", systeme::nombre(cf.libres.len())) };
@@ -6186,8 +7033,8 @@ impl Rendu {
         let lf = (w - 48.0 - 40.0) / 2.0;
         // 2 s d'écart toléré : les disques FAT arrondissent les dates
         let plus_recent = |a: &Entree, b: &Entree| a.modif > b.modif + 20_000_000;
-        let arrive = if cf.genre == crate::operations::Genre::Deplacer { "ARRIVE (DEPLACEMENT)" } else { "ARRIVE (COPIE)" };
-        for (k, (fiche, autre, titre)) in [(&x.source, &x.cible, arrive), (&x.cible, &x.source, "DEJA LA")].into_iter().enumerate() {
+        let arrive = if cf.genre == crate::operations::Genre::Deplacer { "ARRIVE (DÉPLACEMENT)" } else { "ARRIVE (COPIE)" };
+        for (k, (fiche, autre, titre)) in [(&x.source, &x.cible, arrive), (&x.cible, &x.source, "DÉJÀ LA")].into_iter().enumerate() {
             let fx = x0 + 24.0 + k as f32 * (lf + 40.0);
             self.couleur(c, &BLANC_TRES_FAIBLE);
             rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(fx, yf, lf, 236.0), radiusX: RAYON_MOYEN, radiusY: RAYON_MOYEN }, &c.pinceau, 1.0, None);
@@ -6195,7 +7042,7 @@ impl Rendu {
             self.texte(c, &f.petit, titre, rect(fx + 14.0, yf + 8.0, lf - 28.0, 20.0));
             // Miniature (fichiers), sinon grande icône en points
             let zone = rect(fx + 14.0, yf + 32.0, lf - 28.0, 120.0);
-            let image = if fiche.entree.est_conteneur() { None } else { self.vignette(c, &fiche.chemin) };
+            let image = if fiche.entree.est_conteneur() || fiche.entree.nuage == Nuage::EnLigne { None } else { self.vignette(c, &fiche.chemin) };
             match image {
                 Some(b) => {
                     let t = b.GetSize();
@@ -6214,7 +7061,7 @@ impl Rendu {
             // Ce qui les distingue, en rouge
             let mut marques = Vec::new();
             if plus_recent(&fiche.entree, &autre.entree) {
-                marques.push("PLUS RECENT");
+                marques.push("PLUS RÉCENT");
             }
             if !fiche.entree.est_conteneur() && fiche.entree.taille > autre.entree.taille {
                 marques.push("PLUS GRAND");
@@ -6231,7 +7078,7 @@ impl Rendu {
         let meme = x.source.entree.taille == x.cible.entree.taille && !plus_recent(&x.source.entree, &x.cible.entree) && !plus_recent(&x.cible.entree, &x.source.entree);
         if meme && !x.source.entree.est_conteneur() {
             self.couleur(c, &BLANC_DOUX);
-            self.texte(c, &f.petit_centre, "MEME TAILLE ET MEME DATE : PROBABLEMENT IDENTIQUES", rect(x0 + 24.0, yf + 244.0, w - 48.0, 20.0));
+            self.texte(c, &f.petit_centre, "MÊME TAILLE ET MÊME DATE : PROBABLEMENT IDENTIQUES", rect(x0 + 24.0, yf + 244.0, w - 48.0, 20.0));
         }
 
         // Boutons : touche en rouge, libellé, conséquence
@@ -6269,11 +7116,11 @@ impl Rendu {
         }
         let restants = cf.liste.iter().filter(|x| x.choix.is_none()).count();
         let aide = if n > 1 {
-            format!("LETTRE : CE FICHIER · MAJ+LETTRE OU MAJ+CLIC : LES {restants} SANS REPONSE · ← → : AUTRE CONFLIT · ECHAP : TOUT ANNULER")
+            format!("LETTRE : CE FICHIER · MAJ+LETTRE OU MAJ+CLIC : LES {restants} SANS RÉPONSE · ← → : AUTRE CONFLIT · ÉCHAP : TOUT ANNULER")
         } else {
-            "R G N I OU CLIC : CHOISIR · ECHAP : ANNULER".to_string()
+            "R G N I OU CLIC : CHOISIR · ÉCHAP : ANNULER".to_string()
         };
-        self.aide(c, &aide, rect(x0 + 24.0, y0 + hc - 34.0, w - 48.0, 22.0), Pose::Gauche, &BLANC_TRES_FAIBLE);
+        self.aide(c, &aide, rect(x0 + 24.0, y0 + hc - 34.0, w - 48.0, 22.0), Pose::Gauche, &BLANC_FAIBLE);
     }
 
     /// Texte raccourci par « … » pour tenir dans `largeur` (recherche du plus long préfixe qui tient)
@@ -6330,7 +7177,10 @@ impl Rendu {
 
             if vh.entrees.is_empty() {
                 self.couleur(c, &BLANC_FAIBLE);
-                self.texte(c, &f.petit, "Aucune action pour l'instant", rect(z.left + HIST_PAD, y_liste, TIROIR_L - 2.0 * HIST_PAD, 28.0));
+                let large = TIROIR_L - 2.0 * HIST_PAD;
+                self.texte(c, &f.petit, "Aucune action pour l'instant", rect(z.left + HIST_PAD, y_liste, large, 28.0));
+                let suite = format!("{} annulera la prochaine", palette::touche_de(palette::Commande::Annuler));
+                self.texte(c, &f.petit, &suite, rect(z.left + HIST_PAD, y_liste + 22.0, large, 28.0));
             }
             rt.PushAxisAlignedClip(&rect(z.left + 1.0, y_liste, TIROIR_L - 1.0, (y_bas - y_liste).max(0.0)), D2D1_ANTIALIAS_MODE_ALIASED);
             for (k, e) in vh.entrees.iter().enumerate() {
@@ -6434,7 +7284,7 @@ impl Rendu {
             if g.charge {
                 self.icone_grande(c, g.icone, cx, cy - 20.0, 26.0, false, 1.0);
                 self.couleur(c, &BLANC_DOUX);
-                self.texte(c, &f.petit_centre, "PAS D'APERCU POUR CE FICHIER", rect(zone.left, cy + 110.0, zone.right - zone.left, 24.0));
+                self.texte(c, &f.petit_centre, message_sans_image(g), rect(zone.left, cy + 110.0, zone.right - zone.left, 24.0));
             } else {
                 self.couleur(c, &BLANC_DOUX);
                 self.texte(c, &f.petit_centre, "…", rect(zone.left, cy - 12.0, zone.right - zone.left, 24.0));
@@ -6445,8 +7295,8 @@ impl Rendu {
         self.texte(c, &f.petit_centre, &g.nom.to_uppercase(), rect(x0 + 40.0, yb, l - 80.0, 26.0));
         self.couleur(c, &BLANC_DOUX);
         self.texte(c, &f.petit_centre, &Self::detail_galerie(g), rect(x0 + 40.0, yb + 24.0, l - 80.0, 22.0));
-        let aide = if g.pages > 1 { "← → : ELEMENT · ↑ ↓ / MOLETTE : PAGE · CTRL+MOLETTE : ZOOM · ESPACE : FERMER · ENTREE : OUVRIR" } else { "← → : ELEMENT · CTRL+MOLETTE / + − 0 : ZOOM · ESPACE : FERMER · ENTREE : OUVRIR" };
-        self.aide(c, aide, rect(x0 + 24.0, y0 + h - 34.0, l - 24.0 - 120.0, 24.0), Pose::Gauche, &BLANC_TRES_FAIBLE);
+        let aide = if g.pages > 1 { "← → : ÉLÉMENT · ↑ ↓ / MOLETTE : PAGE · CTRL+MOLETTE : ZOOM · ESPACE : FERMER · ENTRÉE : OUVRIR" } else { "← → : ÉLÉMENT · CTRL+MOLETTE / + − 0 : ZOOM · ESPACE : FERMER · ENTRÉE : OUVRIR" };
+        self.aide(c, aide, rect(x0 + 24.0, y0 + h - 34.0, l - 24.0 - 120.0, 24.0), Pose::Gauche, &BLANC_FAIBLE);
         // Position en points : où l'on est dans le dossier
         self.couleur(c, &BLANC_DOUX);
         self.texte(c, &f.petit_droite, &format!("{} / {}", k + 1, n), rect(x0 + l - 24.0 - 96.0, y0 + h - 34.0, 96.0, 24.0));
@@ -6501,7 +7351,7 @@ impl Rendu {
         self.couleur(c, &LIGNE);
         rt.FillRectangle(&rect(REGLAGES_NAV, HAUTEUR_TITRE, 1.0, bas - HAUTEUR_TITRE), &c.pinceau);
         self.couleur(c, &BLANC);
-        self.texte(c, &f.carte_titre, "Espace disque", rect(page::NAV_X + 12.0, HAUTEUR_TITRE + 14.0, REGLAGES_NAV - 48.0, 30.0));
+        self.texte(c, &f.carte_titre, crate::espace::NOM, rect(page::NAV_X + 12.0, HAUTEUR_TITRE + 14.0, REGLAGES_NAV - 48.0, 30.0));
         for (k, nom) in espace::PAGES.iter().enumerate() {
             let r = rect(page::NAV_X, page::NAV_Y + k as f32 * page::NAV_H, page::NAV_W, page::NAV_H - 2.0);
             let actif = e.page == k;
@@ -6521,7 +7371,7 @@ impl Rendu {
                 self.couleur(c, &ACCENT);
                 rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(r.left + 6.0, (r.top + r.bottom) / 2.0 - 8.0, 3.0, 16.0), radiusX: 1.5, radiusY: 1.5 }, &c.pinceau);
             }
-            self.couleur(c, if actif || app.survol == Cible::EspaceNav(k) { &BLANC } else if k == espace::PAGE_ANALYSE { &BLANC_DOUX } else { &BLANC_FAIBLE });
+            self.couleur(c, if actif || app.survol == Cible::EspaceNav(k) { &BLANC } else if k == espace::PAGE_ANALYSE || k == espace::PAGE_VUE { &BLANC_DOUX } else { &BLANC_FAIBLE });
             self.texte(c, &f.volet, nom, rect(r.left + 20.0, r.top, r.right - r.left - 24.0, r.bottom - r.top));
         }
         rt.PushAxisAlignedClip(&rect(REGLAGES_NAV + 2.0, haut, l - REGLAGES_NAV - 2.0, bas - haut), D2D1_ANTIALIAS_MODE_ALIASED);
@@ -6538,17 +7388,43 @@ impl Rendu {
         let (cx, cy) = ((fermer.left + fermer.right) / 2.0, (fermer.top + fermer.bottom) / 2.0);
         self.trait_signe(c, (cx - 4.0, cy - 4.0), (cx + 4.0, cy + 4.0), 1.4);
         self.trait_signe(c, (cx - 4.0, cy + 4.0), (cx + 4.0, cy - 4.0), 1.4);
+        if e.page == espace::PAGE_VUE {
+            self.dessiner_espace_vue(c, app, l, h, ve);
+            rt.PopAxisAlignedClip();
+            return;
+        }
         if e.page == espace::PAGE_NETTOYAGE {
             self.dessiner_espace_nettoyage(c, app, l, h, ve);
             rt.PopAxisAlignedClip();
             return;
         }
-        if e.page != espace::PAGE_ANALYSE {
-            self.couleur(c, &BLANC_FAIBLE);
-            self.texte(c, &f.vide, "Cette page arrive dans une prochaine étape.", rect(gauche, haut + 120.0, droite - gauche, 40.0));
+        if e.page == espace::PAGE_AUTOMATIQUE {
+            self.dessiner_espace_automatique(c, app, l, h, ve);
             rt.PopAxisAlignedClip();
             return;
         }
+        if e.page == espace::PAGE_PROGRAMMES {
+            self.dessiner_espace_programmes(c, app, l, h, ve);
+            rt.PopAxisAlignedClip();
+            return;
+        }
+        if e.page == espace::PAGE_DEMARRAGE {
+            self.dessiner_espace_demarrage(c, app, l, h, ve);
+            rt.PopAxisAlignedClip();
+            return;
+        }
+        if e.page == espace::PAGE_MEMOIRE {
+            self.dessiner_espace_memoire(c, app, l, h, ve);
+            rt.PopAxisAlignedClip();
+            return;
+        }
+        if e.page == espace::PAGE_OUTILS {
+            self.dessiner_espace_outils(c, app, l, h, ve);
+            rt.PopAxisAlignedClip();
+            return;
+        }
+        // Les huit pages de `espace/mod.rs` sont traitées : ici, c'est l'analyse
+        debug_assert_eq!(e.page, espace::PAGE_ANALYSE, "page ESPACE inconnue");
         let Some(arbre) = e.arbre.as_ref() else {
             let message = if ve.index_enregistre { "Lecture de l'index enregistré…" } else { "Aucun index enregistré : une première recherche globale (Ctrl+K) le construit." };
             self.couleur(c, &BLANC_FAIBLE);
@@ -6559,7 +7435,11 @@ impl Rendu {
         // Sous-titre : l'âge de l'index (jamais de parcours devant l'utilisateur) et ce qu'il couvre
         self.couleur(c, &BLANC_DOUX);
         let age = espace::analyse::age(ve.maintenant.saturating_sub(arbre.construit()));
-        self.texte(c, &f.volet, &format!("Index enregistré {age} · {} analysés", systeme::taille(arbre.total)), rect(gauche, haut + 50.0, droite - gauche - espace_vues_largeur() - 16.0, 22.0));
+        // Le retour d'un export CSV (touche E) remplace ce texte jusqu'à la touche suivante
+        // Le filtre (touche F, liste Gros fichiers) dit sa saisie, son erreur ou sa liste réduite avant tout le reste
+        let conseil = if e.vue == espace::Vue::Gros { " · F : filtrer" } else { "" };
+        let sous_titre = e.sous_titre_filtre().or_else(|| e.analyse_message.clone()).unwrap_or_else(|| format!("Index enregistré {age} · {} analysés{conseil}", systeme::taille(arbre.total)));
+        self.texte(c, &f.volet, &sous_titre, rect(gauche, haut + 50.0, droite - gauche - espace_vues_largeur() - 16.0, 22.0));
         // Contrôle de vue : un segment par vue (`espace::VUES`), celui de la vue montrée est plein
         for (k, nom) in espace::VUES.iter().enumerate() {
             let r = espace_segment_vue(l, k);
@@ -6596,7 +7476,8 @@ impl Rendu {
         // Bilan en cours de calcul ou vide : on le dit au lieu de laisser une page blanche
         if bilan && e.lignes().is_empty() {
             self.couleur(c, &BLANC_FAIBLE);
-            self.texte(c, &f.vide, "Aucun fichier dans l'index enregistré.", rect(gauche, liste_y + 16.0, droite - gauche, 40.0));
+            let vide = if e.filtre_applique().is_some() { "Aucun fichier ne correspond au filtre (Échap : le retirer)." } else { "Aucun fichier dans l'index enregistré." };
+            self.texte(c, &f.vide, vide, rect(gauche, liste_y + 16.0, droite - gauche, 40.0));
         }
         for (k, ligne) in e.lignes().iter().enumerate() {
             let y = liste_y + k as f32 * pas - e.affiche;
@@ -6723,10 +7604,11 @@ impl Rendu {
         } else if cats.is_empty() {
             "Rien à nettoyer sur ce PC".to_string()
         } else if e.net_cochees.is_empty() {
-            format!("{} récupérables · ESPACE coche, ENTRÉE supprime après confirmation", systeme::taille(espace::nettoyage::total(cats)))
+            format!("{} · ESPACE coche, ENTRÉE supprime après confirmation", espace::nettoyage::resume_totaux(cats, &systeme::taille))
         } else {
-            let (n, o) = cats.iter().filter(|k| e.net_cochees.contains(&k.id)).fold((0, 0), |(n, o), k| (n + 1, o + k.octets));
-            format!("{} coché{} · {} · ENTRÉE pour confirmer", n, if n > 1 { "s" } else { "" }, systeme::taille(o))
+            let cochees: Vec<espace::nettoyage::Categorie> = cats.iter().filter(|k| e.net_cochees.contains(&k.id)).cloned().collect();
+            let n = cochees.len();
+            format!("{} coché{} · {} · ENTRÉE pour confirmer", n, if n > 1 { "s" } else { "" }, espace::nettoyage::resume_totaux(&cochees, &systeme::taille))
         };
         self.texte(c, &f.volet, &sous_titre, rect(gauche, haut + 50.0, droite - gauche - 16.0, 22.0));
         let liste_y = haut + 84.0;
@@ -6798,6 +7680,336 @@ impl Rendu {
         rt.PopAxisAlignedClip();
     }
 
+    /// Page PROGRAMMES (E5a) : les programmes installés, lus dans le registre. T, N, D trient ; Entrée ouvre la carte de
+    /// confirmation, qui lance le désinstalleur officiel de l'éditeur (SpaceFiles ne supprime rien lui-même).
+    unsafe fn dessiner_espace_programmes(&self, c: &Cible2D, app: &App, l: f32, h: f32, ve: &VueEspace) {
+        let rt = &c.rt;
+        let f = &self.f;
+        let e = ve.etat;
+        let (gauche, droite) = (page::gauche(), page::droite(l));
+        let (haut, bas) = (page::PAGE_Y, h - statut_h());
+        if let espace::EtapeProg::Confirmation(p) = &e.prog_etape {
+            self.dessiner_confirmation_programme(c, app, l, h, p);
+            return;
+        }
+        if let espace::EtapeProg::Restes { liste, focus } = &e.prog_etape {
+            self.dessiner_restes_programme(c, app, l, h, liste, *focus, e.prog_message.as_deref());
+            return;
+        }
+        let Some(liste) = e.prog.as_ref() else {
+            self.couleur(c, &BLANC_FAIBLE);
+            self.texte(c, &f.vide, "Lecture des programmes installés…", rect(gauche, haut + 120.0, droite - gauche, 40.0));
+            return;
+        };
+        self.couleur(c, &BLANC_DOUX);
+        let tri = match e.prog_tri {
+            espace::programmes::Tri::Taille => "TAILLE",
+            espace::programmes::Tri::Nom => "NOM",
+            espace::programmes::Tri::Date => "DATE",
+        };
+        let sous_titre = match e.prog_message.as_deref() {
+            Some(m) => m.to_string(),
+            None if liste.is_empty() => "Aucun programme trouvé dans le registre · R pour relire".to_string(),
+            None if e.prog_store_attente => format!("{} programmes · lecture des applis du Store… · tri {tri} · ENTRÉE désinstalle", liste.len()),
+            None => format!("{} programmes · tri {tri} · T N D trient · ENTRÉE désinstalle · R relit", liste.len()),
+        };
+        self.texte(c, &f.volet, &sous_titre, rect(gauche, haut + 50.0, droite - gauche - 16.0, 22.0));
+        let liste_y = haut + 84.0;
+        rt.PushAxisAlignedClip(&rect(REGLAGES_NAV + 2.0, liste_y - 2.0, l - REGLAGES_NAV - 2.0, (bas - liste_y + 2.0).max(0.0)), D2D1_ANTIALIAS_MODE_ALIASED);
+        let taille_l = 92.0_f32;
+        let x_taille = droite - taille_l;
+        let (debut, fin) = net_plage(liste.len(), e.prog_focus, e.prog_debut, h);
+        for (k, p) in liste.iter().enumerate().take(fin).skip(debut) {
+            let rang = k - debut;
+            let y = liste_y + rang as f32 * NET_PAS;
+            let fond = D2D1_ROUNDED_RECT { rect: net_rect_ligne(l, rang), radiusX: RAYON_PETIT, radiusY: RAYON_PETIT };
+            if k == e.prog_focus {
+                self.couleur_ou(c, &SELECTION, &SELECTION_CLAIR);
+                rt.FillRoundedRectangle(&fond, &c.pinceau);
+                if ve.focus_clavier && e.zone == espace::Zone::Liste {
+                    self.couleur(c, &ACCENT_BORD);
+                    rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(gauche - 7.5, y + 0.5, droite - gauche + 15.0, NET_PAS - 5.0), radiusX: RAYON_PETIT, radiusY: RAYON_PETIT }, &c.pinceau, 1.0, None);
+                }
+            } else {
+                let fondu = self.survol_k(Cible::NettoyageLigne(k));
+                if fondu > 0.0 {
+                    self.couleur_k(c, &SURVOL, fondu);
+                    rt.FillRoundedRectangle(&fond, &c.pinceau);
+                }
+            }
+            let zone_texte = (x_taille - gauche - 12.0).max(40.0);
+            self.couleur(c, &BLANC);
+            self.texte(c, &f.liste, &p.nom, rect(gauche, y + 2.0, zone_texte, 24.0));
+            // Deuxième ligne : seulement ce que le registre déclare, rien de deviné
+            let etiquette = if p.source == espace::programmes::Source::Store { if p.systeme { "STORE · SYSTÈME" } else { "STORE" } } else { "" };
+            let detail = [etiquette, p.editeur.as_str(), p.version.as_str(), p.date.as_str()].iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join(" · ");
+            self.couleur(c, &BLANC_FAIBLE);
+            self.texte(c, &f.petit, &detail, rect(gauche, y + 26.0, zone_texte, 20.0));
+            self.couleur(c, &BLANC);
+            let taille = p.octets.map_or("—".to_string(), systeme::taille);
+            self.texte(c, &f.petit_droite, &taille, rect(x_taille, y, taille_l, NET_PAS - 4.0));
+        }
+        if !liste.is_empty() {
+            self.bouton_nettoyage(c, app, espace::NET_SUPPRIMER, net_bouton(l, h, espace::NET_SUPPRIMER), "DÉSINSTALLER", true, true);
+        }
+        rt.PopAxisAlignedClip();
+    }
+
+    /// Squelette commun de DÉMARRAGE et de MÉMOIRE : sous-titre, lignes à deux textes (nom + détail, valeur à droite).
+    /// `lignes` donne (titre, détail, valeur, grisée) de chaque ligne.
+    unsafe fn dessiner_liste_simple(&self, c: &Cible2D, l: f32, h: f32, ve: &VueEspace, sous_titre: &str, vue: &espace::listes::VueListe, lignes: &[(String, String, String, bool)]) {
+        let rt = &c.rt;
+        let f = &self.f;
+        let e = ve.etat;
+        let (gauche, droite) = (page::gauche(), page::droite(l));
+        let (haut, bas) = (page::PAGE_Y, h - statut_h());
+        self.couleur(c, &BLANC_DOUX);
+        self.texte(c, &f.volet, sous_titre, rect(gauche, haut + 50.0, droite - gauche - 16.0, 22.0));
+        let liste_y = haut + 84.0;
+        rt.PushAxisAlignedClip(&rect(REGLAGES_NAV + 2.0, liste_y - 2.0, l - REGLAGES_NAV - 2.0, (bas - liste_y + 2.0).max(0.0)), D2D1_ANTIALIAS_MODE_ALIASED);
+        let valeur_l = 130.0_f32;
+        let x_valeur = droite - valeur_l;
+        let (debut, fin) = net_plage(lignes.len(), vue.focus, vue.debut, h);
+        for (k, (titre, detail, valeur, faible)) in lignes.iter().enumerate().take(fin).skip(debut) {
+            let rang = k - debut;
+            let y = liste_y + rang as f32 * NET_PAS;
+            let fond = D2D1_ROUNDED_RECT { rect: net_rect_ligne(l, rang), radiusX: RAYON_PETIT, radiusY: RAYON_PETIT };
+            if k == vue.focus {
+                self.couleur_ou(c, &SELECTION, &SELECTION_CLAIR);
+                rt.FillRoundedRectangle(&fond, &c.pinceau);
+                if ve.focus_clavier && e.zone == espace::Zone::Liste {
+                    self.couleur(c, &ACCENT_BORD);
+                    rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(gauche - 7.5, y + 0.5, droite - gauche + 15.0, NET_PAS - 5.0), radiusX: RAYON_PETIT, radiusY: RAYON_PETIT }, &c.pinceau, 1.0, None);
+                }
+            } else {
+                let fondu = self.survol_k(Cible::NettoyageLigne(k));
+                if fondu > 0.0 {
+                    self.couleur_k(c, &SURVOL, fondu);
+                    rt.FillRoundedRectangle(&fond, &c.pinceau);
+                }
+            }
+            let zone_texte = (x_valeur - gauche - 12.0).max(40.0);
+            self.couleur(c, if *faible { &BLANC_DOUX } else { &BLANC });
+            self.texte(c, &f.liste, titre, rect(gauche, y + 2.0, zone_texte, 24.0));
+            self.couleur(c, &BLANC_FAIBLE);
+            self.texte(c, &f.petit, detail, rect(gauche, y + 26.0, zone_texte, 20.0));
+            self.couleur(c, if *faible { &BLANC_FAIBLE } else { &BLANC });
+            self.texte(c, &f.petit_droite, valeur, rect(x_valeur, y, valeur_l, NET_PAS - 4.0));
+        }
+    }
+
+    /// Page DÉMARRAGE (E7) : ce qui se lance à l'ouverture de session. Entrée active ou désactive (réversible, rien
+    /// n'est supprimé, aucun droit d'administrateur).
+    unsafe fn dessiner_espace_demarrage(&self, c: &Cible2D, app: &App, l: f32, h: f32, ve: &VueEspace) {
+        let rt = &c.rt;
+        let f = &self.f;
+        let e = ve.etat;
+        let (gauche, droite) = (page::gauche(), page::droite(l));
+        let haut = page::PAGE_Y;
+        let Some(liste) = e.dem.as_ref() else {
+            self.couleur(c, &BLANC_FAIBLE);
+            self.texte(c, &f.vide, "Lecture du démarrage de Windows…", rect(gauche, haut + 120.0, droite - gauche, 40.0));
+            return;
+        };
+        let actifs = liste.iter().filter(|x| x.actif).count();
+        let sous_titre = match e.dem_vue.message.as_deref() {
+            Some(m) => m.to_string(),
+            None if liste.is_empty() => "Rien ne se lance au démarrage de la session".to_string(),
+            None => format!("{} entrées dont {actifs} actives · ENTRÉE active ou désactive · R relit", liste.len()),
+        };
+        let lignes: Vec<(String, String, String, bool)> = liste
+            .iter()
+            .map(|x| (x.nom.clone(), format!("{} · {}", x.origine.libelle(), x.commande), if x.actif { "ACTIVÉ" } else { "DÉSACTIVÉ" }.to_string(), !x.actif))
+            .collect();
+        self.dessiner_liste_simple(c, l, h, ve, &sous_titre, &e.dem_vue, &lignes);
+        if !liste.is_empty() {
+            let libelle = match liste.get(e.dem_vue.focus) {
+                Some(x) if x.actif => "DÉSACTIVER",
+                _ => "ACTIVER",
+            };
+            self.bouton_nettoyage(c, app, espace::NET_SUPPRIMER, net_bouton(l, h, espace::NET_SUPPRIMER), libelle, false, true);
+        }
+        rt.PopAxisAlignedClip();
+    }
+
+    /// Page MÉMOIRE (E8) : les groupes de processus qui occupent le plus de mémoire. Fermer passe par une carte de
+    /// confirmation ; jamais de bouton « libérer la RAM ».
+    unsafe fn dessiner_espace_memoire(&self, c: &Cible2D, app: &App, l: f32, h: f32, ve: &VueEspace) {
+        let rt = &c.rt;
+        let f = &self.f;
+        let e = ve.etat;
+        let (gauche, droite) = (page::gauche(), page::droite(l));
+        let (haut, bas) = (page::PAGE_Y, h - statut_h());
+        if let Some(g) = &e.mem_confirm {
+            let largeur = droite - gauche - 16.0;
+            self.couleur(c, &BLANC);
+            self.texte(c, &f.volet, "Fermer ce programme ?", rect(gauche, haut + 50.0, largeur, 22.0));
+            self.texte(c, &f.liste, &g.nom(), rect(gauche, haut + 94.0, largeur, 26.0));
+            self.couleur(c, &BLANC_FAIBLE);
+            let detail = format!("{} processus · {}", g.pids.len(), systeme::taille(g.octets));
+            self.texte(c, &f.petit, &detail, rect(gauche, haut + 122.0, largeur, 20.0));
+            self.couleur(c, &BLANC_DOUX);
+            self.texte(c, &f.petit, "Les processus sont arrêtés d'un coup, sans que le programme puisse enregistrer : les données non enregistrées sont perdues.", rect(gauche, haut + 168.0, largeur, 40.0));
+            self.couleur(c, &ACCENT);
+            self.texte(c, &f.petit, "Ce n'est pas annulable.", rect(gauche, haut + 210.0, largeur, 20.0));
+            let reste = (net_bouton(l, h, espace::NET_CONFIRMER).left - gauche - 16.0).max(40.0);
+            self.texte(c, &f.petit, "ENTRÉE ferme · ÉCHAP annule", rect(gauche, bas - 22.0, reste, 18.0));
+            self.bouton_nettoyage(c, app, espace::NET_CONFIRMER, net_bouton(l, h, espace::NET_CONFIRMER), "FERMER", true, true);
+            self.bouton_nettoyage(c, app, espace::NET_ANNULER, net_bouton(l, h, espace::NET_ANNULER), "ANNULER", false, true);
+            return;
+        }
+        let Some(liste) = e.mem.as_ref() else {
+            self.couleur(c, &BLANC_FAIBLE);
+            self.texte(c, &f.vide, "Lecture de la mémoire utilisée…", rect(gauche, haut + 120.0, droite - gauche, 40.0));
+            return;
+        };
+        let sous_titre = match e.mem_vue.message.as_deref() {
+            Some(m) => m.to_string(),
+            None if liste.is_empty() => "Aucun programme ne dépasse 8 Mo".to_string(),
+            None => format!("{} programmes · mémoire privée, comme le Gestionnaire des tâches · ENTRÉE ferme · R relit", liste.len()),
+        };
+        let lignes: Vec<(String, String, String, bool)> = liste
+            .iter()
+            .map(|g| {
+                let detail = if espace::memoire::est_protege(&g.exe) { format!("{} · PROTÉGÉ : ne se ferme pas d'ici", g.exe) } else { format!("{} · {} processus", g.exe, g.pids.len()) };
+                (g.nom(), detail, systeme::taille(g.octets), false)
+            })
+            .collect();
+        self.dessiner_liste_simple(c, l, h, ve, &sous_titre, &e.mem_vue, &lignes);
+        if !liste.is_empty() {
+            self.bouton_nettoyage(c, app, espace::NET_SUPPRIMER, net_bouton(l, h, espace::NET_SUPPRIMER), "FERMER", true, true);
+        }
+        rt.PopAxisAlignedClip();
+    }
+
+    /// Page OUTILS : quatre actions de ménage du système, chacune derrière une carte qui dit la conséquence
+    unsafe fn dessiner_espace_outils(&self, c: &Cible2D, app: &App, l: f32, h: f32, ve: &VueEspace) {
+        let rt = &c.rt;
+        let f = &self.f;
+        let e = ve.etat;
+        let (gauche, droite) = (page::gauche(), page::droite(l));
+        let (haut, bas) = (page::PAGE_Y, h - statut_h());
+        if let Some(o) = e.out_confirm {
+            let largeur = droite - gauche - 16.0;
+            self.couleur(c, &BLANC);
+            self.texte(c, &f.volet, "Lancer cet outil ?", rect(gauche, haut + 50.0, largeur, 22.0));
+            self.texte(c, &f.liste, o.libelle(), rect(gauche, haut + 94.0, largeur, 26.0));
+            self.couleur(c, &BLANC_FAIBLE);
+            self.texte(c, &f.petit, o.detail(), rect(gauche, haut + 122.0, largeur, 20.0));
+            let [a, b] = o.avertissement();
+            self.couleur(c, &BLANC_DOUX);
+            self.texte(c, &f.petit, a, rect(gauche, haut + 168.0, largeur, 40.0));
+            self.texte(c, &f.petit, b, rect(gauche, haut + 210.0, largeur, 40.0));
+            if o.eleve() {
+                self.couleur(c, &ACCENT);
+                self.texte(c, &f.petit, "Windows demande l'autorisation (UAC) ; refusez-la pour tout laisser en place.", rect(gauche, haut + 252.0, largeur, 20.0));
+            }
+            let reste = (net_bouton(l, h, espace::NET_CONFIRMER).left - gauche - 16.0).max(40.0);
+            self.couleur(c, &ACCENT);
+            self.texte(c, &f.petit, "ENTRÉE lance · ÉCHAP annule", rect(gauche, bas - 22.0, reste, 18.0));
+            self.bouton_nettoyage(c, app, espace::NET_CONFIRMER, net_bouton(l, h, espace::NET_CONFIRMER), "LANCER", true, true);
+            self.bouton_nettoyage(c, app, espace::NET_ANNULER, net_bouton(l, h, espace::NET_ANNULER), "ANNULER", false, true);
+            return;
+        }
+        let sous_titre = match e.out_vue.message.as_deref() {
+            Some(m) => m.to_string(),
+            None => "Rien ne part sur un seul geste : ENTRÉE ouvre une carte qui dit la conséquence".to_string(),
+        };
+        let lignes: Vec<(String, String, String, bool)> = espace::outils::OUTILS
+            .iter()
+            .map(|o| (o.libelle().to_string(), o.detail().to_string(), if o.eleve() { "ADMIN" } else { "" }.to_string(), false))
+            .collect();
+        self.dessiner_liste_simple(c, l, h, ve, &sous_titre, &e.out_vue, &lignes);
+        self.bouton_nettoyage(c, app, espace::NET_SUPPRIMER, net_bouton(l, h, espace::NET_SUPPRIMER), "LANCER", true, true);
+        rt.PopAxisAlignedClip();
+    }
+
+    /// Confirmation avant de lancer un désinstalleur : le programme, ce qui va se passer, et l'avertissement de Windows
+    unsafe fn dessiner_confirmation_programme(&self, c: &Cible2D, app: &App, l: f32, h: f32, p: &espace::programmes::Programme) {
+        let f = &self.f;
+        let (gauche, droite) = (page::gauche(), page::droite(l));
+        let (haut, bas) = (page::PAGE_Y, h - statut_h());
+        let largeur = droite - gauche - 16.0;
+        let store = p.source == espace::programmes::Source::Store;
+        self.couleur(c, &BLANC);
+        self.texte(c, &f.volet, if store { "Retirer cette appli du Store ?" } else { "Lancer le désinstalleur ?" }, rect(gauche, haut + 50.0, largeur, 22.0));
+        self.texte(c, &f.liste, &p.nom, rect(gauche, haut + 94.0, largeur, 26.0));
+        let detail = [p.editeur.as_str(), p.version.as_str()].iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join(" · ");
+        self.couleur(c, &BLANC_FAIBLE);
+        self.texte(c, &f.petit, &detail, rect(gauche, haut + 122.0, largeur, 20.0));
+        let taille = p.octets.map_or("taille non déclarée".to_string(), systeme::taille);
+        self.texte(c, &f.petit, &taille, rect(gauche, haut + 144.0, largeur, 20.0));
+        self.couleur(c, &BLANC_DOUX);
+        if store {
+            self.texte(c, &f.petit, "Windows va retirer le paquet pour votre compte (Remove-AppxPackage) : c'est Windows qui le fait, pas SpaceFiles.", rect(gauche, haut + 180.0, largeur, 40.0));
+            if p.systeme {
+                self.couleur(c, &ACCENT);
+                self.texte(c, &f.petit, "ATTENTION : appli de Windows ou de Microsoft. Certaines sont réclamées par le système ; on les réinstalle depuis le Store.", rect(gauche, haut + 220.0, largeur, 40.0));
+            } else {
+                self.texte(c, &f.petit, "Elle se réinstalle depuis le Store ; ses données locales sont perdues.", rect(gauche, haut + 220.0, largeur, 40.0));
+            }
+        } else {
+            self.texte(c, &f.petit, "Le désinstalleur officiel de l'éditeur va s'ouvrir : c'est lui qui retire le programme, pas SpaceFiles.", rect(gauche, haut + 180.0, largeur, 40.0));
+            self.texte(c, &f.petit, "Windows peut demander l'autorisation (UAC). Annulez dans sa fenêtre pour tout laisser en place.", rect(gauche, haut + 220.0, largeur, 40.0));
+        }
+        self.couleur(c, &BLANC_FAIBLE);
+        let cmd = if store { p.cle.as_str() } else { p.desinstaller.as_str() };
+        self.texte(c, &f.petit, cmd, rect(gauche, haut + 262.0, largeur, 40.0));
+        let reste = (net_bouton(l, h, espace::NET_CONFIRMER).left - gauche - 16.0).max(40.0);
+        self.couleur(c, &ACCENT);
+        self.texte(c, &f.petit, "ENTRÉE lance · ÉCHAP annule", rect(gauche, bas - 22.0, reste, 18.0));
+        self.bouton_nettoyage(c, app, espace::NET_CONFIRMER, net_bouton(l, h, espace::NET_CONFIRMER), "LANCER", true, true);
+        self.bouton_nettoyage(c, app, espace::NET_ANNULER, net_bouton(l, h, espace::NET_ANNULER), "ANNULER", false, true);
+    }
+
+    /// Carte des restes d'un programme désinstallé (E6) : chaque dossier ou clé trouvé dans la liste blanche, case décochée
+    /// au départ ; ESPACE coche, ENTRÉE supprime (dossiers vers la Corbeille, clés après un export .reg de sauvegarde)
+    unsafe fn dessiner_restes_programme(&self, c: &Cible2D, app: &App, l: f32, h: f32, liste: &[(espace::restes::Reste, bool)], focus: usize, message: Option<&str>) {
+        let f = &self.f;
+        let rt = &c.rt;
+        let (gauche, droite) = (page::gauche(), page::droite(l));
+        let (haut, bas) = (page::PAGE_Y, h - statut_h());
+        let largeur = droite - gauche - 16.0;
+        self.couleur(c, &BLANC);
+        self.texte(c, &f.volet, "Restes trouvés après la désinstallation", rect(gauche, haut + 50.0, largeur, 22.0));
+        self.couleur(c, &BLANC_FAIBLE);
+        self.texte(c, &f.petit, message.unwrap_or("Rien n'est coché : choisissez ce qu'il faut supprimer. Vérifiez chaque chemin."), rect(gauche, haut + 76.0, largeur, 20.0));
+        let liste_y = haut + 104.0;
+        for (k, (reste, coche)) in liste.iter().enumerate() {
+            let y = liste_y + k as f32 * NET_PAS;
+            if y + NET_PAS > bas - 48.0 {
+                break;
+            }
+            let fond = D2D1_ROUNDED_RECT { rect: rect(gauche - 8.0, y, droite - gauche + 16.0, NET_PAS - 4.0), radiusX: RAYON_PETIT, radiusY: RAYON_PETIT };
+            if k == focus {
+                self.couleur_ou(c, &SELECTION, &SELECTION_CLAIR);
+                rt.FillRoundedRectangle(&fond, &c.pinceau);
+            }
+            let case = D2D1_ROUNDED_RECT { rect: rect(gauche, y + 12.0, 18.0, 18.0), radiusX: RAYON_PETIT, radiusY: RAYON_PETIT };
+            if *coche {
+                self.couleur(c, &ACCENT);
+                rt.FillRoundedRectangle(&case, &c.pinceau);
+            } else {
+                self.couleur(c, &BLANC_FAIBLE);
+                rt.DrawRoundedRectangle(&case, &c.pinceau, 1.5, None);
+            }
+            let (titre, detail) = match reste {
+                espace::restes::Reste::Dossier(d) => ("DOSSIER · Corbeille, récupérable".to_string(), d.display().to_string()),
+                espace::restes::Reste::Cle(k) => ("CLÉ DU REGISTRE · sauvegarde .reg avant suppression".to_string(), format!("HKCU\\{k}")),
+            };
+            self.couleur(c, &BLANC);
+            self.texte(c, &f.liste, &titre, rect(gauche + 32.0, y + 2.0, largeur - 32.0, 24.0));
+            self.couleur(c, &BLANC_FAIBLE);
+            self.texte(c, &f.petit, &detail, rect(gauche + 32.0, y + 26.0, largeur - 32.0, 20.0));
+        }
+        let reste = (net_bouton(l, h, espace::NET_CONFIRMER).left - gauche - 16.0).max(40.0);
+        self.couleur(c, &ACCENT);
+        self.texte(c, &f.petit, "ESPACE coche · ENTRÉE supprime les cochés · ÉCHAP annule", rect(gauche, bas - 22.0, reste, 18.0));
+        let n = liste.iter().filter(|x| x.1).count();
+        self.bouton_nettoyage(c, app, espace::NET_CONFIRMER, net_bouton(l, h, espace::NET_CONFIRMER), "SUPPRIMER", true, n > 0);
+        self.bouton_nettoyage(c, app, espace::NET_ANNULER, net_bouton(l, h, espace::NET_ANNULER), "ANNULER", false, true);
+    }
+
     /// Bouton de la page NETTOYAGE : fond de sélection, fondu de survol, texte centré ; `accent` pour celui qui supprime
     /// pour de bon, `actif` faux quand le bouton n'a rien à faire pour l'instant (texte atténué)
     unsafe fn bouton_nettoyage(&self, c: &Cible2D, app: &App, k: usize, r: D2D_RECT_F, libelle: &str, accent: bool, actif: bool) {
@@ -6849,7 +8061,7 @@ impl Rendu {
             self.texte(c, &f.petit_droite, &systeme::taille(cat.octets), rect(x_taille, y, taille_l, pas - 4.0));
         }
         // Total et touches, en bas de page ; l'accent n'est que sur l'action qui supprime
-        let total = format!("Total : {}", systeme::taille(espace::nettoyage::total(choisies)));
+        let total = format!("Total : {}", espace::nettoyage::resume_totaux(choisies, &systeme::taille));
         // Les deux boutons sont à droite ; le total et le rappel des touches à gauche, sur la largeur qui reste
         let reste = (net_bouton(l, h, espace::NET_CONFIRMER).left - gauche - 16.0).max(40.0);
         self.couleur(c, &BLANC_DOUX);
@@ -7288,9 +8500,9 @@ impl Rendu {
             }
             None => {
                 let aide = if formulaire.is_some() {
-                    "TAB / ↑↓ : CHAMP SUIVANT · ← → : GENRE · ENTREE : AJOUTER · ECHAP : ANNULER"
+                    "TAB / ↑↓ : CHAMP SUIVANT · ← → : GENRE · ENTRÉE : AJOUTER · ÉCHAP : ANNULER"
                 } else {
-                    "↑↓ : CHOISIR · ENTREE / ESPACE : CHANGER · ← → : VALEUR · TAB : CATÉGORIE · SUPPR : RETIRER · ECHAP : RETOUR"
+                    "↑↓ : CHOISIR · ENTRÉE / ESPACE : CHANGER · ← → : VALEUR · TAB : CATÉGORIE · SUPPR : RETIRER · ÉCHAP : RETOUR"
                 };
                 self.aide(c, aide, zone, Pose::Gauche, &BLANC_DOUX);
             }
@@ -7308,7 +8520,7 @@ impl Rendu {
     unsafe fn dessiner_formulaire(&self, c: &Cible2D, app: &App, l: f32, h: f32, fo: &page::Formulaire, vue: &Vue) {
         let rt = &c.rt;
         let f = &self.f;
-        self.couleur(c, &rgba(0, 0, 0, 0.55));
+        self.couleur(c, &VOILE_MODAL_LOT);
         rt.FillRectangle(&rect(0.0, HAUTEUR_TITRE + 1.0, l, h - HAUTEUR_TITRE - 1.0), &c.pinceau);
         let carte = page::carte_formulaire(l, h);
         let arrondi = D2D1_ROUNDED_RECT { rect: carte, radiusX: RAYON_GRAND, radiusY: RAYON_GRAND };
@@ -7330,7 +8542,7 @@ impl Rendu {
             let survole = app.survol == Cible::Champ(k);
             let utile = k == page::F_GENRE || fo.champ_utile(k);
             let titre = if k == page::F_GENRE { "Genre" } else { page::CHAMPS[k - 1] };
-            self.couleur(c, if focus { &BLANC } else if utile { &BLANC_DOUX } else { &BLANC_TRES_FAIBLE });
+            self.couleur(c, if focus { &BLANC } else if utile { &BLANC_DOUX } else { &DESACTIVE });
             self.texte(c, &f.petit, titre, rect(z.left, z.top, libelle_w, z.bottom - z.top));
             let champ = rect(z.left + libelle_w, z.top + 2.0, z.right - z.left - libelle_w, z.bottom - z.top - 4.0);
             if k == page::F_GENRE {
@@ -7383,11 +8595,11 @@ impl Rendu {
         // Aide selon le genre, puis l'erreur éventuelle
         let y = carte.top + 64.0 + 5.0 * page::FORM_LIGNE;
         let aide = match fo.sorte {
-            crate::reglages::Sorte::Zima => "ADRESSE VIDE : ZIMAOS EST CHERCHE SUR LE RESEAU · A DISTANCE : L'ADRESSE ZIMA (ZEROTIER)",
+            crate::reglages::Sorte::Zima => "ADRESSE VIDE : ZIMAOS EST CHERCHE SUR LE RÉSEAU · A DISTANCE : L'ADRESSE ZIMA (ZEROTIER)",
             crate::reglages::Sorte::Smb => "NAS, AUTRE PC, BOX : SES DOSSIERS PARTAGES APPARAISSENT DANS SERVEURS",
             crate::reglages::Sorte::WebDav => "NEXTCLOUD, OWNCLOUD, NAS : PAR LE CLIENT WEBDAV DE WINDOWS",
-            crate::reglages::Sorte::Sftp => "SERVEUR SSH : CLE SSH SEULEMENT (AGENT OU ~/.SSH), PARCOURU EN LECTURE",
-            crate::reglages::Sorte::Dossier => "N'IMPORTE QUEL DOSSIER : GOOGLE DRIVE, LECTEUR RESEAU, CLE USB…",
+            crate::reglages::Sorte::Sftp => "SERVEUR SSH : CLÉ SSH SEULEMENT (AGENT OU ~/.SSH), PARCOURU EN LECTURE",
+            crate::reglages::Sorte::Dossier => "N'IMPORTE QUEL DOSSIER : GOOGLE DRIVE, LECTEUR RÉSEAU, CLÉ USB…",
         };
         let w = carte.right - carte.left - 48.0;
         self.couleur(c, &BLANC_DOUX);
@@ -7428,9 +8640,217 @@ impl Rendu {
     }
 }
 
+/// Vignettes converties gardées par cible Direct2D ; au-delà, on évince la moitié la plus ancienne
+const PLAFOND_VIGNETTES: usize = 500;
+/// Images reçues et pas encore converties : au-delà, on les oublie (elles seront redemandées si besoin)
+const PLAFOND_IMAGES_EN_ATTENTE: usize = 200;
+/// Marqueurs « ce fichier n'a pas de vignette » : sans pixels, donc un plafond plus large
+const PLAFOND_MARQUEURS_SANS_VIGNETTE: usize = 2000;
+
+/// Chemins à évincer : au plus `combien` des entrées les plus anciennes, jamais celles utilisées à l'image `courante`
+/// (elles sont dessinées maintenant ; les évincer ferait clignoter la grille) ni celles de l'image précédente : l'éviction a lieu
+/// au milieu d'une image, et une vignette visible pas encore dessinée dans celle-ci porte encore l'usage `courante - 1`.
+/// Fonction pure, sans Direct2D.
+fn plus_anciennes(usages: &[(String, u64)], courante: u64, combien: usize) -> Vec<String> {
+    let mut candidates: Vec<&(String, u64)> = usages.iter().filter(|(_, u)| u.saturating_add(1) < courante).collect();
+    candidates.sort_by_key(|(_, u)| *u);
+    candidates.into_iter().take(combien).map(|(k, _)| k.clone()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Chaque genre de la carte du disque a une teinte sombre dans `theme::GENRES`, donc une version claire (S7-01) : un
+    /// dixième genre oublié dans la table resterait sombre en thème clair
+    #[test]
+    fn chaque_genre_de_la_carte_a_une_variante_claire() {
+        for g in espace::analyse::GENRES {
+            let c = couleur_genre(g, 1.0);
+            let trouve = crate::theme::GENRES.iter().find(|(_, sombre, _)| (sombre.r, sombre.g, sombre.b) == (c.r, c.g, c.b));
+            let (nom, _, clair) = trouve.unwrap_or_else(|| panic!("genre {} sans entrée dans theme::GENRES", g.libelle()));
+            assert!((clair.r, clair.g, clair.b) != (c.r, c.g, c.b), "genre {nom} : variante claire identique au sombre");
+        }
+    }
+
+    fn usages(v: &[(&str, u64)]) -> Vec<(String, u64)> {
+        v.iter().map(|(k, u)| (k.to_string(), *u)).collect()
+    }
+
+    #[test]
+    fn la_cible_ne_s_adapte_que_si_le_dpi_change() {
+        assert!(!dpi_a_adapter(96.0, 96.0));
+        assert!(dpi_a_adapter(96.0, 144.0));
+        assert!(dpi_a_adapter(192.0, 120.0));
+    }
+
+    /// S6-04 : refaire les formats garde l'état du rendu (vignettes reçues, demandes, mouvements), vide le cache de largeurs et
+    /// donne de nouveaux formats (adresses différentes) qui mesurent encore. DirectWrite n'a pas besoin de fenêtre.
+    #[test]
+    fn reconstruire_les_formats_garde_l_etat_et_vide_le_cache() {
+        let Ok(mut r) = Rendu::nouveau() else { return };
+        r.recevoir_vignette("a.png".to_string(), None);
+        r.demandees.borrow_mut().insert("b.png".to_string());
+        let avant = r.mesurer("Bonjour", &r.f.liste);
+        assert!(avant > 0.0);
+        assert!(r.largeurs.borrow().total > 0);
+        let adresse = r.f.liste.as_raw() as usize;
+        assert!(r.reconstruire_formats().is_ok());
+        assert_eq!(r.largeurs.borrow().total, 0, "le cache de largeurs est vidé");
+        assert_ne!(r.f.liste.as_raw() as usize, adresse, "nouveaux formats");
+        assert!(r.images.borrow().contains_key("a.png"), "vignette reçue conservée");
+        assert!(r.demandees.borrow().contains("b.png"), "demande conservée");
+        // Pas d'égalité des mesures : l'échelle de texte est globale et peut changer entre deux constructions (tests en parallèle)
+        assert!(r.mesurer("Bonjour", &r.f.liste) > 0.0, "les nouveaux formats mesurent");
+    }
+
+    #[test]
+    fn le_cache_de_largeur_ne_mesure_qu_une_fois_par_texte_et_par_format() {
+        let mut c = CacheLargeurs::default();
+        let mut appels = 0;
+        for _ in 0..3 {
+            assert_eq!(c.obtenir(1, "abc", || { appels += 1; Some(12.5) }), 12.5);
+        }
+        assert_eq!(appels, 1, "les deux relectures viennent du cache");
+        // Un autre format (ou un autre texte) se mesure à part
+        assert_eq!(c.obtenir(2, "abc", || { appels += 1; Some(20.0) }), 20.0);
+        assert_eq!(c.obtenir(1, "abd", || { appels += 1; Some(7.0) }), 7.0);
+        assert_eq!(appels, 3);
+    }
+
+    fn utf16(t: &str) -> Vec<u16> {
+        t.encode_utf16().collect()
+    }
+
+    #[test]
+    fn le_cache_de_mises_en_page_rend_ce_qu_il_a_garde_pour_la_meme_cle_seulement() {
+        let mut c = CacheMises::<u32>::default();
+        let w = utf16("fichier-000001.txt");
+        assert_eq!(c.obtenir(1, 10, 20, w.iter().copied()), None);
+        c.garder(1, 10, 20, w.clone().into(), 7);
+        assert_eq!(c.obtenir(1, 10, 20, w.iter().copied()), Some(7));
+        // Autre format, autre zone ou autre texte : rien
+        assert_eq!(c.obtenir(2, 10, 20, w.iter().copied()), None);
+        assert_eq!(c.obtenir(1, 11, 20, w.iter().copied()), None);
+        assert_eq!(c.obtenir(1, 10, 21, w.iter().copied()), None);
+        assert_eq!(c.obtenir(1, 10, 20, utf16("fichier-000002.txt").into_iter()), None);
+        c.vider();
+        assert_eq!(c.obtenir(1, 10, 20, w.iter().copied()), None, "vidé");
+    }
+
+    #[test]
+    fn le_cache_de_mises_en_page_est_borne_et_garde_ce_qui_vient_de_servir() {
+        let mut c = CacheMises::<usize>::default();
+        let demi = CacheMises::<usize>::DEMI;
+        let premier = utf16("t0");
+        c.garder(1, 0, 0, premier.clone().into(), 0);
+        for i in 1..(demi * 5) {
+            c.garder(1, 0, 0, utf16(&format!("t{i}")).into(), i);
+            // Le premier texte sert à chaque image : il survit à toutes les bascules de génération
+            assert_eq!(c.obtenir(1, 0, 0, premier.iter().copied()), Some(0), "perdu au tour {i}");
+            assert!(c.len() <= 2 * demi, "plafond dépassé : {}", c.len());
+        }
+        // Un texte qui n'a pas servi depuis deux générations est jeté
+        assert_eq!(c.obtenir(1, 0, 0, utf16("t1").into_iter()), None);
+    }
+
+    #[test]
+    fn le_cache_de_largeur_est_borne_et_ne_retient_pas_un_echec() {
+        let mut c = CacheLargeurs::default();
+        for i in 0..(CacheLargeurs::MAX + 10) {
+            c.obtenir(1, &format!("t{i}"), || Some(1.0));
+        }
+        assert!(c.total <= CacheLargeurs::MAX, "vidé au-delà de la borne : {}", c.total);
+        assert_eq!(c.obtenir(1, "rate", || None), 0.0);
+        let mut appels = 0;
+        c.obtenir(1, "rate", || { appels += 1; Some(3.0) });
+        assert_eq!(appels, 1, "un échec n'est pas mémorisé");
+        c.vider();
+        assert_eq!(c.total, 0);
+        c.obtenir(1, "x", || { appels += 1; Some(1.0) });
+        assert_eq!(appels, 2, "vidé : on remesure");
+    }
+
+    #[test]
+    fn les_colonnes_miller_disent_lecture_erreur_et_vide() {
+        use crate::app::EtatColonne;
+        assert_eq!(message_colonne_miller(&EtatColonne::Lecture, true, true), Some(("LECTURE…".to_string(), false)));
+        assert_eq!(message_colonne_miller(&EtatColonne::Lecture, false, false), Some(("LECTURE…".to_string(), false)));
+        assert_eq!(message_colonne_miller(&EtatColonne::Echec("ACCÈS REFUSÉ".into()), true, true), Some(("ACCÈS REFUSÉ".to_string(), true)));
+        assert_eq!(message_colonne_miller(&EtatColonne::Repos, true, true), Some(("VIDE".to_string(), false)));
+        // Le parent n'est jamais annoncé vide ; une colonne remplie ne dit rien
+        assert_eq!(message_colonne_miller(&EtatColonne::Repos, true, false), None);
+        assert_eq!(message_colonne_miller(&EtatColonne::Repos, false, true), None);
+    }
+
+    #[test]
+    fn le_volet_d_apercu_annonce_l_indisponibilite_apres_le_delai() {
+        use std::time::Duration;
+        assert_eq!(message_apercu_absent(None), "…");
+        assert_eq!(message_apercu_absent(Some(Duration::ZERO)), "…");
+        assert_eq!(message_apercu_absent(Some(DELAI_APERCU_INDISPONIBLE - Duration::from_millis(1))), "…");
+        assert_eq!(message_apercu_absent(Some(DELAI_APERCU_INDISPONIBLE)), "APERÇU INDISPONIBLE");
+        assert_eq!(message_apercu_absent(Some(Duration::from_secs(60))), "APERÇU INDISPONIBLE");
+    }
+
+    #[test]
+    fn l_ancien_apercu_n_est_montre_que_pendant_le_delai_de_grace() {
+        use std::time::Duration;
+        let a = Apercu { numero: 3, nom: String::new(), icone: crate::icones::pour_extension("png"), image: None, texte: None, numeroter: false, infos: Vec::new(), teintes: Vec::new() };
+        // Même numéro que la demande : toujours montré
+        assert!(apercu_a_montrer(Some(&a), 3, Some(Duration::from_secs(9))).is_some());
+        // Demande d'un autre élément pas encore partie, ou partie depuis peu : l'ancien reste (pas de clignotement)
+        assert!(apercu_a_montrer(Some(&a), 4, None).is_some());
+        assert!(apercu_a_montrer(Some(&a), 4, Some(DELAI_GRACE_APERCU - Duration::from_millis(1))).is_some());
+        // Au-delà : on n'affiche plus l'élément précédent, le volet dit « … » puis « APERÇU INDISPONIBLE »
+        assert!(apercu_a_montrer(Some(&a), 4, Some(DELAI_GRACE_APERCU)).is_none());
+        assert!(apercu_a_montrer(Some(&a), 4, Some(DELAI_APERCU_INDISPONIBLE)).is_none());
+        assert!(DELAI_GRACE_APERCU < DELAI_APERCU_INDISPONIBLE);
+    }
+
+    #[test]
+    fn la_galerie_distingue_l_echec_de_decodage_de_l_absence_d_apercu() {
+        let icone = crate::icones::pour_extension("png");
+        let mut g = Galerie::vierge(1, "a.png".into(), String::new(), icone, Some("chemin.png".into()), "png".into());
+        g.charge = true;
+        assert_eq!(message_sans_image(&g), "APERÇU ILLISIBLE");
+        let sans = Galerie::vierge(2, "b".into(), String::new(), icone, None, String::new());
+        assert_eq!(message_sans_image(&sans), "PAS D'APERÇU");
+    }
+
+    #[test]
+    fn l_astuce_de_filtres_nomme_les_filtres() {
+        assert!(ASTUCE_FILTRES.starts_with("FILTRES : ") && ASTUCE_FILTRES.contains("EXT:PDF") && !ASTUCE_FILTRES.contains("RÉSULTAT"));
+    }
+
+    #[test]
+    fn l_eviction_prend_les_plus_anciennes() {
+        let u = usages(&[("a", 5), ("b", 1), ("c", 3), ("d", 2)]);
+        assert_eq!(plus_anciennes(&u, 9, 2), vec!["b".to_string(), "d".to_string()]);
+    }
+
+    #[test]
+    fn l_eviction_epargne_ce_qui_est_dessine_a_l_image_courante() {
+        let u = usages(&[("a", 9), ("b", 9), ("c", 4)]);
+        assert_eq!(plus_anciennes(&u, 9, 5), vec!["c".to_string()]);
+        assert!(plus_anciennes(&usages(&[("a", 9)]), 9, 5).is_empty());
+    }
+
+    #[test]
+    fn l_eviction_epargne_aussi_l_image_precedente() {
+        // Plus de 250 entrées récentes (courante - 1) : visibles, pas encore redessinées dans cette image
+        let mut u: Vec<(String, u64)> = (0..300).map(|i| (format!("r{i}"), 10)).collect();
+        u.extend((0..300).map(|i| (format!("p{i}"), 9)));
+        u.push(("vieille".to_string(), 3));
+        assert_eq!(plus_anciennes(&u, 10, 250), vec!["vieille".to_string()]);
+    }
+
+    #[test]
+    fn l_eviction_ne_depasse_pas_la_part_demandee() {
+        let u = usages(&[("a", 1), ("b", 2), ("c", 3)]);
+        assert_eq!(plus_anciennes(&u, 9, 0), Vec::<String>::new());
+        assert_eq!(plus_anciennes(&u, 9, 1).len(), 1);
+    }
 
     /// Une appli dont chaque section du milieu a des éléments : de quoi forcer le repli automatique
     fn app_du_volet() -> App {
@@ -7446,6 +8866,24 @@ mod tests {
         app.volet_ouv = [f32::NAN; 7];
         app.volet_defilement = 0.0;
         app
+    }
+
+    /// L'entrée « Santé du PC » reste sous Ce PC en tête du volet, dans sa partie fixe, même fenêtre basse
+    #[test]
+    fn l_entree_sante_du_pc_reste_en_tete_du_volet() {
+        let mut app = app_du_volet();
+        for bas in [1200.0, 260.0] {
+            app.volet_bas = bas;
+            let zones: Vec<Cible> = dispo_volet(&app).zones.into_iter().map(|z| z.0).collect();
+            let k = zones.iter().position(|c| *c == Cible::CePc).expect("Ce PC");
+            assert!(zones[k + 1] == Cible::EspaceVolet, "volet de {bas}");
+        }
+        let (actif, _, nom) = entete_volet(&app.emplacement, Cible::EspaceVolet);
+        assert_eq!((actif, nom), (false, "Santé du PC"));
+        assert_eq!(entete_volet(&Emplacement::Espace, Cible::EspaceVolet).0, true);
+        assert_eq!(entete_volet(&app.emplacement, Cible::CePc).2, "Ce PC");
+        // Au clavier, elle s'ouvre par Ctrl+K (le volet n'a pas de parcours clavier ligne à ligne)
+        assert!(crate::palette::commande_nommee("Espace") == Some(crate::palette::Commande::Espace));
     }
 
     /// Fenêtre haute : rien ne se replie, rien ne défile.
@@ -7761,7 +9199,7 @@ mod tests {
         assert_eq!(touches("CTRL+MAJ+P"), ["CTRL", "MAJ", "P"]);
         assert_eq!(touches("F2"), ["F2"]);
         assert_eq!(touches("CTRL+,"), ["CTRL", ","]);
-        assert_eq!(touches("ALT+FLECHE GAUCHE"), ["ALT", "FLECHE GAUCHE"]);
+        assert_eq!(touches("ALT+FLÈCHE GAUCHE"), ["ALT", "FLÈCHE GAUCHE"]);
         assert!(touches("").is_empty());
         assert_eq!(touches("CTRL++"), ["CTRL", "+"]);
         assert_eq!(touches("+"), ["+"]);
@@ -7788,18 +9226,18 @@ mod tests {
     /// Les aides inline : seuls les raccourcis passent en touches, le reste est rendu tel quel (espaces compris)
     #[test]
     fn aide_decoupee_en_texte_et_touches() {
-        assert_eq!(morceaux("ENTREE OUVRE · CTRL+F : SOUS-DOSSIERS"), [(true, "ENTREE"), (false, " OUVRE · "), (true, "CTRL+F"), (false, " : SOUS-DOSSIERS")]);
+        assert_eq!(morceaux("ENTRÉE OUVRE · CTRL+F : SOUS-DOSSIERS"), [(true, "ENTRÉE"), (false, " OUVRE · "), (true, "CTRL+F"), (false, " : SOUS-DOSSIERS")]);
         assert_eq!(morceaux("REGEX (CTRL+R) : OUI"), [(false, "REGEX ("), (true, "CTRL+R"), (false, ") : OUI")]);
         assert_eq!(morceaux("COUPER · CTRL+X"), [(false, "COUPER · "), (true, "CTRL+X")]);
         assert_eq!(morceaux("RENOMMER · F2"), [(false, "RENOMMER · "), (true, "F2")]);
         assert_eq!(morceaux("CTRL+,"), [(true, "CTRL+,")]);
-        assert_eq!(morceaux("TAB, ECHAP."), [(true, "TAB"), (false, ", "), (true, "ECHAP"), (false, ".")]);
+        assert_eq!(morceaux("TAB, ÉCHAP."), [(true, "TAB"), (false, ", "), (true, "ÉCHAP"), (false, ".")]);
         // Rien qui ressemble à une touche : un seul morceau de texte
         assert_eq!(morceaux("DOSSIER VIDE · F13 · FICHIER"), [(false, "DOSSIER VIDE · F13 · FICHIER")]);
-        assert_eq!(morceaux("TABLE ESPACES ENTREES"), [(false, "TABLE ESPACES ENTREES")]);
+        assert_eq!(morceaux("TABLE ESPACES ENTRÉES"), [(false, "TABLE ESPACES ENTRÉES")]);
         assert!(morceaux("").is_empty());
         // Concaténés, les morceaux redonnent le texte d'entrée
-        let t = "MAJ+LETTRE OU MAJ+CLIC : LES 3 SANS REPONSE · ← → : AUTRE · ECHAP : ANNULER";
+        let t = "MAJ+LETTRE OU MAJ+CLIC : LES 3 SANS RÉPONSE · ← → : AUTRE · ÉCHAP : ANNULER";
         assert_eq!(morceaux(t).iter().map(|m| m.1).collect::<String>(), t);
     }
 

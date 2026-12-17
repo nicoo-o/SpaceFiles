@@ -138,6 +138,7 @@ pub fn lire(nom: &str) -> Vec<crate::dossier::Entree> {
             let parent = if parent.len() == 2 { format!("{parent}\\") } else { parent.to_string() };
             let mut e = crate::dossier::entree_fichier(n, m.len(), m.last_write_time(), m.is_dir());
             e.ajout = m.creation_time();
+            e.nuage = crate::dossier::nuage_de_attributs(m.file_attributes());
             e.parent = Some(std::sync::Arc::from(parent.as_str()));
             Some(e)
         })

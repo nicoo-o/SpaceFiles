@@ -21,6 +21,37 @@ const CLES_MAX: usize = 256;
 /// doublons reste bornée à ce nombre)
 pub(crate) const CLES_MAX_PARTAGE: usize = 1024;
 
+/// Un objet vu comme une rangée de tableau : clé, valeur en texte
+pub(crate) type Rangee = Vec<(String, String)>;
+
+/// N27 : les `max` premiers objets d'une liste, pour l'aperçu en tableau. Une chaîne est décodée, le reste garde son écriture
+/// (un grand nombre n'est pas arrondi). La liste peut être coupée ou fautive plus loin : faux dit qu'il reste quelque chose.
+/// `None` : ce n'est pas une liste d'objets.
+pub(crate) fn rangees(o: &[u8], max: usize) -> Option<(Vec<Rangee>, bool)> {
+    let mut l = Lecteur { o, p: 0, cles_max: CLES_MAX };
+    l.espaces();
+    if l.o.get(l.p) != Some(&b'[') {
+        return None;
+    }
+    l.p += 1;
+    let mut v = Vec::new();
+    let complet = loop {
+        l.espaces();
+        match l.o.get(l.p) {
+            Some(b']') => break true,
+            Some(b'{') if v.len() < max => {}
+            _ => break false,
+        }
+        let Some(r) = l.rangee() else { break false };
+        v.push(r);
+        l.espaces();
+        if l.o.get(l.p) == Some(&b',') {
+            l.p += 1;
+        }
+    };
+    (!v.is_empty()).then_some((v, complet))
+}
+
 struct Lecteur<'a> {
     o: &'a [u8],
     p: usize,
@@ -96,6 +127,38 @@ impl Lecteur<'_> {
                 b'}' => {
                     self.p += 1;
                     return Some(Json::Objet(paires));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// L'objet sous la position, en paires de textes
+    fn rangee(&mut self) -> Option<Rangee> {
+        let mut v = Vec::new();
+        self.p += 1;
+        loop {
+            self.espaces();
+            match self.o.get(self.p)? {
+                b'}' => {
+                    self.p += 1;
+                    return Some(v);
+                }
+                b',' => self.p += 1,
+                b'"' if v.len() < CLES_MAX => {
+                    let cle = self.texte()?;
+                    self.espaces();
+                    if self.o.get(self.p) != Some(&b':') {
+                        return None;
+                    }
+                    self.p += 1;
+                    self.espaces();
+                    let debut = self.p;
+                    let valeur = match self.valeur(1)? {
+                        Json::Texte(t) => t,
+                        _ => String::from_utf8_lossy(&self.o[debut..self.p]).into_owned(),
+                    };
+                    v.push((cle, valeur));
                 }
                 _ => return None,
             }

@@ -13,6 +13,7 @@
 // (aucune E/S réseau qui bloque) ; l'appartenance à un groupe reste (le fichier peut revenir de la corbeille).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
@@ -169,7 +170,13 @@ impl Modele {
         if self.marques.is_empty() {
             return false;
         }
-        let paires: Vec<(String, String, String)> = paires.iter().map(|(a, n)| (cle(a), cle(n), n.trim().to_string())).filter(|(a, n, _)| a != n).collect();
+        // Une paire à clés égales (`a.txt` → `A.txt`) n'est pas un non-événement : la clé reste, mais `Marque.chemin` doit
+        // prendre la nouvelle casse (QFN8-n). Seules les paires strictement identiques, casse comprise, sont ignorées.
+        let paires: Vec<(String, String, String)> = paires
+            .iter()
+            .filter(|(a, n)| cle(a) != cle(n) || a.trim() != n.trim())
+            .map(|(a, n)| (cle(a), cle(n), n.trim().to_string()))
+            .collect();
         let mut deplaces: Vec<(String, String, Marque)> = Vec::new();
         for (c, m) in self.marques.iter() {
             for (a, n, n_brut) in &paires {
@@ -234,7 +241,14 @@ impl Modele {
 
     /// Lit le texte du fichier : une ligne abîmée est ignorée seule
     pub fn lire(texte: &str) -> Modele {
+        Modele::lire_comptant(texte).0
+    }
+
+    /// Comme `lire`, et dit combien de lignes ont été écartées parce qu'elles ne sont ni un groupe ni une marque lisibles
+    /// (ni vides, ni des commentaires `#`). Sert à mettre le fichier de côté avant que la prochaine écriture ne les efface (S1-16).
+    pub fn lire_comptant(texte: &str) -> (Modele, usize) {
         let mut mo = Modele::default();
+        let mut abimees = 0usize;
         for ligne in texte.trim_start_matches('\u{feff}').lines() {
             let ligne = ligne.trim_end_matches('\r');
             let champs: Vec<&str> = ligne.split('\t').collect();
@@ -243,6 +257,8 @@ impl Modele {
                     let nom = normaliser(champs[2]);
                     if let (Some(c), false) = (champs[1].chars().next(), nom.is_empty()) {
                         mo.creer_groupe(&nom, c);
+                    } else {
+                        abimees += 1;
                     }
                 }
                 Some("M") if champs.len() >= 4 && !champs[1].trim().is_empty() => {
@@ -262,10 +278,14 @@ impl Modele {
                         mo.marques.insert(cle(&m.chemin), m);
                     }
                 }
-                _ => {}
+                _ => {
+                    if !ligne.trim().is_empty() && !ligne.starts_with('#') {
+                        abimees += 1;
+                    }
+                }
             }
         }
-        mo
+        (mo, abimees)
     }
 
     /// Migration depuis les trois anciennes données : étiquettes (« N|chemin »), balises (« c|chemin »), groupes (« couleur|NOM »)
@@ -315,6 +335,8 @@ struct Etat {
     modele: Modele,
     /// Date du fichier au dernier chargement ou à la dernière écriture : une autre fenêtre l'a-t-elle changé depuis ?
     vu: Option<SystemTime>,
+    /// Dernière vérification de la date du fichier par `lire` (au plus une par seconde : `lire` sert chaque dessin)
+    verifie: std::time::Instant,
 }
 
 static ETAT: Mutex<Option<Etat>> = Mutex::new(None);
@@ -343,28 +365,99 @@ fn disparu(cle: &str) -> bool {
     disque_fixe(cle) && !std::path::Path::new(cle).exists()
 }
 
+/// Vrai quand un fichier illisible n'a pas pu être mis de côté (S1-15) : toute écriture de `marques.txt` est alors refusée, car
+/// elle passerait par-dessus ce qui est peut-être la seule copie des marques de l'utilisateur.
+static ECRITURE_BLOQUEE: AtomicBool = AtomicBool::new(false);
+
+/// Ce que le disque donne pour `marques.txt`
+enum Lecture {
+    /// Pas de fichier
+    Absent,
+    /// Fichier lu (une ligne abîmée a été écartée du modèle, mais le fichier d'origine est copié en quarantaine)
+    Lu(Modele),
+    /// Fichier trop gros ou illisible : mis de côté (ou, si cela a échoué, laissé en place et `ECRITURE_BLOQUEE` levé)
+    Inutilisable,
+}
+
+/// Met le fichier de côté sous le nom libre de `chemin_quarantaine`. `copier` : on garde l'original en place (ligne abîmée, le
+/// modèle tolérant sera réécrit juste après) ; sinon on le déplace (illisible ou trop gros). Rend `false` si l'opération échoue :
+/// l'appelant ne doit alors rien écrire par-dessus (S1-15).
+fn ecarter_fichier(p: &std::path::Path, copier: bool) -> bool {
+    let cible = chemin_quarantaine(p, |c| c.exists());
+    if copier {
+        std::fs::copy(p, &cible).is_ok()
+    } else {
+        std::fs::rename(p, &cible).is_ok()
+    }
+}
+
+/// `ecarter_fichier` avec le journal et le verrou d'écriture : tout échec de mise de côté interdit d'écrire par-dessus
+fn mettre_de_cote(p: &std::path::Path, copier: bool, pourquoi: &str) {
+    if ecarter_fichier(p, copier) {
+        ECRITURE_BLOQUEE.store(false, Ordering::SeqCst);
+        crate::journal::ecrire(crate::journal::Niveau::Avert, "marquage", &format!("marques.txt mis de cote ({pourquoi}) : copie en .abime"));
+    } else if copier {
+        // Une copie ratée ne bloque pas : l'original reste intact et sera réécrit seulement s'il est bien lu
+        ECRITURE_BLOQUEE.store(true, Ordering::SeqCst);
+        crate::journal::ecrire(crate::journal::Niveau::Erreur, "marquage", &format!("marques.txt ({pourquoi}) : copie de securite impossible, ecriture suspendue"));
+    } else {
+        ECRITURE_BLOQUEE.store(true, Ordering::SeqCst);
+        crate::journal::ecrire(crate::journal::Niveau::Erreur, "marquage", &format!("marques.txt ({pourquoi}) : mise de cote impossible, fichier laisse en place, ecriture suspendue"));
+    }
+}
+
+/// Lit `marques.txt` en mettant de côté ce qui ne doit pas être écrasé : un fichier trop gros ou illisible est déplacé, un fichier
+/// dont des lignes sont abîmées est copié avant la prochaine écriture (S1-15, S1-16). Un fichier d'une version plus récente n'est
+/// pas considéré abîmé : il n'est de toute façon jamais réécrit.
+fn lire_fichier(p: &std::path::Path) -> Lecture {
+    let Ok(meta) = std::fs::metadata(p) else { return Lecture::Absent };
+    if meta.len() > TAILLE_MAX {
+        mettre_de_cote(p, false, "trop gros");
+        return Lecture::Inutilisable;
+    }
+    let Ok(octets) = std::fs::read(p) else {
+        mettre_de_cote(p, false, "illisible");
+        return Lecture::Inutilisable;
+    };
+    let (mo, abimees) = Modele::lire_comptant(&String::from_utf8_lossy(&octets));
+    if abimees > 0 && !crate::atomique::plus_recent_que_connu(p, FORMAT, "marques") {
+        mettre_de_cote(p, true, &format!("{abimees} ligne(s) abimee(s)"));
+    }
+    Lecture::Lu(mo)
+}
+
 /// Lit `marques.txt`, ou le crée par migration. Aucun accès disque pendant les tests.
 fn charger_depuis_disque() -> Modele {
     if cfg!(test) {
         return Modele::default();
     }
     let Some(p) = chemin_fichier() else { return Modele::default() };
-    let existe = p.exists();
-    if existe {
-        let lisible = std::fs::metadata(&p).is_ok_and(|m| m.len() <= TAILLE_MAX);
-        if lisible {
-            if let Ok(octets) = std::fs::read(&p) {
-                let mut mo = Modele::lire(&String::from_utf8_lossy(&octets));
-                if mo.purger(&disparu) > 0 {
-                    sauver(&mo);
-                }
-                return mo;
+    match lire_fichier(&p) {
+        Lecture::Lu(mut mo) => {
+            if mo.purger(&disparu) > 0 {
+                sauver(&mo);
             }
+            mo
         }
-        // Fichier illisible ou trop gros : on le met de côté, jamais écrasé sans trace
-        let _ = std::fs::rename(&p, p.with_extension("txt.abime"));
+        Lecture::Absent | Lecture::Inutilisable => migrer_depuis_anciennes_donnees(&p),
     }
-    migrer_depuis_anciennes_donnees(&p)
+}
+
+/// Nombre de quarantaines gardées : au-delà, la dernière est remplacée plutôt que de remplir le dossier de données
+const QUARANTAINES_MAX: u32 = 5;
+
+/// Nom où mettre de côté un fichier de marques illisible : `marques.txt.abime`, puis `.abime2`… (ZR-10). `std::fs::rename`
+/// remplace une destination existante sous Windows : sans numéro, un second incident effaçait la première quarantaine, que le
+/// commentaire de l'appelant promet de garder. `existe` est injecté pour tester sans disque.
+fn chemin_quarantaine(p: &std::path::Path, existe: impl Fn(&std::path::Path) -> bool) -> std::path::PathBuf {
+    let nom = |n: u32| if n == 1 { "txt.abime".to_string() } else { format!("txt.abime{n}") };
+    (1..=QUARANTAINES_MAX).map(|n| p.with_extension(nom(n))).find(|c| !existe(c)).unwrap_or_else(|| p.with_extension(nom(QUARANTAINES_MAX)))
+}
+
+/// Copie `de` vers `vers` seulement si `vers` n'existe pas : la sauvegarde d'avant la migration garde le premier état, pas
+/// celui d'une migration refaite plus tard (S1-17). Rend `true` si la copie a eu lieu.
+fn sauvegarder_une_fois(de: &std::path::Path, vers: &std::path::Path) -> bool {
+    !vers.exists() && std::fs::copy(de, vers).is_ok()
 }
 
 fn migrer_depuis_anciennes_donnees(p: &std::path::Path) -> Modele {
@@ -378,7 +471,7 @@ fn migrer_depuis_anciennes_donnees(p: &std::path::Path) -> Modele {
     mo.purger(&disparu);
     // Sauvegarde de l'ancien fichier d'étiquettes, puis écriture du nouveau : si l'écriture échoue, l'ancien reste en place
     if !etiquettes.is_empty() {
-        let _ = std::fs::copy(&anciennes, p.with_file_name("etiquettes.txt.avant-marquage"));
+        sauvegarder_une_fois(&anciennes, &p.with_file_name("etiquettes.txt.avant-marquage"));
     }
     sauver(&mo);
     mo
@@ -390,6 +483,9 @@ fn sauver(mo: &Modele) {
         return;
     }
     let Some(p) = chemin_fichier() else { return };
+    if ECRITURE_BLOQUEE.load(Ordering::SeqCst) {
+        return;
+    }
     if crate::atomique::plus_recent_que_connu(&p, FORMAT, "marques") {
         return;
     }
@@ -397,13 +493,30 @@ fn sauver(mo: &Modele) {
 }
 
 fn etat(g: &mut Option<Etat>) -> &mut Etat {
-    g.get_or_insert_with(|| Etat { modele: charger_depuis_disque(), vu: date_du_fichier() })
+    g.get_or_insert_with(|| Etat { modele: charger_depuis_disque(), vu: date_du_fichier(), verifie: std::time::Instant::now() })
 }
 
-/// Lecture : le modèle tel qu'il est en mémoire (une seule prise du verrou, aucun accès disque)
+/// Lecture : le modèle en mémoire. Une fois par seconde au plus, la date du fichier est comparée à `vu` (un seul appel
+/// `metadata`, pas de lecture) : si une autre fenêtre l'a réécrit, on reprend sa version, sinon les marques posées là-bas
+/// restaient invisibles ici jusqu'à notre prochaine modification (QFN8-m). `vu` est ainsi enfin lu.
 pub fn lire<R>(f: impl FnOnce(&Modele) -> R) -> R {
     let mut g = ETAT.lock().unwrap_or_else(|e| e.into_inner());
-    f(&etat(&mut g).modele)
+    let e = etat(&mut g);
+    if !cfg!(test) && e.verifie.elapsed() >= std::time::Duration::from_secs(1) {
+        e.verifie = std::time::Instant::now();
+        let date = date_du_fichier();
+        if date.is_some() && date != e.vu {
+            if let Some(p) = chemin_fichier() {
+                if std::fs::metadata(&p).is_ok_and(|m| m.len() <= TAILLE_MAX) {
+                    if let Ok(octets) = std::fs::read(&p) {
+                        e.modele = Modele::lire(&String::from_utf8_lossy(&octets));
+                        e.vu = date;
+                    }
+                }
+            }
+        }
+    }
+    f(&e.modele)
 }
 
 /// Modification : si une autre fenêtre a réécrit le fichier depuis, on repart de sa version avant d'appliquer le changement
@@ -413,12 +526,12 @@ pub fn modifier<R>(f: impl FnOnce(&mut Modele) -> R) -> R {
     let e = etat(&mut g);
     // Relecture à chaque modification (fichier de quelques ko, écritures rares) : comparer seulement la date laissait passer
     // deux écritures dans la même granularité d'horloge de deux fenêtres, la seconde effaçant la première
+    // S1-16 : `lire_fichier` met de côté un fichier trop gros ou à lignes abîmées avant que `sauver` ne le remplace ; trop gros
+    // ou illisible, on garde le modèle en mémoire (il sera écrit dans le fichier neuf si la mise de côté a réussi)
     if !cfg!(test) {
         if let Some(p) = chemin_fichier() {
-            if std::fs::metadata(&p).is_ok_and(|m| m.len() <= TAILLE_MAX) {
-                if let Ok(octets) = std::fs::read(&p) {
-                    e.modele = Modele::lire(&String::from_utf8_lossy(&octets));
-                }
+            if let Lecture::Lu(mo) = lire_fichier(&p) {
+                e.modele = mo;
             }
         }
     }
@@ -442,6 +555,68 @@ mod tests {
 
     fn p(a: &str, b: &str) -> Vec<(String, String)> {
         vec![(a.to_string(), b.to_string())]
+    }
+
+    /// Un second fichier illisible ne remplace pas la première quarantaine (ZR-10) ; au plafond, la dernière est réutilisée
+    #[test]
+    fn la_quarantaine_ne_remplace_pas_la_precedente() {
+        // Le vrai nom du fichier (S1-14) : `marques.txt`, donc `marques.txt.abime`
+        let p = std::path::Path::new(r"C:\d\marques.txt");
+        let nom = |c: std::path::PathBuf| c.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(nom(chemin_quarantaine(p, |_| false)), "marques.txt.abime");
+        assert_eq!(nom(chemin_quarantaine(p, |c| c.ends_with("marques.txt.abime"))), "marques.txt.abime2");
+        assert_eq!(nom(chemin_quarantaine(p, |c| !c.to_string_lossy().ends_with("abime3"))), "marques.txt.abime3");
+        assert_eq!(nom(chemin_quarantaine(p, |_| true)), "marques.txt.abime5");
+    }
+
+    fn dossier_temp(nom: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("sf-marquage-{nom}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// S1-16 : seules les lignes ni vides, ni commentaires, ni lisibles comptent comme abîmées
+    #[test]
+    fn les_lignes_abimees_sont_comptees() {
+        let sain = "#format=1\r\nG\tr\tPROJET\nM\tC:\\a\tr\t-\n\n";
+        assert_eq!(Modele::lire_comptant(sain).1, 0);
+        let (mo, n) = Modele::lire_comptant("#format=1\nM\tC:\\a\tr\t-\nn'importe quoi\nM\tseul\nG\tr\n");
+        assert_eq!(n, 3);
+        assert_eq!(mo.marques.len(), 1, "la ligne saine est gardée");
+    }
+
+    /// S1-15 et S1-16 : la mise de côté copie ou déplace sans écraser la précédente, et rend `false` si elle échoue
+    #[test]
+    fn mise_de_cote_copie_deplace_et_signale_l_echec() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = dossier_temp("cote");
+        let p = d.join("marques.txt");
+        std::fs::write(&p, "abime").unwrap();
+        assert!(ecarter_fichier(&p, true));
+        assert!(p.exists() && d.join("marques.txt.abime").exists(), "copie : l'original reste");
+        assert!(ecarter_fichier(&p, false));
+        assert!(!p.exists() && d.join("marques.txt.abime2").exists(), "déplacement vers un nom libre");
+        // Échec : fichier ouvert sans partage, le renommage est refusé ; l'illisible reste en place
+        std::fs::write(&p, "illisible").unwrap();
+        let _verrou = std::fs::OpenOptions::new().read(true).share_mode(0).open(&p).unwrap();
+        assert!(!ecarter_fichier(&p, false));
+        drop(_verrou);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "illisible");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// S1-17 : la sauvegarde d'avant la migration garde le premier état
+    #[test]
+    fn la_sauvegarde_avant_marquage_n_est_ecrasee_qu_une_fois() {
+        let d = dossier_temp("avant");
+        let (a, b) = (d.join("etiquettes.txt"), d.join("etiquettes.txt.avant-marquage"));
+        std::fs::write(&a, "premier").unwrap();
+        assert!(sauvegarder_une_fois(&a, &b));
+        std::fs::write(&a, "second").unwrap();
+        assert!(!sauvegarder_une_fois(&a, &b));
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "premier");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -574,6 +749,18 @@ mod tests {
         // Un fichier sans marque ne crée rien
         assert!(!m.suivre(&p(r"C:\Docs\z.txt", r"C:\Docs\y.txt")));
         assert_eq!(m.marques.len(), 1);
+    }
+
+    #[test]
+    fn un_renommage_de_casse_seule_met_a_jour_le_chemin_memorise() {
+        let mut m = Modele::default();
+        m.basculer_etiquette(&v(&[r"C:\Docs\a.txt"]), 2);
+        assert!(m.suivre(&p(r"C:\Docs\a.txt", r"C:\Docs\A.txt")), "a.txt vers A.txt est un changement (QFN8-n)");
+        assert_eq!(m.marques.len(), 1);
+        assert_eq!(m.marques[&k(r"c:\docs\a.txt")].chemin, r"C:\Docs\A.txt");
+        assert_eq!(m.marques[&k(r"c:\docs\a.txt")].etiquette, Some(2));
+        // Une paire strictement identique ne change rien
+        assert!(!m.suivre(&p(r"C:\Docs\A.txt", r"C:\Docs\A.txt")));
     }
 
     #[test]

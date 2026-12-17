@@ -9,7 +9,7 @@ pub(crate) fn vers_session(e: &Emplacement) -> Option<String> {
         Emplacement::Serveur(h) => Some(format!("\\\\{h}")),
         Emplacement::Archive { fichier, .. } => Some(dossier::dossier_de(fichier).to_string()),
         Emplacement::Sftp { hote, chemin } => Some(sftp::adresse(hote, chemin)),
-        Emplacement::Reglages | Emplacement::Espace | Emplacement::Globale { .. } | Emplacement::Groupe(_) | Emplacement::Recents | Emplacement::Corbeille | Emplacement::Panneau | Emplacement::Doublons(_) => None,
+        Emplacement::Reglages | Emplacement::Espace | Emplacement::Globale { .. } | Emplacement::Groupe(_) | Emplacement::Recents | Emplacement::Corbeille | Emplacement::Panneau | Emplacement::Doublons(_) | Emplacement::Orphelins(_) => None,
     }
 }
 
@@ -31,8 +31,8 @@ pub(crate) fn depuis_session(s: &str) -> Option<Emplacement> {
     if !reglages::adresse_permise_maintenant(s) {
         return None;
     }
-    // Un dossier disparu depuis (clé USB retirée…) n'est pas rouvert ; un serveur l'est (il peut être lent à répondre)
-    (s.starts_with("\\\\") || s.starts_with("sftp://") || std::path::Path::new(s).is_dir()).then(|| Emplacement::dossier(s))
+    // Un dossier disparu depuis (clé USB retirée…) n'est pas rouvert ; un serveur ou un lecteur lent l'est sans essai
+    (s.starts_with("\\\\") || s.starts_with("sftp://") || lecteur_lent(s) || crate::operations::est_dossier(s)).then(|| Emplacement::dossier(s))
 }
 
 /// Ouverture sans dossier précis : selon les réglages, le dossier personnel, Ce PC ou le dernier dossier
@@ -45,6 +45,18 @@ pub(crate) fn depart_reglage(r: &reglages::Reglages) -> Emplacement {
     }
 }
 
+/// Lettre réseau, amovible ou optique présente : y chercher un dossier peut prendre des secondes, sur le fil d'interface.
+/// Une lettre sans lecteur (type 1) répond tout de suite, elle reste testée.
+fn lecteur_lent(chemin: &str) -> bool {
+    let o = chemin.as_bytes();
+    if o.len() < 2 || !o[0].is_ascii_alphabetic() || o[1] != b':' {
+        return false;
+    }
+    // SAFETY: le HSTRING vit pendant l'appel, qui ne lit que la table des lecteurs
+    let genre = unsafe { windows::Win32::Storage::FileSystem::GetDriveTypeW(&HSTRING::from(&chemin[..2])) };
+    matches!(genre, 0 | 2 | 4 | 5)
+}
+
 /// `\\hôte` seul : pas un dossier pour Windows, mais la fenêtre sait lister ses partages
 fn serveur_seul(c: &str) -> bool {
     c.strip_prefix(r"\\").is_some_and(|h| !h.is_empty() && !h.trim_end_matches('\\').contains('\\'))
@@ -54,6 +66,23 @@ fn serveur_seul(c: &str) -> bool {
 fn racine_de_lecteur(c: &str) -> bool {
     let o = c.as_bytes();
     o.len() >= 2 && o[0].is_ascii_alphabetic() && o[1] == b':' && c[2..].trim_end_matches('\\').is_empty()
+}
+
+/// `D:` (lettre et deux-points, rien d'autre) lu comme la racine `D:\` ; tout autre argument : `None`
+fn racine_de_lecteur_nue(a: &str) -> Option<String> {
+    let o = a.as_bytes();
+    (o.len() == 2 && o[0].is_ascii_alphabetic() && o[1] == b':').then(|| format!("{a}\\"))
+}
+
+/// L'argument sans espaces ni guillemets autour : la seule version que `depart()` et ses tests partagent
+fn nettoyer_argument(brut: &str) -> &str {
+    brut.trim().trim_matches('"').trim()
+}
+
+/// Ligne de commande confiée à l'Explorateur : l'argument entre guillemets, antislashs finaux doublés (`"D:\"`), sinon la
+/// racine `D:\` mangerait son guillemet fermant
+fn arguments_explorateur(a: &str) -> String {
+    crate::eco::ouvrir::citer(a)
 }
 
 /// Où ouvrir la fenêtre et quoi y sélectionner, pour `--ouvrir <chemin>` (`reveler` faux) et `--montrer <chemin>`.
@@ -84,16 +113,33 @@ pub(crate) fn resoudre_ouverture(chemin: &str, reveler: bool, est_dossier: impl 
 pub(crate) fn ouverture_demandee() -> Option<(String, Option<String>)> {
     static R: std::sync::OnceLock<Option<(String, Option<String>)>> = std::sync::OnceLock::new();
     R.get_or_init(|| {
-        let mut args = std::env::args().skip(1);
+        let mut args = arguments(1).into_iter();
         let reveler = match args.next()?.trim().trim_matches('"') {
             "--montrer" => true,
             "--ouvrir" => false,
             _ => return None,
         };
         let c = args.next().unwrap_or_default();
-        (!c.trim().is_empty()).then(|| resoudre_ouverture(&c, reveler, |p| std::path::Path::new(p).is_dir()))
+        (!c.trim().is_empty()).then(|| resoudre_ouverture(&c, reveler, crate::operations::est_dossier))
     })
     .clone()
+}
+
+/// Arguments en texte : un argument non Unicode (nom de fichier à demi-substituts UTF-16 passé par une autre application) devient
+/// du texte avec U+FFFD au lieu de faire paniquer `std::env::args()` (et, avec `panic = "abort"`, de fermer l'app sans un mot).
+/// Pure et prenant un itérateur : testée avec un vrai argument non Unicode.
+pub(crate) fn en_texte(args: impl Iterator<Item = std::ffi::OsString>) -> Vec<String> {
+    args.map(|a| a.to_string_lossy().into_owned()).collect()
+}
+
+/// Les arguments du processus à partir du rang `depuis` (0 = le nom du programme), sans jamais paniquer
+pub(crate) fn arguments(depuis: usize) -> Vec<String> {
+    en_texte(std::env::args_os().skip(depuis))
+}
+
+/// L'argument de rang `n` (0 = le nom du programme), sans jamais paniquer
+pub(crate) fn argument(n: usize) -> Option<String> {
+    std::env::args_os().nth(n).map(|a| a.to_string_lossy().into_owned())
 }
 
 /// La sorte de la première ligne de commande, jamais sa valeur : un chemin ne doit pas finir dans le journal
@@ -114,7 +160,7 @@ pub(crate) fn sorte_d_arguments(args: &[String]) -> &'static str {
 
 /// `--terminal` : la fenêtre s'ouvre avec le panneau terminal déjà ouvert (captures et essais, sans souris)
 pub(crate) fn terminal_demande() -> bool {
-    std::env::args().nth(1).is_some_and(|a| a.trim().trim_matches('"') == "--terminal")
+    argument(1).is_some_and(|a| a.trim().trim_matches('"') == "--terminal")
 }
 
 /// Arguments d'anciennes versions, acceptés et ignorés
@@ -126,14 +172,19 @@ fn est_ancien_argument(a: &str) -> bool {
 /// None : un dossier virtuel de Windows, confié à l'Explorateur. Some(None) : pas de dossier précis.
 pub(crate) fn depart() -> Option<Option<Emplacement>> {
     let profil = || std::env::var("USERPROFILE").ok().map(|c| Emplacement::dossier(&c)).unwrap_or(Emplacement::CePC);
-    let Some(arg) = std::env::args().nth(1) else { return Some(None) };
-    let a = arg.trim().trim_matches('"').trim();
+    let Some(arg) = argument(1) else { return Some(None) };
+    let a = nettoyer_argument(&arg);
     if a.is_empty() {
         return Some(None);
     }
+    // QIN-02 : le verbe `"exe" "%1"` d'un lecteur donne `"D:\"`, que le découpage standard de la ligne de commande lit
+    // `D:"` (l'antislash échappe le guillemet). Après le retrait des guillemets il reste `D:`, qui pour Windows veut dire
+    // « dossier courant du lecteur D: » et non sa racine.
+    let racine = racine_de_lecteur_nue(a);
+    let a = racine.as_deref().unwrap_or(a);
     // Arguments « un groupe » ou « un fichier à montrer dans son dossier »
     if a == "--groupe" {
-        return Some(Some(Emplacement::Groupe(std::env::args().skip(2).collect::<Vec<_>>().join(" "))));
+        return Some(Some(Emplacement::Groupe(arguments(2).join(" "))));
     }
     // `--montrer` (fichier à montrer) et `--ouvrir` (demande d'une autre application) : résolus ici, dans CE processus
     if a == "--montrer" || a == "--ouvrir" {
@@ -157,7 +208,7 @@ pub(crate) fn depart() -> Option<Option<Emplacement>> {
         return Some(Some(if reglages::adresse_permise_maintenant(a) { Emplacement::dossier(a) } else { profil() }));
     }
     if a == "--chercher" {
-        let motif: Vec<String> = std::env::args().skip(2).collect();
+        let motif: Vec<String> = arguments(2);
         return Some(Some(Emplacement::Globale { motif: motif.join(" ") }));
     }
     let u = a.to_uppercase();
@@ -171,12 +222,12 @@ pub(crate) fn depart() -> Option<Option<Emplacement>> {
     }
     // `\\serveur` seul n'est pas un dossier pour Windows, mais nous savons lister ses partages
     let serveur = a.strip_prefix("\\\\").is_some_and(|h| !h.is_empty() && !h.trim_end_matches('\\').contains('\\'));
-    if serveur || std::path::Path::new(a).is_dir() {
+    if serveur || crate::operations::est_dossier(a) {
         return Some(Some(Emplacement::dossier(a)));
     }
     // Archive (zip, 7z…) : parcourue comme un dossier
     let ext = a.rsplit_once('.').map(|(_, e)| e.to_uppercase()).unwrap_or_default();
-    if archive::est_archive(&ext) && std::path::Path::new(a).is_file() {
+    if archive::est_archive(&ext) && crate::operations::est_fichier(a) {
         return Some(Some(Emplacement::Archive { fichier: a.to_string(), interne: String::new() }));
     }
     // Panneau de configuration, Corbeille, bibliothèques, .zip… : confiés à l'Explorateur lui-même.
@@ -187,7 +238,7 @@ pub(crate) fn depart() -> Option<Option<Emplacement>> {
             None,
             None,
             &HSTRING::from(format!(r"{windows}\explorer.exe")),
-            &HSTRING::from(format!("\"{a}\"")),
+            &HSTRING::from(arguments_explorateur(a)),
             None,
             SW_SHOWNORMAL,
         );
@@ -195,8 +246,27 @@ pub(crate) fn depart() -> Option<Option<Emplacement>> {
     None
 }
 
-/// Icône en points (assets/spacefiles.ico, images PNG) : on prend la plus petite image au moins aussi grande
+/// Icônes déjà créées, par taille (poignée gardée en `isize` : `HICON` n'est pas `Send`). S1-21 : chaque appel créait un nouvel
+/// `HICON` que personne ne détruisait. Elles sont créées une fois par taille et gardées pour toute la vie du processus, sans
+/// `DestroyIcon` : la classe de fenêtre et `WM_SETICON` les utilisent jusqu'à la fermeture, et en détruire une encore affichée
+/// laisserait une icône invalide dans la barre des tâches. Une création qui échoue n'est pas retenue (elle sera retentée).
+static ICONES: std::sync::Mutex<Vec<(i32, isize)>> = std::sync::Mutex::new(Vec::new());
+
+/// Icône en points (assets/spacefiles.ico, images PNG) : on prend la plus petite image au moins aussi grande. Une seule icône par
+/// taille et par processus (voir `ICONES`) : ne jamais la détruire.
 pub(crate) fn icone(taille: i32) -> HICON {
+    let mut cache = ICONES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, h)) = cache.iter().find(|(t, _)| *t == taille) {
+        return HICON(h as *mut _);
+    }
+    let h = creer_icone(taille);
+    if !h.is_invalid() {
+        cache.push((taille, h.0 as isize));
+    }
+    h
+}
+
+fn creer_icone(taille: i32) -> HICON {
     const ICO: &[u8] = include_bytes!("../../assets/spacefiles.ico");
     let mot = |i: usize| u32::from_le_bytes([ICO[i], ICO[i + 1], ICO[i + 2], ICO[i + 3]]) as usize;
     let nombre = u16::from_le_bytes([ICO[4], ICO[5]]) as usize;
@@ -305,7 +375,7 @@ pub(crate) fn marqueur_signale_plantage(contenu: Option<&str>, vivant: &dyn Fn(u
     contenu.is_some_and(|c| !pids_du_marqueur(c).into_iter().any(vivant))
 }
 
-fn processus_vivant(pid: u32) -> bool {
+pub(crate) fn processus_vivant(pid: u32) -> bool {
     use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     // SAFETY: le handle ouvert ici est fermé avant de sortir ; GetExitCodeProcess n'écrit que dans `code`
     unsafe {
@@ -341,6 +411,7 @@ pub(crate) fn poser_marqueur() {
 
 /// Fermeture normale (ou fin de session Windows) : notre processus sort du marqueur, le fichier part avec le dernier
 pub(crate) fn lever_marqueur() {
+    crate::secours::reussir();
     let Some(c) = chemin_marqueur() else { return };
     let reste = marqueur_sans(&std::fs::read_to_string(&c).unwrap_or_default(), std::process::id());
     if reste.is_empty() {
@@ -389,6 +460,24 @@ mod tests {
     }
     fn d(c: &str) -> Emplacement {
         Emplacement::dossier(c)
+    }
+
+    /// QIN-02 : `D:"` (reste du découpage de `"D:\"`) et `D:` deviennent `D:\` ; le reste n'est pas touché
+    #[test]
+    fn racine_de_lecteur_depuis_un_argument_coupe() {
+        let nettoye = nettoyer_argument;
+        assert_eq!(racine_de_lecteur_nue(nettoye("D:\"")).as_deref(), Some("D:\\"));
+        assert_eq!(racine_de_lecteur_nue("D:").as_deref(), Some("D:\\"));
+        assert_eq!(racine_de_lecteur_nue("c:").as_deref(), Some("c:\\"));
+        for a in ["D:\\", "D:\\dossier", "D:x", "1:", ":", "D", "", "--groupe", "é:"] {
+            assert_eq!(racine_de_lecteur_nue(a), None, "{a:?}");
+        }
+    }
+
+    #[test]
+    fn la_racine_confiee_a_l_explorateur_double_ses_antislashs_finaux() {
+        assert_eq!(arguments_explorateur("D:\\"), "\"D:\\\\\"");
+        assert_eq!(arguments_explorateur("::{645FF040-5081-101B-9F08-00AA002F954E}"), "\"::{645FF040-5081-101B-9F08-00AA002F954E}\"");
     }
 
     #[test]
@@ -452,6 +541,21 @@ mod tests {
         for a in [&v(&["--ouvrir", "secret-abc"])[..], &v(&["secret-abc"])[..], &v(&["--groupe", "secret-abc"])[..]] {
             assert!(!sorte_d_arguments(a).contains("secret"));
         }
+    }
+
+    /// Un argument non Unicode (demi-substitut UTF-16 isolé) ne doit pas paniquer : il devient du texte avec U+FFFD
+    #[test]
+    fn un_argument_non_unicode_ne_panique_pas() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        let mauvais = OsString::from_wide(&[0x43, 0x3A, 0x5C, 0xD800, 0x61]); // « C:\ », demi-substitut seul, « a »
+        assert!(mauvais.to_str().is_none(), "l'argument de test doit bien être non Unicode");
+        let v = en_texte(vec![OsString::from("--ouvrir"), mauvais].into_iter());
+        assert_eq!(v[0], "--ouvrir");
+        assert_eq!(v[1], "C:\\\u{FFFD}a");
+        assert_eq!(sorte_d_arguments(&v), "--ouvrir");
+        // Les lecteurs du vrai processus n'ont jamais paniqué non plus (arguments du binaire de test)
+        let _ = (arguments(1), argument(1));
     }
 
     #[test]

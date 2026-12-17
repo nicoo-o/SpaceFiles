@@ -17,7 +17,9 @@ pub(crate) unsafe fn menu_windows(hwnd: HWND, cible: Cible, x: i32, y: i32) {
     if chemins.is_empty() && fond.is_none() {
         return;
     }
-    let r = coquille::menu(hwnd, &chemins, fond, x, y, touche(VK_SHIFT));
+    // N1 : chez les orphelins, « Supprimer » du menu Windows passe par la carte et la revérification
+    let orphelins = matches!(f.app.emplacement, Emplacement::Orphelins(_));
+    let r = coquille::menu(hwnd, &chemins, fond, x, y, touche(VK_SHIFT), orphelins);
     let Some(f) = etat_de(hwnd) else { return };
     match r {
         // Une relecture du dossier pendant le menu peut avoir déplacé la sélection : renommer l'élément voisin serait pire que ne rien faire
@@ -25,9 +27,18 @@ pub(crate) unsafe fn menu_windows(hwnd: HWND, cible: Cible, x: i32, y: i32) {
             if f.app.chemins_choisis() == chemins {
                 f.app.commencer_renommage()
             } else {
-                f.app.annoncer("LA LISTE A CHANGE PENDANT LE MENU : RENOMMEZ A NOUVEAU (F2)", true)
+                f.app.annoncer("LA LISTE A CHANGÉ PENDANT LE MENU : RENOMMEZ À NOUVEAU (F2)", true)
             }
         }
+        // Menu réduit (extension Windows lente) : la suppression passe par la corbeille de l'application, avec Annuler
+        Ok(coquille::Choix::Supprimer) => {
+            if f.app.chemins_choisis() == chemins {
+                super::supprimer(hwnd, f)
+            } else {
+                f.app.annoncer("SÉLECTIONNEZ L'ÉLÉMENT PUIS APPUYEZ SUR SUPPR", true)
+            }
+        }
+        Ok(coquille::Choix::Coller) => f.app.coller(hwnd),
         Err(e) => f.app.annoncer(operations::message_com(&e), true),
         _ => {}
     }
@@ -41,12 +52,12 @@ pub(crate) unsafe fn menu_statut(hwnd: HWND, f: &mut Fenetre, x: f32, y: f32) {
     let rien = f.app.marques.is_empty();
     let mut choix = vec![C(Commande::ToutChoisir, false), C(Commande::InverserSelection, false)];
     if !rien {
-        choix.extend([A("TOUT DESELECTIONNER".into(), Autre::Deselectionner), S, A("COPIER LES NOMS".into(), Autre::CopierNoms), C(Commande::CopierChemin, false), S, Choix::Sous("METTRE DANS UN GROUPE", sous_menu_groupes(&f.app))]);
+        choix.extend([A("TOUT DÉSÉLECTIONNER".into(), Autre::Deselectionner), S, A("COPIER LES NOMS".into(), Autre::CopierNoms), C(Commande::CopierChemin, false), S, Choix::Sous("METTRE DANS UN GROUPE", sous_menu_groupes(&f.app))]);
     }
     choix.extend([S, C(Commande::TaillesDossiers, false)]);
     let m = ouvrir_menu(hwnd, f, choix, x, y);
     // Le menu s'ouvre vers le haut, au-dessus de la barre
-    let haut = m.niveaux[0].hauteur();
+    let haut = m.niveaux[0].hauteur_visible();
     m.niveaux[0].y = (y - haut - 6.0).max(4.0);
     let _ = InvalidateRect(hwnd, None, false);
 }
@@ -120,7 +131,9 @@ fn mettre_en_forme(a: &App, choix: Vec<Choix>) -> Vec<menu::Ligne> {
             Choix::Autre(libelle, x) => {
                 let coche = libelle.starts_with("● ");
                 let libelle = libelle.trim_start_matches("● ").to_string();
-                menu::Ligne { libelle, raccourci: String::new(), coche, actif: true, genre: menu::Genre::Autre(x) }
+                // Pendant le téléchargement, la ligne « FFMPEG » ne mène nulle part
+                let actif = !matches!(x, menu::Autre::FfmpegRequis) || !crate::ffmpeg::situation().1;
+                menu::Ligne { libelle, raccourci: String::new(), coche, actif, genre: menu::Genre::Autre(x) }
             }
         })
         .collect()
@@ -129,12 +142,43 @@ fn mettre_en_forme(a: &App, choix: Vec<Choix>) -> Vec<menu::Ligne> {
 /// Ouvre un menu Nothing en (x, y), en DIP dans la fenêtre
 pub(crate) unsafe fn ouvrir_menu(hwnd: HWND, f: &mut Fenetre, choix: Vec<Choix>, x: f32, y: f32) -> &mut menu::Menu {
     let lignes = lignes_menu(&f.app, choix);
-    let largeur = menu::largeur_sous(&lignes).max(240.0);
+    // 7 % de marge sur la mesure de 26 capitales : le chiffre de 9 DIP par lettre qu'on devinait pour Doto (8,4 mesuré)
+    let lettre = f.rendu.largeur_lettre_menu() * 1.07;
+    let largeur = menu::largeur_sous(&lignes, lettre).max(240.0);
     let (l, h) = taille_client(hwnd);
+    let client = (f.dip(l as i32), f.dip(h as i32));
+    let zone = zone_visible_ecran(hwnd, client, (l, h), (x, y));
     sons::jouer(sons::Son::Tic);
     // La bulle d'étiquette ne doit pas rester à côté du menu (rapport rust-reviewer, lot 18)
     f.app.survol_etiquette = None;
-    f.menu.insert(menu::Menu::nouveau(lignes, x, y, largeur, (f.dip(l as i32), f.dip(h as i32))))
+    f.menu.insert(menu::Menu::nouveau(lignes, x, y, largeur, zone, lettre))
+}
+
+/// Partie de la fenêtre qu'on voit sur l'écran où s'ouvre le menu (QUI3-e) : la zone de travail du moniteur du point (x, y) en DIP,
+/// ramenée au repère de la fenêtre. Fenêtre à moitié sortie ou à cheval sur deux écrans : le menu ne s'ouvre pas dans la part qu'on ne voit
+/// pas. Si une API Win32 échoue, la fenêtre entière (le comportement d'avant).
+unsafe fn zone_visible_ecran(hwnd: HWND, client: (f32, f32), client_px: (u32, u32), pt: (f32, f32)) -> menu::Zone {
+    use windows::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    let entiere = (0.0, 0.0, client.0, client.1);
+    if client_px.0 == 0 || client_px.1 == 0 {
+        return entiere;
+    }
+    // DIP -> pixels de la fenêtre : le rapport de la largeur en DIP sur celle en pixels
+    let echelle = client.0 / client_px.0 as f32;
+    let mut origine = POINT { x: 0, y: 0 };
+    if !ClientToScreen(hwnd, &mut origine).as_bool() {
+        return entiere;
+    }
+    let point = POINT { x: origine.x + (pt.0 / echelle) as i32, y: origine.y + (pt.1 / echelle) as i32 };
+    let ecran = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+    // SAFETY du `cbSize` : GetMonitorInfoW exige la taille de la structure passée
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if !GetMonitorInfoW(ecran, &mut info).as_bool() {
+        return entiere;
+    }
+    let t = info.rcWork;
+    let dip = |v: i32, o: i32| (v - o) as f32 * echelle;
+    menu::zone_visible(client, (dip(t.left, origine.x), dip(t.top, origine.y), dip(t.right, origine.x), dip(t.bottom, origine.y)))
 }
 
 pub(crate) fn fermer_menu(f: &mut Fenetre) {
@@ -200,7 +244,7 @@ pub(crate) unsafe fn action_autre(hwnd: HWND, f: &mut Fenetre, x: menu::Autre) {
             if let Some(g) = f.app.groupes.get(k).map(|g| g.nom.clone()) {
                 if groupes::contient_tous(&g, &chemins) {
                     groupes::retirer(&g, &chemins);
-                    f.app.annoncer(format!("RETIRE DE {g}"), false);
+                    f.app.annoncer(format!("RETIRÉ DE {g}"), false);
                     crate::app::toaster(format!("Retiré de {g}"));
                 } else {
                     let n = groupes::ajouter(&g, &chemins);
@@ -219,6 +263,14 @@ pub(crate) unsafe fn action_autre(hwnd: HWND, f: &mut Fenetre, x: menu::Autre) {
             }
             Ok(())
         }
+        menu::Autre::FfmpegRequis => {
+            executer(hwnd, f, Commande::FfmpegTelecharger);
+            Ok(())
+        }
+        menu::Autre::ExecuterTerminal => {
+            poser_dans_terminal(hwnd, f, crate::terminal::relais::MODELE_PROGRAMME);
+            Ok(())
+        }
         menu::Autre::AllerCopie => {
             let copie = f.app.selection.and_then(|i| f.app.entrees.get(i)).and_then(|e| f.app.badges.get(&e.nom.to_lowercase()).cloned());
             if let Some(telechargements::Badge::Copie(c)) = copie {
@@ -232,13 +284,18 @@ pub(crate) unsafe fn action_autre(hwnd: HWND, f: &mut Fenetre, x: menu::Autre) {
             }
             Ok(())
         }
-        menu::Autre::SupprimerSession(k) => {
-            reglages::modifier(|r| {
-                if k < r.sessions.len() {
-                    r.sessions.remove(k);
-                }
-            });
-            f.app.annoncer("SESSION SUPPRIMEE", false);
+        // Oublier et renommer passent par la palette : confirmation, ou saisie du nouveau nom
+        menu::Autre::SupprimerSession(k) | menu::Autre::RenommerSession(k) => {
+            let renommer = matches!(x, menu::Autre::RenommerSession(_));
+            if let Some(nom) = reglages::actuels().sessions.get(k).and_then(|x| x.split('|').next().map(str::to_string)) {
+                let p = if renommer {
+                    Palette::demande(crate::palette::Mode::RenommerEspace(nom.clone()), &nom)
+                } else {
+                    Palette::demande(crate::palette::Mode::OublierEspace(nom), "")
+                };
+                f.palette = Some(p);
+                f.remplir_palette();
+            }
             Ok(())
         }
         menu::Autre::Regrouper(k) => {
@@ -302,7 +359,7 @@ pub(crate) unsafe fn action_autre(hwnd: HWND, f: &mut Fenetre, x: menu::Autre) {
         menu::Autre::RetirerDuGroupe => {
             if let Emplacement::Groupe(g) = f.app.emplacement.clone() {
                 groupes::retirer(&g, &chemins);
-                f.app.annoncer(format!("RETIRE DE {g} (LES FICHIERS RESTENT)"), false);
+                f.app.annoncer(format!("RETIRÉ DE {g} (LES FICHIERS RESTENT)"), false);
                 rafraichir_groupes(hwnd, f);
             }
             Ok(())
@@ -336,7 +393,7 @@ pub(crate) unsafe fn action_autre(hwnd: HWND, f: &mut Fenetre, x: menu::Autre) {
         menu::Autre::SupprimerGroupe(k) => {
             if let Some(g) = f.app.groupes.get(k).map(|g| g.nom.clone()) {
                 groupes::supprimer(&g);
-                f.app.annoncer(format!("GROUPE {g} SUPPRIME (LES FICHIERS RESTENT)"), false);
+                f.app.annoncer(format!("GROUPE {g} SUPPRIMÉ (LES FICHIERS RESTENT)"), false);
                 if f.app.emplacement == Emplacement::Groupe(g) {
                     f.app.parent(hwnd);
                 }
@@ -350,7 +407,7 @@ pub(crate) unsafe fn action_autre(hwnd: HWND, f: &mut Fenetre, x: menu::Autre) {
     }
 }
 
-/// Menu des sessions : les ouvrir, enregistrer les onglets, en supprimer
+/// Menu des espaces de travail : les ouvrir, en enregistrer, renommer, oublier
 pub(crate) unsafe fn menu_sessions(hwnd: HWND, f: &mut Fenetre) {
     use menu::Autre;
     let sessions = reglages::actuels().sessions;
@@ -364,8 +421,9 @@ pub(crate) unsafe fn menu_sessions(hwnd: HWND, f: &mut Fenetre) {
     }
     choix.push(Choix::Commande(Commande::EnregistrerSession, false));
     if !sessions.is_empty() {
-        let sup = sessions.iter().enumerate().map(|(k, x)| Choix::Autre(x.split('|').next().unwrap_or("").to_string(), Autre::SupprimerSession(k))).collect();
-        choix.push(Choix::Sous("SUPPRIMER UNE SESSION", sup));
+        let liste = |faire: fn(usize) -> Autre| sessions.iter().enumerate().map(|(k, x)| Choix::Autre(x.split('|').next().unwrap_or("").to_string(), faire(k))).collect();
+        choix.push(Choix::Sous("RENOMMER UN ESPACE", liste(Autre::RenommerSession)));
+        choix.push(Choix::Sous("OUBLIER UN ESPACE", liste(Autre::SupprimerSession)));
     }
     ouvrir_menu(hwnd, f, choix, largeur_volet() + 60.0, liste_y());
     let _ = InvalidateRect(hwnd, None, false);
@@ -411,11 +469,29 @@ pub(crate) fn sous_menu_groupes(a: &App) -> Vec<Choix> {
     sous
 }
 
+/// « CONVERTIR ▸ » d'une sélection audio ou vidéo ; vide si rien ne s'y convertit. `mf` : formats que les encodeurs de ce PC
+/// savent écrire ; `(installe, telechargement)` : état de ffmpeg, dont les formats restent listés (grisés) quand il manque
+pub(crate) fn sous_menu_convertir(exts: &[&str], mf: &[usize], (installe, telechargement): (bool, bool)) -> Vec<Choix> {
+    use crate::media_ffmpeg::{formats_du_menu, nature, Nature};
+    let a = |n: Nature| exts.iter().any(|e| nature(e) == n);
+    // Media Foundation seulement pour ce qu'il lit : une vidéo, un OGG ou un OPUS choisis passent par ffmpeg
+    let mf = if a(Nature::AudioMf) && !a(Nature::Video) && !a(Nature::AudioFfmpeg) { mf } else { &[] };
+    let mut v: Vec<Choix> = mf.iter().map(|&k| Choix::Commande(Commande::AudioVers(k), false)).collect();
+    let formats = formats_du_menu(exts, mf);
+    if !formats.is_empty() && !installe {
+        let libelle = if telechargement { "FFMPEG : TÉLÉCHARGEMENT EN COURS" } else { "FFMPEG REQUIS : LE TÉLÉCHARGER" };
+        v.push(Choix::Autre(libelle.into(), menu::Autre::FfmpegRequis));
+    }
+    v.extend(formats.into_iter().map(|k| Choix::Commande(Commande::MediaVers(k), false)));
+    v
+}
+
 /// Familles de fichiers qui ont leurs propres actions dans le clic droit
 pub(crate) fn famille(ext: &str) -> &'static str {
     match ext.to_ascii_lowercase().as_str() {
         "jpg" | "jpeg" | "png" | "bmp" | "gif" | "webp" | "tif" | "tiff" | "heic" | "jfif" => "image",
         "exe" | "msi" | "bat" | "cmd" | "ps1" | "com" => "programme",
+        "mp3" | "m4a" | "aac" | "wav" | "flac" | "wma" | "ogg" => "audio",
         "pdf" | "txt" | "doc" | "docx" | "rtf" | "odt" | "xls" | "xlsx" | "ppt" | "pptx" => "document",
         _ => "",
     }
@@ -444,6 +520,9 @@ pub(crate) unsafe fn choix_clic_droit(f: &mut Fenetre, sur_elements: bool) -> Ve
         ];
         if conteneur {
             v.push(C(Commande::OuvrirOnglet, false));
+            if !plusieurs {
+                v.extend(sous_menu_ouvrir_ici());
+            }
             if double && !plusieurs {
                 v.push(A("OUVRIR DANS L'AUTRE PANNEAU".into(), Autre::AutrePanneau));
             }
@@ -458,25 +537,52 @@ pub(crate) unsafe fn choix_clic_droit(f: &mut Fenetre, sur_elements: bool) -> Ve
             v.push(Choix::Sous("OUVRIR AVEC", sous));
         }
         if matches!(a.emplacement, Emplacement::Sftp { .. }) && reglages::fonction_experimentale_permise(reglages::experimental(), reglages::Experimentale::Sftp) {
-            v.push(A("TELECHARGER DANS TELECHARGEMENTS".into(), Autre::TelechargerSftp));
+            v.push(A("TÉLÉCHARGER DANS TÉLÉCHARGEMENTS".into(), Autre::TelechargerSftp));
         }
         if let Some(crate::telechargements::Badge::Copie(_)) = e.and_then(|e| a.badges.get(&e.nom.to_lowercase())).filter(|_| !plusieurs) {
-            v.push(A("ALLER A LA COPIE".into(), Autre::AllerCopie));
+            v.push(A("ALLER À LA COPIE".into(), Autre::AllerCopie));
         }
         if famille(&ext) == "image" || plusieurs && a.choisis().iter().any(|&i| images::est_image(&a.entrees[i].ext)) {
-            v.push(Choix::Sous("IMAGES", vec![C(Commande::ImageJpg, false), C(Commande::ImagePng, false), C(Commande::ImageReduire, false), C(Commande::ImageSansMeta, false)]));
+            let mut images_menu = vec![C(Commande::ImageJpg, false), C(Commande::ImagePng, false)];
+            // Autres formats : seulement ceux que WIC sait écrire sur ce PC
+            images_menu.extend(images::rangs_proposes().into_iter().map(|k| C(Commande::ImageVers(k), false)));
+            images_menu.extend([C(Commande::ImageReduire, false), C(Commande::ImageSansMeta, false)]);
+            v.push(Choix::Sous("IMAGES", images_menu));
+        }
+        // Audio et vidéo : les éléments choisis, sinon celui sous le curseur
+        let exts: Vec<&str> = if plusieurs {
+            a.choisis().into_iter().filter(|&i| !a.entrees[i].est_conteneur()).map(|i| a.entrees[i].ext.as_str()).collect()
+        } else {
+            vec![ext.as_str()]
+        };
+        let mut convertir = sous_menu_convertir(&exts, &audio::rangs_proposes(), crate::ffmpeg::situation());
+        // Documents : seulement pour des fichiers sur le disque
+        if !matches!(a.emplacement, Emplacement::Archive { .. } | Emplacement::Sftp { .. }) {
+            let choisis: Vec<(&str, bool)> = a.choisis().into_iter().map(|i| &a.entrees[i]).filter(|e| !matches!(e.genre, crate::dossier::Genre::Disque { .. })).map(|e| (e.ext.as_str(), e.est_conteneur())).collect();
+            convertir.extend(crate::documents::TOUS.into_iter().filter(|d| d.possible(&choisis)).map(|d| C(Commande::Document(d), false)));
+        }
+        if !convertir.is_empty() {
+            v.push(Choix::Sous("CONVERTIR", convertir));
         }
         match famille(&ext) {
-            "image" if !plusieurs => v.extend([A("DEFINIR COMME FOND D'ECRAN".into(), Autre::Verbe("setdesktopwallpaper")), A("MODIFIER".into(), Autre::Verbe("edit"))]),
+            "image" if !plusieurs => v.extend([A("DÉFINIR COMME FOND D'ÉCRAN".into(), Autre::Verbe("setdesktopwallpaper")), A("MODIFIER".into(), Autre::Verbe("edit"))]),
             "image" | "document" => v.push(A("IMPRIMER".into(), Autre::Verbe("print"))),
-            "programme" => v.push(A("EXECUTER EN TANT QU'ADMINISTRATEUR".into(), Autre::Verbe("runas"))),
+            "programme" => v.push(A("EXÉCUTER EN TANT QU'ADMINISTRATEUR".into(), Autre::Verbe("runas"))),
             _ => {}
         }
+        // T13 : un programme local, seul, en profil Expert (le terminal n'existe pas en Simple, T11)
+        if !plusieurs
+            && crate::terminal::relais::est_executable(&ext)
+            && !matches!(a.emplacement, Emplacement::Sftp { .. })
+            && crate::profil::terminal_permis(crate::profil::actuel())
+        {
+            v.push(A("EXÉCUTER DANS LE TERMINAL".into(), Autre::ExecuterTerminal));
+        }
         if double {
-            v.extend([S, A("COPIER VERS L'AUTRE PANNEAU".into(), Autre::VersAutre(false)), A("DEPLACER VERS L'AUTRE PANNEAU".into(), Autre::VersAutre(true))]);
+            v.extend([S, A("COPIER VERS L'AUTRE PANNEAU".into(), Autre::VersAutre(false)), A("DÉPLACER VERS L'AUTRE PANNEAU".into(), Autre::VersAutre(true))]);
         }
         v.extend([S, A("CRÉER UN RACCOURCI".into(), Autre::Verbe("link"))]);
-        v.extend([S, Choix::Sous("COPIER LE CHEMIN", vec![C(Commande::CopierChemin, false), C(Commande::CheminUnix, false), C(Commande::CheminWsl, false)])]);
+        v.extend([S, sous_menu_chemin(a.a_un_chemin_unc())]);
         v.push(Choix::Sous("BALISES", vec![C(Commande::BaliseRouge, false), C(Commande::BaliseBlanche, false), C(Commande::BaliseGrise, false), S, C(Commande::SansBalise, false)]));
         v.push(Choix::Sous("ÉTIQUETTES", vec![C(Commande::Etiquette1, false), C(Commande::Etiquette2, false), C(Commande::Etiquette3, false)]));
         v.push(Choix::Sous("GROUPES", sous_menu_groupes(a)));
@@ -489,16 +595,23 @@ pub(crate) unsafe fn choix_clic_droit(f: &mut Fenetre, sur_elements: bool) -> Ve
         }
         if !conteneur && !plusieurs {
             v.push(C(Commande::Sha256, false));
+            v.push(C(Commande::VerifierEmpreinte, false));
+            v.push(C(Commande::QuiUtilise, false));
         }
         if !conteneur {
             v.push(C(Commande::Debloquer, false));
+        }
+        if !plusieurs {
+            v.push(C(if conteneur { Commande::EnregistrerModele } else { Commande::SuivreJournal }, false));
+            v.push(Choix::Sous("LIENS", vec![C(Commande::VoirLiens, false), C(Commande::CreerLien, false)]));
         }
         v.extend([S, C(Commande::Proprietes, false), S, Choix::PlusOptions]);
         v
     } else {
         let f = &*f;
-        vec![
-            Choix::Sous("NOUVEAU", vec![C(Commande::NouveauDossier, false), C(Commande::NouveauFichier, false)]),
+        let mut v = vec![
+            Choix::Sous("NOUVEAU", vec![C(Commande::NouveauDossier, false), C(Commande::NouveauFichier, false), C(Commande::CreerDepuisModele, false), C(Commande::EnregistrerModele, false)]),
+            Choix::Sous("SÉCURITÉ", vec![C(Commande::DroitsEcriture, false), C(Commande::Partages, false)]),
             C(Commande::Coller, false),
             C(Commande::Annuler, false),
             C(Commande::Historique, false),
@@ -511,15 +624,37 @@ pub(crate) unsafe fn choix_clic_droit(f: &mut Fenetre, sur_elements: bool) -> Ve
             S,
             C(Commande::Terminal, false),
             C(Commande::VsCode, false),
-            C(Commande::CopierChemin, false),
-            C(Commande::Epingler, f.app.dossier().is_some_and(|d| reglages::actuels().epingles.iter().any(|e| e.eq_ignore_ascii_case(d)))),
+            sous_menu_chemin(f.app.a_un_chemin_unc()),
+            C(Commande::SelectionMotif, false),
+            C(Commande::Epingler, f.app.dossier().is_some_and(|d| { let cle = reglages::cle_epingle(d); reglages::actuels().epingles.iter().any(|e| reglages::cle_epingle(e) == cle) })),
             C(Commande::DoublePanneau, double),
             S,
             C(Commande::Proprietes, false),
             S,
             Choix::PlusOptions,
-        ]
+        ];
+        // Après « VS Code », avant le chemin
+        if let (Some(sous), Some(i)) = (sous_menu_ouvrir_ici(), v.iter().position(|c| matches!(c, C(Commande::VsCode, _)))) {
+            v.insert(i + 1, sous);
+        }
+        v
     }
+}
+
+/// N14 : « COPIER LE CHEMIN ▸ » ; UNC seulement s'il y en a un
+fn sous_menu_chemin(unc: bool) -> Choix {
+    let mut v: Vec<Choix> = [Commande::CopierChemin, Commande::CheminUnix, Commande::CheminWsl, Commande::CheminUrl].into_iter().map(|c| Choix::Commande(c, false)).collect();
+    if unc {
+        v.push(Choix::Commande(Commande::CheminUnc, false));
+    }
+    Choix::Sous("COPIER LE CHEMIN", v)
+}
+
+/// N28 : « OUVRIR ICI DANS ▸ », les seuls programmes présents ; rien en profil Simple (comme le terminal)
+fn sous_menu_ouvrir_ici() -> Option<Choix> {
+    let profil = crate::profil::actuel();
+    let v: Vec<Choix> = crate::idees::programmes_presents().into_iter().map(Commande::OuvrirIci).filter(|c| crate::profil::commande_visible(profil, *c)).map(|c| Choix::Commande(c, false)).collect();
+    (!v.is_empty()).then(|| Choix::Sous("OUVRIR ICI DANS", v))
 }
 
 /// Clic droit, Maj+F10, touche Menu : menu Nothing sur la liste ; menu de Windows ailleurs ou avec Maj.
@@ -562,13 +697,13 @@ pub(crate) unsafe fn menu_contextuel(hwnd: HWND, cible: Cible, x: i32, y: i32) {
             A(coche(!colonne_cachee(COL_TYPE), "TYPE"), Autre::BasculerColonne(COL_TYPE)),
             A(coche(!colonne_cachee(COL_TAILLE), "TAILLE"), Autre::BasculerColonne(COL_TAILLE)),
             S,
-            A(coche(colonne_montree(COL_DIMENSIONS), "DIMENSIONS (IMAGES, VIDEOS)"), Autre::BasculerColonne(COL_DIMENSIONS)),
-            A(coche(colonne_montree(COL_DUREE), "DUREE (AUDIO, VIDEOS)"), Autre::BasculerColonne(COL_DUREE)),
+            A(coche(colonne_montree(COL_DIMENSIONS), "DIMENSIONS (IMAGES, VIDÉOS)"), Autre::BasculerColonne(COL_DIMENSIONS)),
+            A(coche(colonne_montree(COL_DUREE), "DURÉE (AUDIO, VIDÉOS)"), Autre::BasculerColonne(COL_DUREE)),
             A(coche(colonne_montree(COL_AUTEUR), "AUTEUR / ARTISTE"), Autre::BasculerColonne(COL_AUTEUR)),
             A(coche(colonne_montree(COL_ORIGINE), "ORIGINE (INTERNET)"), Autre::BasculerColonne(COL_ORIGINE)),
-            A(coche(colonne_montree(COL_SIGNE), "SIGNE PAR (PROGRAMMES)"), Autre::BasculerColonne(COL_SIGNE)),
+            A(coche(colonne_montree(COL_SIGNE), "SIGNÉ PAR (PROGRAMMES)"), Autre::BasculerColonne(COL_SIGNE)),
             S,
-            Choix::Sous("DATE MONTREE", dates),
+            Choix::Sous("DATE MONTRÉE", dates),
             Choix::Sous("TRIER PAR", choix_barre(f, barre::Outil::Trier)),
             Choix::Sous("REGROUPER PAR", sous_menu_regrouper(&f.app)),
         ];
@@ -580,7 +715,7 @@ pub(crate) unsafe fn menu_contextuel(hwnd: HWND, cible: Cible, x: i32, y: i32) {
         return;
     }
     // Groupe ouvert : pas de dossier, mais le menu Nothing des éléments reste utile
-    let groupe = matches!(f.app.emplacement, Emplacement::Groupe(_) | Emplacement::Recents | Emplacement::Corbeille | Emplacement::Doublons(_));
+    let groupe = matches!(f.app.emplacement, Emplacement::Groupe(_) | Emplacement::Recents | Emplacement::Corbeille | Emplacement::Doublons(_) | Emplacement::Orphelins(_));
     if !liste || touche(VK_SHIFT) || (f.app.dossier().is_none() && !groupe) {
         return menu_windows(hwnd, cible, x, y);
     }
@@ -643,7 +778,7 @@ pub(crate) fn choix_barre(f: &Fenetre, o: barre::Outil) -> Vec<Choix> {
             C(Commande::RenommerLot, false),
             Choix::Sous("BALISES", vec![C(Commande::BaliseRouge, false), C(Commande::BaliseBlanche, false), C(Commande::BaliseGrise, false), S, C(Commande::SansBalise, false)]),
             Choix::Sous("ÉTIQUETTES", vec![C(Commande::Etiquette1, false), C(Commande::Etiquette2, false), C(Commande::Etiquette3, false)]),
-            C(Commande::Epingler, f.app.dossier().is_some_and(|d| reglages::actuels().epingles.iter().any(|e| e.eq_ignore_ascii_case(d)))),
+            C(Commande::Epingler, f.app.dossier().is_some_and(|d| { let cle = reglages::cle_epingle(d); reglages::actuels().epingles.iter().any(|e| reglages::cle_epingle(e) == cle) })),
             S,
             C(Commande::ReconstruireIndex, false),
         ],
@@ -687,5 +822,40 @@ pub(crate) fn choix_barre(f: &Fenetre, o: barre::Outil) -> Vec<Choix> {
             C(Commande::Sons, false),
             C(Commande::Reglages, false),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// (commande, ou « libellé » d'une ligne propre aux menus)
+    fn lignes(v: Vec<Choix>) -> Vec<String> {
+        v.into_iter()
+            .map(|c| match c {
+                Choix::Commande(c, _) => format!("{c:?}"),
+                Choix::Autre(libelle, _) => libelle,
+                _ => "?".into(),
+            })
+            .collect()
+    }
+
+    const VIDEO: [&str; 5] = ["MediaVers(0)", "MediaVers(1)", "MediaVers(2)", "MediaVers(3)", "MediaVers(4)"];
+
+    /// Sans ffmpeg, ses formats restent listés derrière la ligne qui propose de le télécharger ; installé, la ligne disparaît
+    #[test]
+    fn sous_menu_convertir_selon_la_selection() {
+        let video = lignes(sous_menu_convertir(&["mp4"], &[0, 1], (false, false)));
+        assert_eq!(video[0], "FFMPEG REQUIS : LE TÉLÉCHARGER");
+        assert_eq!(video[1..], VIDEO);
+        assert_eq!(lignes(sous_menu_convertir(&["MOV", "mp3"], &[0, 1], (true, false))), VIDEO);
+        assert_eq!(lignes(sous_menu_convertir(&["mp3"], &[0, 1], (true, false))), ["AudioVers(0)", "AudioVers(1)", "MediaVers(5)", "MediaVers(6)"]);
+        // Ce que Media Foundation ne lit pas : ffmpeg seul
+        let opus = lignes(sous_menu_convertir(&["opus"], &[0, 1], (true, false)));
+        assert_eq!(opus, ["MediaVers(7)", "MediaVers(4)", "MediaVers(8)", "MediaVers(6)", "MediaVers(5)"]);
+        // Sans aucun encodeur Windows, le sous-menu existe encore
+        assert_eq!(lignes(sous_menu_convertir(&["wav"], &[], (false, true)))[0], "FFMPEG : TÉLÉCHARGEMENT EN COURS");
+        assert!(sous_menu_convertir(&["txt"], &[0, 1], (false, false)).is_empty());
+        assert!(sous_menu_convertir(&[], &[0, 1], (true, false)).is_empty());
     }
 }

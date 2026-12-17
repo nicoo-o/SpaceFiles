@@ -38,7 +38,7 @@ pub struct Membre {
 static DERNIERE: Mutex<Option<(String, (u64, u64), Arc<Vec<Membre>>)>> = Mutex::new(None);
 
 /// Texte dans la page de codes ANSI (tar.exe écrit les noms ainsi quand sa sortie est redirigée)
-fn depuis_ansi(octets: &[u8]) -> String {
+pub(crate) fn depuis_ansi(octets: &[u8]) -> String {
     use windows::Win32::Globalization::{MultiByteToWideChar, CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
     if octets.is_empty() {
         return String::new();
@@ -108,7 +108,7 @@ fn date_vers(mo: &str, jour: &str, heure_ou_annee: &str, aujourdhui: (i64, i64, 
     let (a0, m0, j0) = aujourdhui;
     let aujourdhui = numero_de_jour(a0, m0, j0);
     let mut annees = [a0 - 1, a0, a0 + 1];
-    annees.sort_by_key(|&a| (numero_de_jour(a, m as i64, j as i64) - aujourdhui).abs());
+    crate::tri::trier_par_cle(&mut annees, |&a| (numero_de_jour(a, m as i64, j as i64) - aujourdhui).abs());
     // Un 29 février n'existe pas dans toutes les années : on prend la plus proche qui donne une date valide
     annees.iter().map(|&a| crate::systeme::filetime(a as u32, m, j, h, mi)).find(|&ft| ft != 0).unwrap_or(0)
 }
@@ -230,7 +230,7 @@ fn erreur_lancement(e: &std::io::Error) -> String {
 /// Un nom que Windows traiterait autrement qu'un fichier ordinaire : périphérique réservé (`CON`, `NUL`, `COM1`,
 /// `LPT1.log`…), flux de données (`a:b`), point ou espace final (supprimé par Win32, donc un autre nom que celui de l'archive).
 /// tar.exe les extrait sans rien dire (essai du 16/11/2026) ; ouvrir ensuite `CON` ouvre la console, pas le fichier.
-fn nom_dangereux(chemin: &str) -> bool {
+pub(crate) fn nom_dangereux(chemin: &str) -> bool {
     chemin.replace('\\', "/").split('/').any(|partie| {
         if partie.is_empty() || partie == "." {
             return false;
@@ -264,9 +264,33 @@ fn par_lots(noms: &[String]) -> Vec<&[String]> {
     lots
 }
 
+/// Échappe `\ [ ] * ?` par un antislash : tar (libarchive) lit un nom de membre comme un motif, et `a[1].txt` extrairait `a1.txt`
+/// (audit QFN5-b ; `a\[1\].txt` désigne bien le fichier littéral avec tar.exe 3.8.9).
+fn echapper_motif(nom: &str) -> String {
+    let mut s = String::with_capacity(nom.len() + 4);
+    for c in nom.chars() {
+        if matches!(c, '\\' | '[' | ']' | '*' | '?') {
+            s.push('\\');
+        }
+        s.push(c);
+    }
+    s
+}
+
 /// Extrait toute l'archive (membres vide) ou ces membres dans `dest`.
 /// Refuse d'abord, sans rien écrire, une archive qui contient un nom que Windows traiterait en périphérique ou en flux.
 pub fn extraire(fichier: &str, membres: &[String], dest: &str) -> Result<(), String> {
+    // Un dossier créé par cet appel et laissé à moitié plein par un échec n'a aucune raison de rester (QFN5-c) ; un dossier qui
+    // existait déjà n'est jamais touché
+    let cree = !std::path::Path::new(dest).exists();
+    let r = extraire_dans(fichier, membres, dest);
+    if r.is_err() && cree {
+        let _ = std::fs::remove_dir_all(dest);
+    }
+    r
+}
+
+fn extraire_dans(fichier: &str, membres: &[String], dest: &str) -> Result<(), String> {
     if let Ok(tous) = self::membres(fichier) {
         let demandes: std::collections::HashSet<&str> = membres.iter().map(String::as_str).collect();
         if let Some(m) = tous.iter().find(|m| (demandes.is_empty() || demandes.contains(m.brut.as_str())) && nom_dangereux(&m.chemin)) {
@@ -275,7 +299,7 @@ pub fn extraire(fichier: &str, membres: &[String], dest: &str) -> Result<(), Str
     }
     std::fs::create_dir_all(dest).map_err(|e| e.to_string().to_uppercase())?;
     let un_lot = |noms: &[String]| -> Result<(), String> {
-        let sortie = tar().arg("-xf").arg(fichier).arg("-C").arg(dest).arg("--").args(noms).output().map_err(|e| erreur_lancement(&e))?;
+        let sortie = tar().arg("-xf").arg(fichier).arg("-C").arg(dest).arg("--").args(noms.iter().map(|n| echapper_motif(n))).output().map_err(|e| erreur_lancement(&e))?;
         if sortie.status.success() {
             Ok(())
         } else {
@@ -300,7 +324,7 @@ pub fn membres_en_sortie(fichier: &str, noms: &[&str]) -> Option<Vec<u8>> {
     if noms.is_empty() {
         return None;
     }
-    let mut enfant = tar().arg("-xOf").arg(fichier).arg("--").args(noms).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut enfant = tar().arg("-xOf").arg(fichier).arg("--").args(noms.iter().map(|n| echapper_motif(n))).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let mut octets = Vec::new();
     if let Some(sortie) = enfant.stdout.as_mut() {
         let _ = sortie.take(32 << 20).read_to_end(&mut octets);
@@ -453,7 +477,9 @@ mod tests {
 
     /// Dossier d'essai vide : `<temp>\spacefiles-test-archive\<nom>`
     fn bac(nom: &str) -> std::path::PathBuf {
-        let p = std::env::temp_dir().join("spacefiles-test-archive").join(nom);
+        // Le pid dans le nom : un autre `cargo test` (autre session, hook de fin de tour) ne supprime pas ce dossier en cours
+        // de test (cause prouvée de l'instabilité de `tres_grand_nombre_de_membres`, dossier partagé entre processus)
+        let p = std::env::temp_dir().join(format!("spacefiles-test-archive-{}", std::process::id())).join(nom);
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         p
@@ -477,6 +503,25 @@ mod tests {
             }
         }
         v
+    }
+
+    #[test]
+    fn echappement_des_motifs() {
+        assert_eq!(echapper_motif("a[1].txt"), "a\\[1\\].txt");
+        assert_eq!(echapper_motif("x*?y"), "x\\*\\?y");
+        assert_eq!(echapper_motif("simple.txt"), "simple.txt");
+    }
+
+    #[test]
+    fn extraction_d_un_membre_dont_le_nom_contient_des_crochets() {
+        let b = bac("crochets");
+        let a = b.join("a.tar");
+        std::fs::write(&a, fabriquer_tar(&[fichier("a[1].txt", b"crochets"), fichier("a1.txt", b"autre")])).unwrap();
+        let dest = b.join("dest");
+        let r = extraire(&a.to_string_lossy(), &["a[1].txt".to_string()], &dest.to_string_lossy());
+        assert_eq!(r, Ok(()));
+        assert_eq!(std::fs::read(dest.join("a[1].txt")).unwrap(), b"crochets");
+        assert!(!dest.join("a1.txt").exists(), "tar a lu le nom comme un motif");
     }
 
     #[test]
@@ -675,7 +720,8 @@ mod tests {
         // Extraction de toute l'archive : aucun nom en argument
         let dest = b.join("dest-tout");
         extraire(&a, &[], &dest.to_string_lossy()).expect("tout extraire");
-        assert_eq!(std::fs::read_dir(dest.join("d")).unwrap().count(), 6_000);
+        let compte = compter_entrees(&dest.join("d"), &noms);
+        assert_eq!(compte.0, 6_000, "extraction complète : {}", compte.1);
         // Extraction du seul dossier « d » : `bruts` emporte son contenu, soit 20 001 noms sur la ligne de commande
         let bruts_d = bruts(&a, &["d".to_string()]);
         eprintln!("beaucoup : {} noms bruts pour le dossier d", bruts_d.len());
@@ -683,7 +729,19 @@ mod tests {
         let r = extraire(&a, &bruts_d, &dest2.to_string_lossy());
         eprintln!("beaucoup : extraire(dossier) = {r:?}");
         assert!(r.is_ok(), "le dossier de 6 000 fichiers ne s'extrait pas : {r:?}");
-        assert_eq!(std::fs::read_dir(dest2.join("d")).unwrap().count(), 6_000);
+        let compte2 = compter_entrees(&dest2.join("d"), &noms);
+        assert_eq!(compte2.0, 6_000, "extraction du dossier : {}", compte2.1);
+    }
+
+    /// Nombre d'entrées listées par `read_dir` et diagnostic : noms attendus absents de la liste, et s'ils existent quand
+    /// même (`metadata`), puis compte d'une seconde lecture. Sert à distinguer un fichier non écrit d'une liste incomplète.
+    fn compter_entrees(dossier: &std::path::Path, attendus: &[String]) -> (usize, String) {
+        let lister = || -> std::collections::HashSet<String> {
+            std::fs::read_dir(dossier).map(|r| r.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default()
+        };
+        let vus = lister();
+        let absents: Vec<String> = attendus.iter().filter_map(|n| n.strip_prefix("d/")).filter(|n| !vus.contains(*n)).map(|n| format!("{n} (metadata : {:?})", std::fs::metadata(dossier.join(n)).map(|m| m.len()).map_err(|e| e.raw_os_error()))).collect();
+        (vus.len(), format!("{} entrées ; absentes de la liste : {absents:?} ; seconde lecture : {}", vus.len(), lister().len()))
     }
 
     #[test]

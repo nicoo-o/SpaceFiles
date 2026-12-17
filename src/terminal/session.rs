@@ -14,10 +14,9 @@
 //! Aucune session n'existe tant que le panneau n'a pas été ouvert : le résident ne paie rien.
 //! `unsafe` : chaque bloc dit son invariant (durée de vie d'un handle, taille d'un tampon).
 
-#![allow(dead_code)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -42,6 +41,9 @@ use windows::Win32::System::Threading::{
 const ATTRIBUT_PSEUDOCONSOLE: usize = 0x0002_0016;
 /// Octets en attente d'être lus par la fenêtre au-delà desquels le fil de lecture s'arrête de lire (contre-pression)
 pub const LIMITE_TAMPON: usize = 4 * 1024 * 1024;
+/// Octets qu'on accepte d'avoir en attente d'écriture vers le shell (file d'écriture bornée) : un collage de plusieurs
+/// centaines de Mo faisait allouer autant, le fil d'écriture ne suivant qu'au rythme du shell (QFN8-q)
+pub const LIMITE_FILE_ECRITURE: usize = 8 * 1024 * 1024;
 /// Dimensions minimales et maximales demandées à la pseudo-console
 const COLONNES_MAX: u16 = 1_000;
 const LIGNES_MAX: u16 = 500;
@@ -59,7 +61,7 @@ impl Shell {
     pub fn ligne_de_commande(self) -> String {
         let racine = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
         match self {
-            Shell::Cmd => format!("\"{racine}\\System32\\cmd.exe\""),
+            Shell::Cmd => format!("\"{racine}\\System32\\cmd.exe\" /k prompt {INVITE_CMD}"),
             Shell::PowerShell => format!("\"{racine}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoLogo -NoExit -Command \"{INVITE_POWERSHELL}\""),
         }
     }
@@ -74,7 +76,21 @@ pub(crate) static VERROU_HANDLES: std::sync::Mutex<()> = std::sync::Mutex::new((
 /// pour qu'elle annonce le dossier courant au terminal (OSC 9;9, `ESC ] 9 ; 9 ; chemin ESC \`) : c'est ainsi que la liste
 /// suit un `cd` tapé ici. Hors du fournisseur de fichiers (registre, certificats), rien n'est annoncé. Sans guillemets
 /// doubles : le script voyage dans la ligne de commande du processus.
-const INVITE_POWERSHELL: &str = "$global:__sf=$function:prompt; function global:prompt{$r=if($global:__sf){& $global:__sf}else{'PS> '}; $e=[char]27; if($PWD.Provider.Name -eq 'FileSystem'){[string]$r+$e+']9;9;'+$PWD.ProviderPath+$e+'\\'}else{[string]$r}}";
+///
+/// T12 : elle pose aussi les marques des blocs de commandes (OSC 133, comme Windows Terminal) : `D;code` (fin de la
+/// commande précédente), `A` (début d'invite) avant le texte, `B` (début de saisie) après. Le code se lit dans `$?` avant
+/// toute autre instruction (la première la remettrait à vrai) : 0 si la commande a réussi, sinon le code du dernier
+/// programme (`$LASTEXITCODE`), sinon 1. Une erreur nouvelle dans `$Error` depuis la dernière invite (comparée par identité :
+/// `$Error` plafonne à 256 entrées) dit que c'est une commande PowerShell qui a échoué : 1, et non le code périmé d'un
+/// programme lancé plus tôt (mesuré : `Get-Item nexistepas` après `cmd /c exit 3` annonçait 3). L'erreur de référence est
+/// relevée après l'invite du profil, qui peut elle-même en produire. `$LASTEXITCODE` est rendu tel quel après
+/// l'invite du profil, qui peut lancer des programmes (un état git). PowerShell 5.1 ne sait pas poser `C` (début de la
+/// sortie) sans toucher à PSReadLine : la sortie commence à la ligne qui suit l'invite.
+const INVITE_POWERSHELL: &str = "$global:__sf=$function:prompt; function global:prompt{$ok=$?; $lc=$global:LASTEXITCODE; $n=if($Error.Count){$Error[0]}; $c=if($ok){0}elseif($n -and -not [object]::ReferenceEquals($n,$global:__sfe)){1}elseif($lc){$lc}else{1}; $e=[char]27; $r=if($global:__sf){& $global:__sf}else{'PS> '}; $global:__sfe=if($Error.Count){$Error[0]}; $global:LASTEXITCODE=$lc; $a=$e+']133;D;'+$c+$e+'\\'+$e+']133;A'+$e+'\\'; $b=$e+']133;B'+$e+'\\'; if($PWD.Provider.Name -eq 'FileSystem'){$a+[string]$r+$e+']9;9;'+$PWD.ProviderPath+$e+'\\'+$b}else{$a+[string]$r+$b}}";
+
+/// T12 : invite de cmd qui pose les mêmes marques que PowerShell (`D` sans code : cmd ne sait pas mettre `%ERRORLEVEL%`
+/// dans son invite, qui n'est lue qu'une fois), `A`, le dossier courant (OSC 9;9), `B`. Passée par `/k prompt` : un`n/// `PROMPT` posé dans le profil de l'utilisateur (variable d'environnement) est remplacé pour ce terminal seulement.
+const INVITE_CMD: &str = r"$E]133;D$E\$E]133;A$E\$E]9;9;$P$E\$P$G$E]133;B$E\";
 
 /// Ce que partagent le fil de lecture et la fenêtre
 struct Partage {
@@ -95,8 +111,13 @@ pub struct Session {
     pc: HPCON,
     job: HANDLE,
     processus: HANDLE,
+    #[cfg(test)]
     pid: u32,
     entree: Option<Sender<Vec<u8>>>,
+    /// Octets envoyés par `ecrire` que le fil d'écriture n'a pas encore remis au shell
+    en_file: Arc<AtomicUsize>,
+    /// Plafond de `en_file` (réduit par les tests)
+    limite_file: usize,
     partage: Arc<Partage>,
     lecteur: Option<JoinHandle<()>>,
     ecrivain: Option<JoinHandle<()>>,
@@ -201,9 +222,11 @@ impl Session {
                 std::thread::Builder::new().name("terminal-lecture".into()).spawn(move || fil_lecture(lecture, partage, notifier))
             };
             let (tx, rx) = channel::<Vec<u8>>();
+            let en_file = Arc::new(AtomicUsize::new(0));
             let ecrivain = {
                 let ecriture = entree_ecrite.0 as isize;
-                std::thread::Builder::new().name("terminal-ecriture".into()).spawn(move || fil_ecriture(ecriture, rx))
+                let en_file = en_file.clone();
+                std::thread::Builder::new().name("terminal-ecriture".into()).spawn(move || fil_ecriture(ecriture, rx, en_file))
             };
             let (lecteur, ecrivain) = match (lecteur, ecrivain) {
                 (Ok(l), Ok(e)) => (l, e),
@@ -232,40 +255,54 @@ impl Session {
                 }
             };
 
-            Ok(Session { pc, job, processus: pi.hProcess, pid: pi.dwProcessId, entree: Some(tx), partage, lecteur: Some(lecteur), ecrivain: Some(ecrivain), guetteur, colonnes, lignes })
+            Ok(Session { pc, job, processus: pi.hProcess, #[cfg(test)] pid: pi.dwProcessId, entree: Some(tx), en_file, limite_file: LIMITE_FILE_ECRITURE, partage, lecteur: Some(lecteur), ecrivain: Some(ecrivain), guetteur, colonnes, lignes })
         }
     }
 
     /// Identifiant du shell (pour les tests et le suivi de processus)
+    #[cfg(test)]
     pub fn pid(&self) -> u32 {
         self.pid
     }
 
+    #[cfg(test)]
     pub fn colonnes(&self) -> u16 {
         self.colonnes
     }
 
+    #[cfg(test)]
     pub fn lignes(&self) -> u16 {
         self.lignes
     }
 
     /// Envoie des octets au clavier du shell (UTF-8 ou séquences de touches VT). Ne bloque jamais : le fil d'écriture les
-    /// remet au shell à son rythme.
-    pub fn ecrire(&self, octets: &[u8]) {
+    /// remet au shell à son rythme. Rend `false`, sans rien envoyer, si la file d'écriture est pleine (le shell ne lit pas :
+    /// l'appelant le dit à l'écran) ; l'envoi est tout ou rien, jamais un collage coupé en deux.
+    pub fn ecrire(&self, octets: &[u8]) -> bool {
         if octets.is_empty() {
-            return;
+            return true;
         }
-        if let Some(tx) = &self.entree {
-            let _ = tx.send(octets.to_vec());
+        let Some(tx) = &self.entree else { return false };
+        // Réservation avant l'envoi : un seul fil d'interface écrit, mais le fil d'écriture décompte en parallèle
+        if self.en_file.fetch_add(octets.len(), Ordering::AcqRel).saturating_add(octets.len()) > self.limite_file {
+            self.en_file.fetch_sub(octets.len(), Ordering::AcqRel);
+            return false;
         }
+        if tx.send(octets.to_vec()).is_err() {
+            // Fil d'écriture mort (tuyau rompu) : rien ne décomptera cette réservation
+            self.en_file.fetch_sub(octets.len(), Ordering::AcqRel);
+            return false;
+        }
+        true
     }
 
     /// Change la taille de la pseudo-console (le shell reçoit le signal de redimensionnement et redessine). Sans effet si la
-    /// taille ne change pas.
-    pub fn redimensionner(&mut self, colonnes: u16, lignes: u16) {
+    /// taille ne change pas. Rend `false` si Windows refuse : la taille connue reste l'ancienne, et l'appelant doit le dire
+    /// plutôt que de laisser la grille et la pseudo-console diverger sans un mot (QFN8-q).
+    pub fn redimensionner(&mut self, colonnes: u16, lignes: u16) -> bool {
         let (colonnes, lignes) = borner(colonnes, lignes);
         if colonnes == self.colonnes && lignes == self.lignes {
-            return;
+            return true;
         }
         // SAFETY : `pc` est valide tant que la session existe (fermé seulement dans `Drop`)
         let ok = unsafe { ResizePseudoConsole(self.pc, COORD { X: colonnes as i16, Y: lignes as i16 }) }.is_ok();
@@ -273,6 +310,13 @@ impl Session {
             self.colonnes = colonnes;
             self.lignes = lignes;
         }
+        ok
+    }
+
+    /// Tests : réduit le plafond de la file d'écriture pour prouver le refus sans produire des mégaoctets
+    #[cfg(test)]
+    pub(crate) fn limiter_file_ecriture(&mut self, limite: usize) {
+        self.limite_file = limite;
     }
 
     /// Vide le tampon de sortie : tous les octets lus depuis le dernier appel. À appeler quand la fenêtre reçoit la
@@ -285,6 +329,7 @@ impl Session {
     }
 
     /// Le tuyau de sortie est fermé et vidé côté fil : plus aucun octet ne viendra. Il peut rester du texte à prendre.
+    #[cfg(test)]
     pub fn lecture_finie(&self) -> bool {
         self.partage.lecture_finie.load(Ordering::SeqCst)
     }
@@ -423,7 +468,7 @@ fn fil_guet(processus: isize, partage: Arc<Partage>, notifier: Arc<dyn Fn() + Se
 
 /// Fil d'écriture : file d'octets → tuyau d'entrée. Possède et ferme son handle ; s'arrête quand l'émetteur disparaît ou
 /// que le tuyau est rompu.
-fn fil_ecriture(ecriture: isize, rx: std::sync::mpsc::Receiver<Vec<u8>>) {
+fn fil_ecriture(ecriture: isize, rx: std::sync::mpsc::Receiver<Vec<u8>>, en_file: Arc<AtomicUsize>) {
     let h = HANDLE(ecriture as *mut c_void);
     'boucle: while let Ok(octets) = rx.recv() {
         let mut reste = &octets[..];
@@ -435,6 +480,8 @@ fn fil_ecriture(ecriture: isize, rx: std::sync::mpsc::Receiver<Vec<u8>>) {
             }
             reste = &reste[(n as usize).min(reste.len())..];
         }
+        // Le message est remis : sa place se libère dans la file bornée
+        en_file.fetch_sub(octets.len(), Ordering::AcqRel);
     }
     // SAFETY : dernier usage du handle
     unsafe {

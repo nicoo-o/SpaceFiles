@@ -31,6 +31,13 @@ fn large(s: &str) -> Vec<u16> {
 /// Lance `ligne_de_commande` dans une pseudo-console créée avec `drapeaux`, envoie `saisie` au clavier du fils, lit tout ce
 /// qui sort jusqu'à la fin du fils (ou `delai`). Erreur = texte lisible (création refusée, etc.).
 pub fn lancer(ligne_de_commande: &str, drapeaux: u32, saisie: &[u8], delai: Duration, attente_apres_fin: Duration) -> Result<Flux, String> {
+    lancer_par_etapes(ligne_de_commande, drapeaux, &[(0, saisie)], delai, attente_apres_fin)
+}
+
+/// T12 : comme `lancer`, mais la saisie part en plusieurs fois, chaque morceau après une pause (en ms) : une commande tapée
+/// pendant que la précédente tourne serait lue d'avance par le shell et le flux enregistré ne ressemblerait plus à une vraie
+/// session (une invite, une commande, sa sortie, l'invite suivante).
+pub fn lancer_par_etapes(ligne_de_commande: &str, drapeaux: u32, etapes: &[(u64, &[u8])], delai: Duration, attente_apres_fin: Duration) -> Result<Flux, String> {
     unsafe {
         let (mut entree_lue, mut entree_ecrite, mut sortie_lue, mut sortie_ecrite) = (HANDLE::default(), HANDLE::default(), HANDLE::default(), HANDLE::default());
         CreatePipe(&mut entree_lue, &mut entree_ecrite, None, 0).map_err(|e| format!("CreatePipe (entrée) : {e}"))?;
@@ -88,9 +95,12 @@ pub fn lancer(ligne_de_commande: &str, drapeaux: u32, saisie: &[u8], delai: Dura
             recu
         });
 
-        if !saisie.is_empty() {
-            let mut ecrits = 0u32;
-            let _ = WriteFile(entree_ecrite, Some(saisie), Some(&mut ecrits), None);
+        for (pause, saisie) in etapes {
+            std::thread::sleep(Duration::from_millis(*pause));
+            if !saisie.is_empty() {
+                let mut ecrits = 0u32;
+                let _ = WriteFile(entree_ecrite, Some(*saisie), Some(&mut ecrits), None);
+            }
         }
 
         let debut = Instant::now();
@@ -193,6 +203,43 @@ mod tests {
                     Err(e) => println!("MESURE T0 {etiquette} : {e}"),
                 }
             }
+        }
+    }
+
+    /// T12 : enregistre de vrais flux de cmd et de PowerShell lancés avec les invites de SpaceFiles (`Shell::ligne_de_commande`,
+    /// marques OSC 133) dans `docs/terminal/flux-t12/`. Les tests des blocs (`blocs/tests.rs`) rejouent ces fichiers.
+    /// Une commande réussie, deux qui échouent (programme, commande PowerShell), une Entrée vide, `cls`.
+    /// Lancer avec `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn enregistre_flux_t12() {
+        use crate::terminal::session::Shell;
+        let sortie = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs").join("terminal").join("flux-t12");
+        std::fs::create_dir_all(&sortie).unwrap();
+        let ps: &[(u64, &[u8])] = &[
+            (3000, b"echo un\r"),
+            (1500, b"cmd /c exit 3\r"),
+            (1500, b"Get-Item nexistepas\r"),
+            (1500, b"\r"),
+            (1500, b"Write-Output deux trois\r"),
+            (1500, b"cls\r"),
+            (1500, b"echo quatre\r"),
+            (1500, b""),
+        ];
+        let cmd: &[(u64, &[u8])] = &[
+            (1500, b"echo un\r"),
+            (1000, b"dir nexistepas\r"),
+            (1000, b"\r"),
+            (1000, b"echo deux\r"),
+            (1000, b"cls\r"),
+            (1000, b"echo trois\r"),
+            (1000, b""),
+        ];
+        for (nom, shell, etapes) in [("powershell", Shell::PowerShell, ps), ("cmd", Shell::Cmd, cmd)] {
+            let f = lancer_par_etapes(&shell.ligne_de_commande(), 0, etapes, Duration::from_millis(500), Duration::from_millis(500)).expect("session ConPTY");
+            println!("MESURE T12 {nom} : {} octets, OSC 133 = {}, D = {}", f.octets.len(), compter(&f.octets, b"\x1b]133;"), compter(&f.octets, b"\x1b]133;D"));
+            std::fs::write(sortie.join(format!("{nom}.bin")), &f.octets).unwrap();
+            std::fs::write(sortie.join(format!("{nom}.txt")), lisible(&f.octets)).unwrap();
         }
     }
 }

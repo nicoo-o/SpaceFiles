@@ -474,7 +474,7 @@ fn dossier_surveille() -> Option<String> {
     let variable = std::env::var("SPACEFILES_TELECHARGEMENTS").ok();
     let d = choisir_dossier(sans_registre, variable.as_deref(), crate::systeme::chemin_telechargements, |d| std::path::Path::new(d).is_dir());
     match &d {
-        Some(d) => crate::journal::ecrire(crate::journal::Niveau::Info, "navigateur", &format!("dossier surveille : {d}")),
+        Some(d) => crate::journal::ecrire(crate::journal::Niveau::Info, "navigateur", &format!("dossier surveille : {}", crate::journal::nom_seul(d))),
         None => crate::journal::ecrire(crate::journal::Niveau::Info, "navigateur", "aucun dossier a surveiller"),
     }
     d
@@ -624,7 +624,8 @@ fn signale(h: HANDLE, ms: u32) -> bool {
 /// en pause, 10 s si tous le sont, jamais si rien n'est suivi. Le dossier est relu au plus une fois par seconde, rafales
 /// regroupées sur 150 ms et au plus 1 s après le premier signal. Une sortie qu'on n'a pas demandée passe par `fil_mort`.
 fn boucle(dossier: String, fenetre: isize, arret: Arc<Poignee>, generation: u64) {
-    let chemin_w: Vec<u16> = dossier.encode_utf16().chain(std::iter::once(0)).collect();
+    // `chemin_sur` : un dossier à espace ou point final serait sinon normalisé et c'est son voisin qu'on surveillerait (S3-03)
+    let chemin_w: Vec<u16> = crate::operations::chemin_sur(&dossier).encode_utf16().chain(std::iter::once(0)).collect();
     let filtre = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE;
     // SAFETY: `chemin_w` se termine par 0 et vit pendant l'appel ; le handle rendu est fermé plus bas, avant le retour
     let ouvert = unsafe { FindFirstChangeNotificationW(PCWSTR(chemin_w.as_ptr()), FALSE, filtre) };

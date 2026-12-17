@@ -37,7 +37,7 @@ pub const WM_NETTOYAGE_FINI: u32 = WM_APP + 62;
 pub const WM_NETTOYAGE_PROGRES: u32 = WM_APP + 63;
 
 /// Attribut Windows d'une jonction ou d'un lien symbolique
-const ATTRIBUT_REPARSE: u32 = 0x400;
+pub(crate) const ATTRIBUT_REPARSE: u32 = 0x400;
 const MO: u64 = 1024 * 1024;
 const GO: u64 = 1024 * MO;
 /// Âge (jours) au-delà duquel un élément de `Temp` est proposé : choix de l'auteur, 19/11/2026
@@ -95,6 +95,8 @@ pub enum Base {
     Local,
     /// Dossier temporaire de l'utilisateur (`GetTempPath`)
     Temp,
+    /// Dossier personnel de l'utilisateur (`FOLDERID_Profile`) : `.cargo`, `.gradle`
+    Profil,
 }
 
 #[derive(Debug)]
@@ -115,8 +117,11 @@ pub struct Modele {
 
 const RISQUE_SHADERS: &str = "Recréé par le pilote ; saccades et chargements plus longs au premier lancement de chaque jeu.";
 
-/// Les sept modèles validés. Aucun nom de programme n'y figure : seuls les dossiers des pilotes graphiques et de Windows.
-pub const MODELES: [Modele; 7] = [
+const RISQUE_TELECHARGE: &str = "Re-téléchargé au besoin ; la première utilisation suivante est plus lente, et sans réseau elle échoue.";
+
+/// Les onze modèles validés (les sept premiers le 19/11/2026, les quatre derniers, caches de navigateurs et d'outils de
+/// développement, le 23/11/2026). Dossiers des pilotes graphiques, de Windows et de caches qui se recréent seuls.
+pub const MODELES: [Modele; 11] = [
     Modele {
         id: "temp",
         libelle: "Fichiers temporaires",
@@ -188,6 +193,53 @@ pub const MODELES: [Modele; 7] = [
         seuil: 1,
         anormal: None,
     },
+    Modele {
+        id: "navigateurs",
+        libelle: "Caches de navigateurs (Edge, Chrome)",
+        risque: "Les pages se rechargent plus lentement une fois ; connexions et mots de passe sont gardés (profil Default). Fermez le navigateur pour tout vider.",
+        racines: &[
+            (Base::Local, r"Microsoft\Edge\User Data\Default\Cache"),
+            (Base::Local, r"Microsoft\Edge\User Data\Default\Code Cache"),
+            (Base::Local, r"Microsoft\Edge\User Data\Default\GPUCache"),
+            (Base::Local, r"Google\Chrome\User Data\Default\Cache"),
+            (Base::Local, r"Google\Chrome\User Data\Default\Code Cache"),
+            (Base::Local, r"Google\Chrome\User Data\Default\GPUCache"),
+        ],
+        regle: Regle::Tout,
+        mode: Mode::Direct,
+        seuil: 10 * MO,
+        anormal: Some(2 * GO),
+    },
+    Modele {
+        id: "paquets",
+        libelle: "Caches npm, pip et NuGet",
+        risque: RISQUE_TELECHARGE,
+        racines: &[(Base::Local, "npm-cache"), (Base::Local, r"pip\Cache"), (Base::Local, r"NuGet\v3-cache")],
+        regle: Regle::Tout,
+        mode: Mode::Direct,
+        seuil: 10 * MO,
+        anormal: Some(5 * GO),
+    },
+    Modele {
+        id: "cargo",
+        libelle: "Téléchargements de cargo (registry cache et src)",
+        risque: RISQUE_TELECHARGE,
+        racines: &[(Base::Profil, r".cargo\registry\cache"), (Base::Profil, r".cargo\registry\src")],
+        regle: Regle::Tout,
+        mode: Mode::Direct,
+        seuil: 10 * MO,
+        anormal: Some(5 * GO),
+    },
+    Modele {
+        id: "gradle",
+        libelle: "Caches de Gradle",
+        risque: "Re-téléchargé au prochain build, qui est plus long ; sans réseau, un build Gradle échoue.",
+        racines: &[(Base::Profil, r".gradle\caches")],
+        regle: Regle::Tout,
+        mode: Mode::Direct,
+        seuil: 10 * MO,
+        anormal: Some(5 * GO),
+    },
 ];
 
 /// Dossiers de l'utilisateur dont les racines sont tirées ; injectables pour tester sur un faux profil
@@ -212,16 +264,17 @@ impl Racines {
         match b {
             Base::Local => self.local.as_deref(),
             Base::Temp => self.temp.as_deref(),
+            Base::Profil => self.profil.as_deref(),
         }
     }
 }
 
 /// Noms de dossiers que rien ne doit jamais toucher, cherchés sous le profil
-const INTERDITS: [&str; 5] = ["windows", "program files", "program files (x86)", "prefetch", "system volume information"];
+pub(crate) const INTERDITS: [&str; 5] = ["windows", "program files", "program files (x86)", "prefetch", "system volume information"];
 
 /// Composants d'un chemin en minuscules, sans le séparateur final ; `None` s'il contient `..` ou `.`
 /// (un chemin lexical honnête : aucune évasion par remontée)
-fn composants(p: &Path) -> Option<Vec<String>> {
+pub(crate) fn composants(p: &Path) -> Option<Vec<String>> {
     let mut v = Vec::new();
     for c in p.components() {
         match c {
@@ -235,7 +288,7 @@ fn composants(p: &Path) -> Option<Vec<String>> {
 }
 
 /// Vrai si `chemin` est un descendant strict de `parent` (comparaison sans casse, par composants)
-fn descendant_strict(chemin: &Path, parent: &Path) -> bool {
+pub(crate) fn descendant_strict(chemin: &Path, parent: &Path) -> bool {
     match (composants(chemin), composants(parent)) {
         (Some(c), Some(p)) => c.len() > p.len() && c[..p.len()] == p[..],
         _ => false,
@@ -254,6 +307,16 @@ pub fn racines_valides(m: &Modele, r: &Racines) -> Vec<PathBuf> {
             // `GetTempPath` rend parfois un chemin court (`C:\Users\NICOLA~1\…`) alors que le profil est en noms longs :
             // sans développement, la comparaison échouerait et la catégorie disparaîtrait sans un mot
             let b = PathBuf::from(crate::operations::developper(&b.to_string_lossy()));
+            // Un `%TEMP%` redirigé vers Documents ou le Bureau resterait « sous le profil » : on exige qu'il soit sous
+            // `%LOCALAPPDATA%` (son emplacement normal), sinon la catégorie disparaît plutôt que de proposer ces fichiers
+            // (QFN8-p). `%WINDIR%\Temp` est hors profil, donc déjà écarté plus bas.
+            if matches!(base, Base::Temp) {
+                let local = r.local.as_deref()?;
+                let local = PathBuf::from(crate::operations::developper(&local.to_string_lossy()));
+                if !descendant_strict(&b, &local) {
+                    return None;
+                }
+            }
             let chemin = if sous.is_empty() { b } else { b.join(sous) };
             if !descendant_strict(&chemin, profil) {
                 return None;
@@ -433,7 +496,7 @@ fn mesurer_dossiers(m: &Modele, r: &Racines, maintenant: SystemTime) -> Option<C
             }
             Regle::DumpsSaufRecents(gardes) => {
                 liste.retain(|e| e.est_fichier && est_dmp(&e.chemin));
-                liste.sort_by(|a, b| b.date.cmp(&a.date));
+                crate::tri::trier_par(&mut liste, |a, b| b.date.cmp(&a.date));
                 liste.drain(..gardes.min(liste.len()));
             }
             Regle::CorbeilleWindows => return None,
@@ -476,7 +539,7 @@ pub fn mesurer_tout(r: &Racines, maintenant: SystemTime, corbeille: impl FnOnce(
             v.push(Categorie { id: m.id, libelle: m.libelle, risque: m.risque, mode: m.mode, octets, fichiers: elements, elements, illisibles: 0, anormal: false, chemins: Vec::new() });
         }
     }
-    v.sort_by(|a, b| b.octets.cmp(&a.octets));
+    crate::tri::trier_par(&mut v, |a, b| b.octets.cmp(&a.octets));
     v
 }
 
@@ -531,9 +594,26 @@ pub fn prendre() -> Option<Vec<Categorie>> {
     RESULTAT.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
-/// Total des catégories mesurées (octets)
+/// Total des catégories mesurées (octets), sans distinguer libéré et Corbeille : pour les tests ; l'écran passe par `resume_totaux`
+#[cfg(test)]
 pub fn total(c: &[Categorie]) -> u64 {
     c.iter().map(|x| x.octets).sum()
+}
+
+/// Octets libérés tout de suite (suppression directe, Corbeille vidée) et octets seulement envoyés à la Corbeille, qui ne
+/// libèrent rien avant son vidage (QFN8-c).
+pub fn total_separe(c: &[Categorie]) -> (u64, u64) {
+    c.iter().fold((0, 0), |(libere, corbeille), x| if x.mode == Mode::Corbeille { (libere, corbeille + x.octets) } else { (libere + x.octets, corbeille) })
+}
+
+/// Résumé des totaux pour l'écran : n'annonce « libérables » que ce qui l'est vraiment
+pub fn resume_totaux(c: &[Categorie], taille: &dyn Fn(u64) -> String) -> String {
+    let (libere, corbeille) = total_separe(c);
+    match (libere, corbeille) {
+        (_, 0) => format!("{} libérables", taille(libere)),
+        (0, _) => format!("{} envoyés à la Corbeille, libérés à son vidage", taille(corbeille)),
+        _ => format!("{} libérables · {} envoyés à la Corbeille (libérés à son vidage)", taille(libere), taille(corbeille)),
+    }
 }
 
 // ───────────────────────── Suppression (E4b) ─────────────────────────
@@ -735,7 +815,7 @@ fn parmi_les_recents(chemin: &Path, n: usize) -> bool {
             m.is_file().then(|| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), e.path()))
         })
         .collect();
-    v.sort_by(|a, b| b.0.cmp(&a.0));
+    crate::tri::trier_par(&mut v, |a, b| b.0.cmp(&a.0));
     let cible = composants(chemin);
     v.iter().take(n).any(|(_, p)| composants(p) == cible)
 }
@@ -834,7 +914,13 @@ pub fn supprimer(
     let mut bilan = Bilan::default();
     PROG_FAIT.store(0, Ordering::Relaxed);
     PROG_TOTAL.store(demandes.iter().map(|d| d.chemins.len().max(1)).sum(), Ordering::Relaxed);
-    for d in demandes {
+    // La Corbeille Windows passe toujours en premier : les catégories arrivent triées par taille, donc Temp ou Plantages
+    // (envoyés à la Corbeille) pourraient la précéder, et son vidage rendrait définitif ce qu'ils viennent d'y mettre
+    // alors que la confirmation les annonçait récupérables (QFN8-d). Le tri est stable : l'ordre relatif des autres reste.
+    let est_corbeille = |d: &Categorie| MODELES.iter().any(|m| m.id == d.id && m.regle == Regle::CorbeilleWindows);
+    let mut ordre: Vec<&Categorie> = demandes.iter().collect();
+    crate::tri::trier_par_cle(&mut ordre, |d| !est_corbeille(d));
+    for d in ordre {
         // Un identifiant inconnu n'a pas de règle : on n'efface rien
         let Some(m) = MODELES.iter().find(|m| m.id == d.id) else { continue };
         let mut b = BilanCategorie { id: m.id, libelle: m.libelle, mode: m.mode, supprimes: 0, octets: 0, en_usage: 0, refuses: 0 };
@@ -899,7 +985,7 @@ fn large(p: &Path) -> Vec<u16> {
 /// trop gros pour la Corbeille, par exemple le cache de shaders de 25 Go) la rendait modale, donc désactivait la fenêtre
 /// de l'auteur — plus de clic ni de clavier, sans qu'on voie la question (constat du 19/11/2026). Sans propriétaire,
 /// la question reste une fenêtre indépendante et SpaceFiles garde la main.
-unsafe fn vers_corbeille(_hwnd: HWND, chemin: &Path) -> bool {
+pub(crate) unsafe fn vers_corbeille(_hwnd: HWND, chemin: &Path) -> bool {
     let essai = || -> windows::core::Result<bool> {
         let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
         let drapeaux = FOF_SILENT.0
@@ -959,6 +1045,11 @@ pub fn fermeture_deja_refusee() -> bool {
     FERMETURE_REFUSEE.swap(true, Ordering::AcqRel)
 }
 
+/// Une autre suppression (règles de la page AUTOMATIQUE) a fini : la prochaine fermeture sera de nouveau refusée une fois
+pub(crate) fn rearmer_fermeture() {
+    FERMETURE_REFUSEE.store(false, Ordering::Release);
+}
+
 /// Garde du fil de suppression : libère COM à la sortie du fil, et le drapeau « en cours » si le bilan n'a pas été posté
 /// (panique avec `unwind`) ; sinon c'est `prendre_bilan` qui le baisse.
 struct GardeSuppression {
@@ -983,6 +1074,11 @@ impl Drop for GardeSuppression {
 /// la fenêtre reçoit `WM_NETTOYAGE_FINI`. Faux si un fil tourne déjà ou n'a pas pu démarrer.
 pub fn lancer_suppression(hwnd: HWND, demandes: Vec<Categorie>) -> bool {
     if SUPPRESSION_EN_COURS.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    // Une règle de la page AUTOMATIQUE (ou « Tout nettoyer ») s'applique déjà : une seule exécution à la fois
+    if super::automatique::application_en_cours() {
+        SUPPRESSION_EN_COURS.store(false, Ordering::Release);
         return false;
     }
     let h = hwnd.0 as isize;
@@ -1079,6 +1175,60 @@ mod tests {
         }
     }
 
+    /// Crée la jonction `lien` vers `cible` sans processus externe (avant : `cmd /C mklink /J`, qui a échoué une fois sous
+    /// charge sans cause connue). Dossier vide créé, puis point d'analyse `IO_REPARSE_TAG_MOUNT_POINT` posé par
+    /// `FSCTL_SET_REPARSE_POINT` ; une jonction ne demande aucun droit particulier. Le message d'erreur dit l'étape.
+    fn jonction(lien: &Path, cible: &Path) -> Result<(), String> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+        const TAG_MOUNT_POINT: u32 = 0xA000_0003;
+        const BACKUP_SEMANTICS_ET_REPARSE: u32 = 0x0200_0000 | 0x0020_0000;
+        let absolue = fs::canonicalize(cible).map_err(|e| format!("cible {} : {e}", cible.display()))?;
+        let texte = absolue.to_string_lossy().into_owned();
+        // `canonicalize` rend `\\?\C:\...` ; le nom de substitution d'une jonction est `\??\C:\...`
+        let sans_prefixe = texte.strip_prefix(r"\\?\").unwrap_or(&texte);
+        let substitut: Vec<u16> = format!(r"\??\{sans_prefixe}").encode_utf16().collect();
+        let octets_sub = (substitut.len() * 2) as u16;
+        // Tampon REPARSE_DATA_BUFFER : en-tête de 8 octets, 4 décalages/longueurs (8 octets), puis nom de substitution et nom
+        // affiché, chacun terminé par un zéro. Le nom affiché est vide.
+        let longueur_donnees = 8 + octets_sub + 2 + 2;
+        let mut tampon: Vec<u8> = Vec::with_capacity(8 + longueur_donnees as usize);
+        tampon.extend_from_slice(&TAG_MOUNT_POINT.to_le_bytes());
+        tampon.extend_from_slice(&longueur_donnees.to_le_bytes());
+        tampon.extend_from_slice(&0u16.to_le_bytes());
+        tampon.extend_from_slice(&0u16.to_le_bytes()); // décalage du nom de substitution
+        tampon.extend_from_slice(&octets_sub.to_le_bytes());
+        tampon.extend_from_slice(&(octets_sub + 2).to_le_bytes()); // décalage du nom affiché
+        tampon.extend_from_slice(&0u16.to_le_bytes()); // longueur du nom affiché
+        for u in &substitut {
+            tampon.extend_from_slice(&u.to_le_bytes());
+        }
+        tampon.extend_from_slice(&[0, 0, 0, 0]);
+        fs::create_dir(lien).map_err(|e| format!("création du dossier {} : {e}", lien.display()))?;
+        let poignee = fs::OpenOptions::new().write(true).custom_flags(BACKUP_SEMANTICS_ET_REPARSE).open(lien).map_err(|e| format!("ouverture de {} : {e}", lien.display()))?;
+        let mut rendus = 0u32;
+        // SAFETY : la poignée vit pendant l'appel, `tampon` est un REPARSE_DATA_BUFFER complet dont la taille est passée telle quelle
+        let r = unsafe {
+            windows::Win32::System::IO::DeviceIoControl(
+                windows::Win32::Foundation::HANDLE(poignee.as_raw_handle()),
+                FSCTL_SET_REPARSE_POINT,
+                Some(tampon.as_ptr().cast()),
+                tampon.len() as u32,
+                None,
+                0,
+                Some(&mut rendus),
+                None,
+            )
+        };
+        if let Err(e) = r {
+            drop(poignee);
+            let _ = fs::remove_dir(lien);
+            return Err(format!("FSCTL_SET_REPARSE_POINT sur {} : {e}", lien.display()));
+        }
+        Ok(())
+    }
+
     /// Une date fixe pour tous les tests : « maintenant »
     fn maintenant() -> SystemTime {
         static T: std::sync::OnceLock<SystemTime> = std::sync::OnceLock::new();
@@ -1111,7 +1261,7 @@ mod tests {
             assert_eq!(m.mode == Mode::Definitif, m.regle == Regle::CorbeilleWindows);
             assert!(m.seuil >= 1);
         }
-        assert_eq!(MODELES.len(), 7);
+        assert_eq!(MODELES.len(), 11);
     }
 
     #[test]
@@ -1164,6 +1314,52 @@ mod tests {
         g.fichier(&g.local().join("AMD").join("DxCache").join("a.bin"), 4 * MO as usize, 0);
         g.fichier(&g.local().join("Intel").join("ShaderCache").join("a.bin"), MO as usize, 0);
         assert_eq!(ids(&mesurer(&g)), vec!["nvidia", "amd", "intel"]);
+    }
+
+    #[test]
+    fn les_caches_de_navigateurs_et_d_outils_sont_mesures_et_gardes_par_la_porte() {
+        let f = Faux::nouveau("caches-dev");
+        let profil = f.r.profil.clone().unwrap();
+        f.fichier(&f.local().join(r"Microsoft\Edge\User Data\Default\Cache\Cache_Data\a.bin"), 6 * MO as usize, 0);
+        f.fichier(&f.local().join(r"Google\Chrome\User Data\Default\GPUCache\b.bin"), 6 * MO as usize, 0);
+        // Les cookies et mots de passe du même profil ne sont pas une racine : ils ne comptent jamais
+        f.fichier(&f.local().join(r"Google\Chrome\User Data\Default\Login Data"), 6 * MO as usize, 0);
+        f.fichier(&f.local().join("npm-cache").join("_cacache").join("c.bin"), 11 * MO as usize, 0);
+        f.fichier(&profil.join(r".cargo\registry\cache\index\x.crate"), 11 * MO as usize, 0);
+        f.fichier(&profil.join(r".cargo\registry\src\index\y.rs"), 11 * MO as usize, 0);
+        f.fichier(&profil.join(r".cargo\bin\cargo.exe"), 11 * MO as usize, 0);
+        f.fichier(&profil.join(r".gradle\caches\modules\z.jar"), 11 * MO as usize, 0);
+        f.fichier(&profil.join(r".gradle\gradle.properties"), 11 * MO as usize, 0);
+        let v = mesurer(&f);
+        let mut noms = ids(&v);
+        noms.sort_unstable();
+        assert_eq!(noms, vec!["cargo", "gradle", "navigateurs", "paquets"]);
+        let octets = |id: &str| v.iter().find(|c| c.id == id).unwrap().octets;
+        assert_eq!(octets("navigateurs"), 12 * MO, "Login Data n'est pas compté");
+        assert_eq!(octets("cargo"), 22 * MO, "cargo\\bin n'est pas compté");
+        assert_eq!(octets("gradle"), 11 * MO, "gradle.properties n'est pas compté");
+        // La porte : un enfant direct d'une racine passe ; les bijoux voisins et les évasions non
+        let cargo = modele("cargo");
+        assert!(est_autorise(cargo, &profil.join(r".cargo\registry\cache\index"), &f.r));
+        assert!(!est_autorise(cargo, &profil.join(r".cargo\bin\cargo.exe"), &f.r));
+        assert!(!est_autorise(cargo, &profil.join(r".cargo\registry"), &f.r));
+        assert!(!est_autorise(modele("navigateurs"), &f.local().join(r"Google\Chrome\User Data\Default\Login Data"), &f.r));
+        assert!(!est_autorise(modele("gradle"), &profil.join(r".gradle\gradle.properties"), &f.r));
+        // Sans dossier personnel connu, les modèles qui en dépendent disparaissent : aucun chemin de repli
+        let sans = Racines { profil: None, ..f.r.clone() };
+        assert!(racines_valides(cargo, &sans).is_empty());
+    }
+
+    #[test]
+    fn un_temp_redirige_hors_de_localappdata_n_est_pas_une_racine() {
+        let f = Faux::nouveau("temp-redirige");
+        let profil = f.r.profil.clone().unwrap();
+        let temp = modele("temp");
+        assert!(!racines_valides(temp, &f.r).is_empty(), "le Temp normal reste accepté");
+        let docs = Racines { temp: Some(profil.join("Documents")), ..f.r.clone() };
+        assert!(racines_valides(temp, &docs).is_empty(), "Documents ne doit jamais devenir une racine de nettoyage");
+        let hors_local = Racines { temp: Some(profil.join("Temp")), ..f.r.clone() };
+        assert!(racines_valides(temp, &hors_local).is_empty());
     }
 
     #[test]
@@ -1224,8 +1420,7 @@ mod tests {
         f.fichier(&f.local().join("D3DSCache").join("c.bin"), 2 * MO as usize, 0);
         // Jonction dans le cache vers un dossier hors liste (une jonction ne demande aucun droit particulier)
         let lien = f.local().join("D3DSCache").join("lien");
-        let ok = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&lien).arg(&hors).output().unwrap();
-        assert!(ok.status.success(), "mklink /J a échoué : {}", String::from_utf8_lossy(&ok.stdout));
+        jonction(&lien, &hors).expect("jonction");
         assert!(lien.join("precieux.bin").exists());
         let v = mesurer(&f);
         assert_eq!(v[0].octets, 2 * MO, "le contenu de la jonction ne doit pas être compté");
@@ -1235,8 +1430,7 @@ mod tests {
         let cible = g.base.join("ailleurs");
         g.fichier(&cible.join("x.bin"), 3 * MO as usize, 0);
         fs::create_dir_all(g.local().join("NVIDIA")).unwrap();
-        let ok = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(g.local().join("NVIDIA").join("DXCache")).arg(&cible).output().unwrap();
-        assert!(ok.status.success());
+        jonction(&g.local().join("NVIDIA").join("DXCache"), &cible).expect("jonction");
         assert!(mesurer(&g).is_empty());
         // Nettoyage : retirer la jonction avant le dossier, pour que la suppression du faux profil ne descende pas dedans
         let _ = fs::remove_dir(&lien);
@@ -1251,8 +1445,7 @@ mod tests {
         let cible = f.base.join("autre-disque").join("NVIDIA");
         f.fichier(&cible.join("DXCache").join("x.bin"), 3 * MO as usize, 0);
         let lien = f.local().join("NVIDIA");
-        let ok = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&lien).arg(&cible).output().unwrap();
-        assert!(ok.status.success(), "mklink /J a échoué : {}", String::from_utf8_lossy(&ok.stdout));
+        jonction(&lien, &cible).expect("jonction");
         assert!(mesurer(&f).is_empty(), "rien ne doit être mesuré derrière une jonction du profil");
         let m = modele("nvidia");
         assert!(racines_valides(m, &f.r).is_empty());
@@ -1370,6 +1563,17 @@ mod tests {
     }
 
     #[test]
+    fn les_totaux_separent_la_corbeille_du_libere() {
+        let cat = |mode, octets| Categorie { mode, octets, ..demande("temp", Vec::new()) };
+        let v = [cat(Mode::Corbeille, 300), cat(Mode::Direct, 50), cat(Mode::Definitif, 7)];
+        assert_eq!(total_separe(&v), (57, 300));
+        let t = |o: u64| format!("{o} o");
+        assert_eq!(resume_totaux(&v[1..2], &t), "50 o libérables");
+        assert_eq!(resume_totaux(&v[0..1], &t), "300 o envoyés à la Corbeille, libérés à son vidage");
+        assert!(resume_totaux(&v, &t).starts_with("57 o libérables · 300 o envoyés à la Corbeille"));
+    }
+
+    #[test]
     fn le_mode_direct_efface_le_contenu_et_compte_les_octets() {
         let f = Faux::nouveau("direct");
         let d3d = f.local().join("D3DSCache");
@@ -1440,8 +1644,7 @@ mod tests {
         f.fichier(&d3d.join("dossier").join("d.bin"), MO as usize, 0);
         // Une jonction au premier niveau, une autre plus profond : aucune ne doit être suivie
         for lien in [d3d.join("lien"), d3d.join("dossier").join("lien2")] {
-            let ok = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&lien).arg(&hors).output().unwrap();
-            assert!(ok.status.success(), "mklink /J a échoué : {}", String::from_utf8_lossy(&ok.stdout));
+            jonction(&lien, &hors).expect("jonction");
         }
         // Mesure à la main : celle de `mesurer` ignore les jonctions, la suppression doit aussi savoir les rencontrer
         let b = supprimer_faux(&f, &[demande("d3d", vec![d3d.join("c.bin"), d3d.join("dossier")])]);
@@ -1494,8 +1697,7 @@ mod tests {
         f.fichier(&hors.join("precieux.bin"), 1000, 100);
         let racine = f.local().join("D3DSCache").join("x");
         fs::create_dir_all(racine.parent().unwrap()).unwrap();
-        let ok = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&racine).arg(&hors).output().unwrap();
-        assert!(ok.status.success());
+        jonction(&racine, &hors).expect("jonction");
         // Comme si « x » avait été remplacé par une jonction entre la vérification et l'effacement
         let mut octets = 0;
         let _ = effacer_direct(&racine, &mut octets);
@@ -1528,6 +1730,33 @@ mod tests {
         appels.set(0);
         let b = supprimer(&[c], &f.r, maintenant(), &|_| false, &|| false, &mesure);
         assert_eq!((b.supprimes(), b.categories[0].en_usage, b.categories[0].octets), (0, 3, 0), "{b:?}");
+    }
+
+    #[test]
+    fn la_corbeille_windows_est_videe_avant_les_autres_categories() {
+        let f = Faux::nouveau("ordre-corbeille");
+        let journal = std::cell::RefCell::new(Vec::<&'static str>::new());
+        let temp = demande("temp", vec![f.base.join("x.tmp")]);
+        let corbeille = demande("corbeille", Vec::new());
+        // Temp d'abord (tri par taille décroissante) : la Corbeille doit quand même passer la première
+        let b = supprimer(
+            &[temp, corbeille],
+            &f.r,
+            maintenant(),
+            &|_| {
+                journal.borrow_mut().push("element");
+                true
+            },
+            &|| {
+                journal.borrow_mut().push("vidage");
+                true
+            },
+            &|| None,
+        );
+        let j = journal.borrow();
+        assert_eq!(j.first(), Some(&"vidage"), "{j:?}");
+        // Le bilan suit l'ordre d'exécution : la Corbeille est en tête
+        assert_eq!(b.categories[0].id, "corbeille", "{b:?}");
     }
 
     #[test]
@@ -1583,8 +1812,7 @@ mod tests {
         // Après la mesure, le dossier devient une jonction (vers l'ancien contenu, déplacé hors du profil)
         let ailleurs = f.base.join("ailleurs");
         fs::rename(&d3d, &ailleurs).unwrap();
-        let ok = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&d3d).arg(&ailleurs).output().unwrap();
-        assert!(ok.status.success());
+        jonction(&d3d, &ailleurs).expect("jonction");
         let b = supprimer_faux(&f, &[categorie(&v, "d3d")]);
         assert_eq!((b.supprimes(), b.categories[0].refuses), (0, 1), "{b:?}");
         assert!(ailleurs.join("a.bin").exists());

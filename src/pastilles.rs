@@ -166,6 +166,9 @@ pub struct Pastille {
     pub en_pause: bool,
     /// Mot posé à droite à la place de la jauge : « EN ATTENTE », « TERMINÉ », « ERREUR »
     pub etiquette: Option<String>,
+    /// N55 : « ENCORE 3 MIN ». Hors de `etiquette` : le lecteur d'écran lit celle-ci, et un texte qui change sans cesse
+    /// serait répété
+    pub restant: Option<String>,
     /// Message de l'opération en échec
     pub message: Option<String>,
     /// Identité stable (numéro de l'opération) : le rang d'une pastille change quand la liste change, pas sa clé. Un clic sur un
@@ -184,11 +187,11 @@ impl Pastille {
         if destination.is_some() {
             boutons.insert(0, Bouton::Destination);
         }
-        Pastille { genre: Genre::Operation, libelle, avancement: avancement.clamp(0.0, 1.0), tete: Tete::Grille, boutons, destination, en_pause, etiquette: None, message: None, cle: 0 }
+        Pastille { genre: Genre::Operation, libelle, avancement: avancement.clamp(0.0, 1.0), tete: Tete::Grille, boutons, destination, en_pause, etiquette: None, restant: None, message: None, cle: 0 }
     }
 
     pub fn attente(libelle: String) -> Self {
-        Pastille { genre: Genre::Attente, libelle, avancement: 0.0, tete: Tete::Vide, boutons: Vec::new(), destination: None, en_pause: false, etiquette: Some("EN ATTENTE".into()), message: None, cle: 0 }
+        Pastille { genre: Genre::Attente, libelle, avancement: 0.0, tete: Tete::Vide, boutons: Vec::new(), destination: None, en_pause: false, etiquette: Some("EN ATTENTE".into()), restant: None, message: None, cle: 0 }
     }
 
     pub fn fin(libelle: String, destination: Option<String>) -> Self {
@@ -196,15 +199,15 @@ impl Pastille {
         if destination.is_some() {
             boutons.insert(0, Bouton::Destination);
         }
-        Pastille { genre: Genre::Fin, libelle, avancement: 1.0, tete: Tete::Coche, boutons, destination, en_pause: false, etiquette: Some("TERMINÉ".into()), message: None, cle: 0 }
+        Pastille { genre: Genre::Fin, libelle, avancement: 1.0, tete: Tete::Coche, boutons, destination, en_pause: false, etiquette: Some("TERMINÉ".into()), restant: None, message: None, cle: 0 }
     }
 
     pub fn erreur(libelle: String, message: String) -> Self {
-        Pastille { genre: Genre::Erreur, libelle, avancement: 0.0, tete: Tete::Croix, boutons: vec![Bouton::Fermer], destination: None, en_pause: false, etiquette: Some("ERREUR".into()), message: Some(message), cle: 0 }
+        Pastille { genre: Genre::Erreur, libelle, avancement: 0.0, tete: Tete::Croix, boutons: vec![Bouton::Fermer], destination: None, en_pause: false, etiquette: Some("ERREUR".into()), restant: None, message: Some(message), cle: 0 }
     }
 
     pub fn annulation(libelle: String) -> Self {
-        Pastille { genre: Genre::Annulation, libelle, avancement: 0.0, tete: Tete::Retour, boutons: vec![Bouton::AnnulerAction], destination: None, en_pause: false, etiquette: None, message: None, cle: 0 }
+        Pastille { genre: Genre::Annulation, libelle, avancement: 0.0, tete: Tete::Retour, boutons: vec![Bouton::AnnulerAction], destination: None, en_pause: false, etiquette: None, restant: None, message: None, cle: 0 }
     }
 
     /// Pastille d'un téléchargement du navigateur. `etiquette` : le mot de droite (taille, « EN PAUSE · … », « TÉLÉCHARGÉ · … »,
@@ -226,6 +229,7 @@ impl Pastille {
             // La grille d'un téléchargement en pause est fixe (même rendu que la pause d'une opération)
             en_pause: phase == PhaseTelechargement::EnPause,
             etiquette: Some(etiquette),
+            restant: None,
             message: None,
             cle,
         }
@@ -233,7 +237,7 @@ impl Pastille {
 
     /// Carte d'information (le `toast` de la maquette : `type:'info'`, déployée d'emblée, texte sans majuscules forcées)
     pub fn info(libelle: String, cle: u64) -> Self {
-        Pastille { genre: Genre::Info, libelle, avancement: 1.0, tete: Tete::Coche, boutons: vec![Bouton::Fermer], destination: None, en_pause: false, etiquette: None, message: None, cle }
+        Pastille { genre: Genre::Info, libelle, avancement: 1.0, tete: Tete::Coche, boutons: vec![Bouton::Fermer], destination: None, en_pause: false, etiquette: None, restant: None, message: None, cle }
     }
 
     pub fn avec_cle(mut self, cle: u64) -> Self {
@@ -555,7 +559,7 @@ fn largeur_fixe(p: &Pastille, touches_l: f32, pourcent_l: f32, mesure: &dyn Fn(&
     if p.genre == Genre::Operation {
         l += ESPACE + BARRES as f32 * BARRE_L + (BARRES - 1) as f32 * BARRE_ECART + ESPACE + pourcent_l;
     }
-    if let Some(e) = &p.etiquette {
+    if let Some(e) = p.etiquette.as_ref().or(p.restant.as_ref()) {
         l += ESPACE + mesure(e);
     }
     if p.genre == Genre::Annulation {
@@ -736,7 +740,9 @@ fn poser(p: &Pastille, index: usize, zone_vue: Zone, plan: &Plan, touches_l: f32
         place.jauge = Some(Zone { x: jx, y: cy - BARRE_H / 2.0, l: jl, h: BARRE_H });
         droite = jx - ESPACE;
     }
-    if let Some(e) = &p.etiquette {
+    // N55 : le temps restant prend la place du mot de droite quand il n'y en a pas, et cède devant le nom dans une fenêtre étroite
+    let restant = p.restant.as_ref().filter(|r| droite - mesure(r) - ESPACE - x >= NOM_MIN);
+    if let Some(e) = p.etiquette.as_ref().or(restant) {
         let l = mesure(e);
         place.etiquette = Some((e.clone(), Zone { x: droite - l, y: zone.y, l, h: HAUTEUR }));
         droite -= l + ESPACE;
@@ -770,6 +776,24 @@ mod tests {
     }
 
     #[test]
+    fn le_temps_restant_est_a_droite_du_nom_et_cede_en_fenetre_etroite() {
+        let mut p = op("COPIE · 3 ÉLÉMENTS", 0.4);
+        p.restant = Some("ENCORE 3 MIN".into());
+        let d = mettre_en_page(1600.0, 220.0, 500.0, &[p.clone()], None, TL, PL, &m);
+        let pl = &d.places[0];
+        let (texte, z) = pl.etiquette.clone().expect("temps restant affiché");
+        assert_eq!(texte, "ENCORE 3 MIN");
+        assert!(z.x >= pl.zone_libelle.droite() && z.droite() <= pl.jauge.unwrap().x, "entre le nom et la jauge");
+        // Un mot de phase (pause, réseau) l'emporte
+        p.etiquette = Some("EN PAUSE".into());
+        let d = mettre_en_page(1600.0, 220.0, 500.0, &[p.clone()], None, TL, PL, &m);
+        assert_eq!(d.places[0].etiquette.as_ref().unwrap().0, "EN PAUSE");
+        p.etiquette = None;
+        let d = mettre_en_page(420.0, 220.0, 500.0, &[p], None, TL, PL, &m);
+        assert!(d.places.first().is_none_or(|x| x.etiquette.is_none()), "fenêtre étroite : le nom passe avant");
+    }
+
+    #[test]
     fn une_pastille_centree_au_ras_de_la_barre() {
         let d = mettre_en_page(1000.0, 220.0, 500.0, &[op("COPIE · 3 ÉLÉMENTS", 0.4)], None, TL, PL, &m);
         assert_eq!(d.places.len(), 1);
@@ -786,7 +810,7 @@ mod tests {
 
     #[test]
     fn trois_pastilles_cote_a_cote_sans_se_chevaucher() {
-        let p = vec![op("COPIE · 3 ÉLÉMENTS", 0.4), Pastille::attente("DEPLACEMENT · 2 ÉLÉMENTS".into()), Pastille::fin("COPIE · 1 ÉLÉMENT".into(), None)];
+        let p = vec![op("COPIE · 3 ÉLÉMENTS", 0.4), Pastille::attente("DÉPLACEMENT · 2 ÉLÉMENTS".into()), Pastille::fin("COPIE · 1 ÉLÉMENT".into(), None)];
         let d = mettre_en_page(1600.0, 220.0, 700.0, &p, None, TL, PL, &m);
         assert_eq!(d.places.len(), 3);
         assert!(d.plus.is_none());
@@ -813,7 +837,7 @@ mod tests {
 
     #[test]
     fn fenetre_etroite_retour_a_la_ligne_vers_le_haut() {
-        let p = vec![op("COPIE · 3 ÉLÉMENTS", 0.4), op("DEPLACEMENT · 2 ÉLÉMENTS", 0.2)];
+        let p = vec![op("COPIE · 3 ÉLÉMENTS", 0.4), op("DÉPLACEMENT · 2 ÉLÉMENTS", 0.2)];
         // Zone de 420 DIP : deux pastilles de plus de 250 ne tiennent pas côte à côte
         let d = mettre_en_page(680.0, 220.0, 500.0, &p, None, TL, PL, &m);
         assert_eq!(d.places.len(), 2);
@@ -860,7 +884,7 @@ mod tests {
 
     #[test]
     fn texte_long_tronque_par_une_ellipse() {
-        let long = "COPIE · UN NOM D'OPERATION ABSOLUMENT TROP LONG POUR TENIR";
+        let long = "COPIE · UN NOM D'OPÉRATION ABSOLUMENT TROP LONG POUR TENIR";
         let d = mettre_en_page(1600.0, 220.0, 500.0, &[op(long, 0.5)], None, TL, PL, &m);
         let pl = &d.places[0];
         assert!(pl.libelle.ends_with('…'), "{}", pl.libelle);
@@ -883,11 +907,11 @@ mod tests {
 
     #[test]
     fn erreur_et_annulation_deployees_sans_survol() {
-        let e = Pastille::erreur("COPIE · 1 ÉLÉMENT".into(), "ACCES REFUSE".into());
+        let e = Pastille::erreur("COPIE · 1 ÉLÉMENT".into(), "ACCÈS REFUSÉ".into());
         let a = Pastille::annulation("SUPPRIMÉ · 1 ÉLÉMENT".into());
         let d = mettre_en_page(1600.0, 220.0, 500.0, &[e, a], None, TL, PL, &m);
         let (pe, pa) = (&d.places[0], &d.places[1]);
-        assert!(pe.deployee && pe.message.as_ref().unwrap().0 == "ACCES REFUSE");
+        assert!(pe.deployee && pe.message.as_ref().unwrap().0 == "ACCÈS REFUSÉ");
         assert_eq!(pe.boutons.iter().map(|b| b.0).collect::<Vec<_>>(), vec![Bouton::Fermer]);
         assert!(pa.deployee && pa.touches.is_some());
         assert_eq!(pa.boutons.iter().map(|b| (b.0, b.2.as_str())).collect::<Vec<_>>(), vec![(Bouton::AnnulerAction, "ANNULER")]);
@@ -954,9 +978,9 @@ mod tests {
         let mut p = op("COPIE · 3 ÉLÉMENTS", 0.5);
         p.en_pause = true;
         assert_eq!(p.nom_accessible(), "Copie, en pause, 50 pour cent");
-        assert_eq!(Pastille::attente("DEPLACEMENT · 2 ÉLÉMENTS".into()).nom_accessible(), "Deplacement, en attente");
+        assert_eq!(Pastille::attente("DÉPLACEMENT · 2 ÉLÉMENTS".into()).nom_accessible(), "Déplacement, en attente");
         assert_eq!(Pastille::fin("COPIE · 1 ÉLÉMENT".into(), None).nom_accessible(), "Copie, terminé");
-        assert_eq!(Pastille::erreur("COPIE · 1 ÉLÉMENT".into(), "ACCES REFUSE".into()).nom_accessible(), "Copie, erreur, acces refuse");
+        assert_eq!(Pastille::erreur("COPIE · 1 ÉLÉMENT".into(), "ACCÈS REFUSÉ".into()).nom_accessible(), "Copie, erreur, accès refusé");
         assert!(Pastille::annulation("SUPPRIMÉ · 1 ÉLÉMENT".into()).nom_accessible().contains("Ctrl Z"));
     }
 

@@ -4,10 +4,7 @@
 use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
-
-use windows::core::HSTRING;
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Pas de fenêtre de console pour les programmes lancés en arrière-plan
 pub const SANS_CONSOLE: u32 = 0x0800_0000;
@@ -111,18 +108,37 @@ fn argument_dossier(d: &str) -> String {
     }
 }
 
-/// Terminal Windows ouvert dans ce dossier (PowerShell s'il n'est pas installé)
-pub fn terminal(dossier: &str) {
-    unsafe {
-        let r = ShellExecuteW(None, None, &HSTRING::from("wt.exe"), &HSTRING::from(format!("-d \"{}\"", argument_dossier(dossier))), None, SW_SHOWNORMAL);
-        if r.0 as isize <= 32 {
-            ShellExecuteW(None, None, &HSTRING::from("powershell.exe"), &HSTRING::from("-NoExit"), &HSTRING::from(dossier), SW_SHOWNORMAL);
-        }
+/// Un dossier en argument entre guillemets, relu à l'identique par `CommandLineToArgvW` et par `std::env::args` :
+/// les `\` finaux sont doublés (`"C:\"` serait lu `C:"` : le guillemet serait pris pour un caractère).
+pub fn argument_cite(d: &str) -> String {
+    let fin = d.len() - d.trim_end_matches('\\').len();
+    format!("\"{d}{}\"", "\\".repeat(fin))
+}
+
+/// Le « dossier » est-il un vrai chemin de fichiers (lecteur `C:\…`, partage `\\serveur\…`, ou vide = aucun dossier précis) qu'on
+/// peut passer en argument à un nouveau processus ? Refuse `sftp://…`, les adresses WebDAV et tout texte portant un guillemet :
+/// `argument_cite` n'échappe pas les `"`, un guillemet dans l'adresse sortirait de l'argument et en ajouterait un autre.
+pub fn dossier_local_pour_argument(d: &str) -> bool {
+    if d.contains('"') {
+        return false;
     }
+    let o = d.as_bytes();
+    d.is_empty() || d.starts_with(r"\\") || (o.len() >= 2 && o[0].is_ascii_alphabetic() && o[1] == b':' && (o.len() == 2 || o[2] == b'\\'))
+}
+
+/// Terminal Windows ouvert dans ce dossier (PowerShell s'il n'est pas installé). Mêmes lancements que « ouvrir ici dans » :
+/// un `;` dans le nom du dossier faisait exécuter la suite par `wt -d "dossier"`. Faux si aucun des deux ne démarre.
+pub fn terminal(dossier: &str) -> bool {
+    use crate::idees::{ouvrir, Programme};
+    ouvrir(Programme::Terminal, dossier) || ouvrir(Programme::PowerShell, dossier)
 }
 
 /// VS Code ouvert sur ce dossier (ou ce fichier). Faux si `code` est introuvable.
 pub fn vscode(chemin: &str) -> bool {
+    // `Code.exe` trouvé : lancé directement (cmd remplacerait un `%VAR%` présent dans le nom du dossier)
+    if let Some(exe) = crate::idees::executable(crate::idees::Programme::Editeur) {
+        return Command::new(exe).arg(chemin).spawn().is_ok();
+    }
     // Guillemets forcés : cmd lirait `&`, `^` ou `(` d'un nom de dossier comme des commandes
     Command::new("cmd").args(["/c", "code"]).raw_arg(format!("\"{}\"", argument_dossier(chemin))).creation_flags(SANS_CONSOLE).spawn().is_ok()
 }
@@ -257,9 +273,9 @@ impl Signature {
     pub fn texte(&self) -> String {
         match self {
             Signature::SansObjet => String::new(),
-            Signature::Aucune => "NON SIGNE".into(),
+            Signature::Aucune => "NON SIGNÉ".into(),
             Signature::Invalide => "SIGNATURE INVALIDE".into(),
-            Signature::NonVerifie => "NON VERIFIE".into(),
+            Signature::NonVerifie => "NON VÉRIFIÉ".into(),
             Signature::Valide(nom) => nom.to_uppercase(),
         }
     }
@@ -354,7 +370,7 @@ pub fn ejecter(lettre: char) -> Result<(), String> {
     // SAFETY: `nom` est terminé par un zéro et vit pendant tout l'appel ; le handle est fermé avant de sortir.
     unsafe {
         let h = CreateFileW(PCWSTR(nom.as_ptr()), GENERIC_RW, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None)
-            .map_err(|_| format!("{lettre}: NON ACCESSIBLE (DROITS OU DISQUE DEJA RETIRE)"))?;
+            .map_err(|_| format!("{lettre}: NON ACCESSIBLE (DROITS OU DISQUE DÉJÀ RETIRÉ)"))?;
         let ioctl = |code: u32, entree: Option<&[u8]>| {
             let mut n = 0u32;
             DeviceIoControl(h, code, entree.map(|e| e.as_ptr() as *const _), entree.map_or(0, |e| e.len() as u32), None, 0, Some(&mut n), None).is_ok()
@@ -379,7 +395,7 @@ pub fn ejecter(lettre: char) -> Result<(), String> {
             Err(format!("{lettre}: IMPOSSIBLE A DEMONTER"))
         } else {
             let _ = ioctl(IOCTL_STORAGE_MEDIA_REMOVAL, Some(&[0u8]));
-            if ioctl(IOCTL_STORAGE_EJECT_MEDIA, None) { Ok(()) } else { Err(format!("{lettre}: DEMONTE, MAIS LE MATERIEL REFUSE L'EJECTION (LE RETIRER SANS DANGER)")) }
+            if ioctl(IOCTL_STORAGE_EJECT_MEDIA, None) { Ok(()) } else { Err(format!("{lettre}: DÉMONTÉ, MAIS LE MATÉRIEL REFUSE L'ÉJECTION (LE RETIRER SANS DANGER)")) }
         };
         let _ = CloseHandle(h);
         r
@@ -390,7 +406,7 @@ pub fn ejecter(lettre: char) -> Result<(), String> {
 const TAILLE_VERIFIEE_MAX: u64 = 64 << 20;
 
 /// Signataire d'un programme par `WinVerifyTrust`, sans réseau (ni révocation ni téléchargement de certificats).
-/// shortcut: signature intégrée seulement ; un fichier signé par catalogue (beaucoup de fichiers de Windows) sort « NON SIGNE »,
+/// shortcut: signature intégrée seulement ; un fichier signé par catalogue (beaucoup de fichiers de Windows) sort « NON SIGNÉ »,
 /// à améliorer avec `CryptCATAdminAcquireContext` si ce cas gêne.
 pub fn signature(chemin: &str) -> Signature {
     use windows::core::{GUID, PCWSTR};
@@ -453,18 +469,26 @@ pub fn debloquer(chemin: &str) -> Result<(), String> {
 
 /// SHA-256 d'un fichier (lu par morceaux de 1 Mo)
 pub fn empreinte(chemin: &str) -> Result<String, String> {
+    Ok(empreinte_annulable(chemin, &AtomicBool::new(false))?.unwrap_or_default())
+}
+
+/// Comme `empreinte`, abandonnable entre deux morceaux : `Ok(None)` quand `arret` est levé
+pub fn empreinte_annulable(chemin: &str, arret: &AtomicBool) -> Result<Option<String>, String> {
     use std::io::Read;
     let mut f = std::fs::File::open(chemin).map_err(|e| e.to_string().to_uppercase())?;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     loop {
+        if arret.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         let n = f.read(&mut buf).map_err(|e| e.to_string().to_uppercase())?;
         if n == 0 {
             break;
         }
         h.ajouter(&buf[..n]);
     }
-    Ok(h.finir())
+    Ok(Some(h.finir()))
 }
 
 /// Compare par SHA-256 chaque fichier copié à son original (dossiers parcourus, liens ignorés).
@@ -539,6 +563,34 @@ pub fn baliser(chemins: &[String], b: Option<Balise>) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn empreinte_abandonnable() {
+        let f = std::env::temp_dir().join(format!("sf-empreinte-{}", std::process::id()));
+        std::fs::write(&f, b"abc").unwrap();
+        let chemin = f.to_string_lossy().into_owned();
+        let calculee = super::empreinte_annulable(&chemin, &super::AtomicBool::new(false)).unwrap();
+        assert_eq!(calculee.as_deref(), Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+        assert_eq!(super::empreinte_annulable(&chemin, &super::AtomicBool::new(true)).unwrap(), None);
+        let _ = std::fs::remove_file(f);
+    }
+
+    #[test]
+    fn seul_un_dossier_local_passe_en_argument_eleve() {
+        for bon in ["", r"C:\", r"D:\a b\c", "c:", r"\\serveur\partage\x"] {
+            assert!(super::dossier_local_pour_argument(bon), "{bon:?}");
+        }
+        for mauvais in ["sftp://hote/dossier", "sftp://hote/a\" b", "https://x/y", r#"C:\a" --admin x"#, "ftp:/x", "abc", r"1:\x"] {
+            assert!(!super::dossier_local_pour_argument(mauvais), "{mauvais:?}");
+        }
+    }
+
+    #[test]
+    fn argument_cite_double_les_barres_finales() {
+        assert_eq!(super::argument_cite(r"C:\"), r#""C:\\""#, "la racine d'un lecteur");
+        assert_eq!(super::argument_cite(r"C:\Users\moi"), r#""C:\Users\moi""#);
+        assert_eq!(super::argument_cite(r"D:\a b\"), r#""D:\a b\\""#, "un nom à espace avec barre finale");
+    }
+
+    #[test]
     fn copies_verifiees() {
         let base = std::env::temp_dir().join(format!("ne-verif-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -569,7 +621,7 @@ mod tests {
         assert!(matches!(super::signature(f.to_str().unwrap()), Aucune | Invalide));
         let _ = std::fs::remove_file(&f);
         assert_eq!(super::signature("C:\\x\\notes.txt"), SansObjet);
-        assert_eq!(Aucune.texte(), "NON SIGNE");
+        assert_eq!(Aucune.texte(), "NON SIGNÉ");
         // Un programme à signature intégrée présent sur cette machine (ignoré ailleurs)
         let dossier = r"C:\Users\utilisateur\AppData\Local\Programs\@codebufffreebuff-desktop";
         let petit = format!(r"{dossier}\resources\git\mingw64\bin\Avalonia.Base.dll");

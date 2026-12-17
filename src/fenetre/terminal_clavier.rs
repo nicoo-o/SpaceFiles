@@ -43,6 +43,31 @@ impl Fenetre {
             && self.page.formulaire.is_none()
     }
 
+    /// Ctrl+Maj+B pendant que le clavier est à l'explorateur (cas normal après avoir choisi un fichier) : si le terminal
+    /// est affiché et que son dossier a une épingle, il reprend le clavier et la rappelle, au lieu de basculer l'arbre.
+    /// Sans épingle ou sans terminal, rend `false` et l'arbre bascule comme avant.
+    pub(crate) unsafe fn rappel_epingle_depuis_explorateur(&mut self, hwnd: HWND) -> bool {
+        if !self.terminal_affiche() || self.terminal_journal || self.terminal_focus || self.modale() || self.historique {
+            return false;
+        }
+        if self.app.saisie_chemin.is_some() || self.app.edition.is_some() || self.page.formulaire.is_some() {
+            return false;
+        }
+        let Some(dossier) = self.terminaux.get(self.terminal_actif).map(|p| p.dossier_connu().to_string()) else { return false };
+        if lire_epingles().du_dossier(&dossier).is_empty() {
+            return false;
+        }
+        self.terminal_focus = true;
+        let vk = VIRTUAL_KEY(VK_B as u16);
+        if matches!(touche_terminal(hwnd, self, vk, true, false, true), SuiteTouche::Explorateur) {
+            self.terminal_focus = false;
+            return false;
+        }
+        self.avaler_caractere = true;
+        let _ = InvalidateRect(hwnd, None, false);
+        true
+    }
+
     /// Redimensionne la grille et la pseudo-console à la taille du panneau (rien si elle n'a pas changé)
     ///
     /// # Safety
@@ -53,8 +78,12 @@ impl Fenetre {
         }
         let (colonnes, lignes) = self.dimensions_terminal(hwnd);
         // Tous les onglets : celui qu'on rouvre doit déjà avoir la bonne taille (sinon le shell s'affiche de travers)
+        let mut refus = false;
         for p in &mut self.terminaux {
-            p.redimensionner(colonnes, lignes);
+            refus |= !p.redimensionner(colonnes, lignes);
+        }
+        if refus {
+            self.app.annoncer("TERMINAL NON REDIMENSIONNÉ · FERMEZ L'ONGLET PUIS ROUVREZ-LE", true);
         }
     }
 }
@@ -63,6 +92,9 @@ const VK_J: u32 = 0x4A;
 const VK_K: u32 = 0x4B;
 const VK_T: u32 = 0x54;
 const VK_C: u32 = 0x43;
+const VK_F: u32 = 0x46;
+const VK_B: u32 = 0x42;
+const VK_E: u32 = 0x45;
 const VK_V: u32 = 0x56;
 const VK_W: u32 = 0x57;
 const VK_TAB: u32 = 0x09;
@@ -72,6 +104,9 @@ const VK_F4: u32 = 0x73;
 const VK_RETOUR: u32 = 0x0D;
 const VK_ECHAP: u32 = 0x1B;
 const VK_INSERER: u32 = 0x2D;
+const VK_ESPACE: u32 = 0x20;
+const VK_HAUT: u32 = 0x26;
+const VK_BAS: u32 = 0x28;
 
 /// Une touche enfoncée alors que le terminal a le clavier (`f.terminal_a_le_clavier()` est vrai)
 ///
@@ -121,8 +156,65 @@ pub(crate) unsafe fn touche_terminal(hwnd: HWND, f: &mut Fenetre, vk: VIRTUAL_KE
         }
     }
     f.charger_historique_terminal();
+    // T9 : Ctrl+Maj+F (« fichiers ») met les éléments choisis dans l'explorateur sur la ligne de commande, cités. Lus avant
+    // d'emprunter le panneau ; leur WM_CHAR est avalé par `Pris`.
+    let chemins_explorateur = if ctrl && maj && !alt && (v == VK_F || v == VK_B) { f.app.chemins_choisis() } else { Vec::new() };
+    let dossier_explorateur = if ctrl && maj && !alt && v == VK_B { f.app.dossier_ici() } else { None };
+    let posee = f.epingle_posee.clone();
     // Champs nommés (pas `terminal_mut()`) : le panneau et l'historique sont empruntés ensemble
     let Some(p) = f.terminaux.get_mut(f.terminal_actif).map(|b| &mut **b) else { return SuiteTouche::Explorateur };
+    if ctrl && maj && !alt && v == VK_F && p.actif() {
+        p.inserer_chemins(&chemins_explorateur, &f.historique_terminal);
+        p.effacer_selection();
+        let _ = InvalidateRect(hwnd, None, false);
+        return SuiteTouche::Pris;
+    }
+
+    // T9 : commandes épinglées par dossier. Ctrl+Maj+E épingle la ligne (ou la retire si elle l'est déjà), Ctrl+Maj+B met
+    // sur la ligne la commande épinglée suivante du dossier du terminal.
+    if ctrl && maj && !alt && (v == VK_E || v == VK_B) && p.saisie_prete() {
+        let dossier = p.dossier_connu().to_string();
+        let mut epingles = lire_epingles();
+        if v == VK_E {
+            // Une ligne posée par Ctrl+Maj+B s'épingle sous sa forme de modèle ({fichier}, {dossier})
+            let ligne = p.texte_ligne();
+            let texte = match &posee {
+                Some((modele, posee)) if ligne.trim() == posee.trim() => modele.clone(),
+                _ => ligne,
+            };
+            match epingles.basculer(&dossier, &texte) {
+                Some(pose) => {
+                    ecrire_epingles(&epingles);
+                    f.app.annoncer(if pose { "COMMANDE ÉPINGLÉE POUR CE DOSSIER" } else { "ÉPINGLE RETIRÉE" }, false);
+                }
+                None => f.app.annoncer("RIEN A ÉPINGLER : TAPER UNE COMMANDE D'ABORD", false),
+            }
+        } else {
+            // T14 : la ligne qu'on a posée soi-même compte comme son modèle, sinon le cycle repartirait de la première épingle
+            let ligne = p.texte_ligne();
+            let courante = match &posee {
+                Some((modele, posee)) if ligne.trim() == posee.trim() => modele.clone(),
+                _ => ligne,
+            };
+            match epingles.suivante(&dossier, &courante).map(str::to_string) {
+                Some(modele) => {
+                    // Substitution de {fichier} et {dossier} par la sélection et le dossier de l'explorateur, à l'instant du
+                    // rappel : la même épingle sert pour chaque nouveau fichier. Refusée, elle laisse la ligne intacte.
+                    match crate::terminal::relais::preparer_avec(&modele, &chemins_explorateur, dossier_explorateur.as_deref()) {
+                        Ok(l) => {
+                            p.remplacer_ligne(&l, &f.historique_terminal);
+                            f.epingle_posee = Some((modele, l));
+                        }
+                        Err(r) => f.app.annoncer(r.message(), false),
+                    }
+                }
+                None => f.app.annoncer("AUCUNE COMMANDE ÉPINGLÉE POUR CE DOSSIER (CTRL+MAJ+E)", false),
+            }
+        }
+        p.effacer_selection();
+        let _ = InvalidateRect(hwnd, None, false);
+        return SuiteTouche::Pris;
+    }
 
     // Shell terminé (ou jamais démarré) : Entrée relance, Échap ferme l'onglet (le dernier ferme le panneau), le reste est
     // sans effet
@@ -159,9 +251,21 @@ pub(crate) unsafe fn touche_terminal(hwnd: HWND, f: &mut Fenetre, vk: VIRTUAL_KE
             // T5 : une invite vide ou une ligne de SpaceFiles prend le collage ; sinon (ou trop long) il part au shell
             if !p.coller_ligne(&t, &f.historique_terminal) {
                 let octets = p.octets_de_collage(&t);
-                p.envoyer(&octets);
+                // File d'écriture pleine (collage de dizaines de Mo) : refusé en entier, et dit plutôt que perdu en silence
+                if !p.envoyer(&octets) {
+                    f.app.annoncer("COLLAGE TROP VOLUMINEUX : TERMINAL SATURÉ, RÉESSAYEZ", true);
+                }
             }
             p.effacer_selection();
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+        return SuiteTouche::Pris;
+    }
+    // T12 : blocs de commandes. Ctrl+Maj+↑ / ↓ choisit un bloc (il est sélectionné : Ctrl+C le copie), Ctrl+Maj+Espace le
+    // replie ou le déplie. Pris avant la ligne de saisie ; le WM_CHAR de l'espace est avalé par `Pris`.
+    if ctrl && maj && !alt && matches!(v, VK_HAUT | VK_BAS | VK_ESPACE) && !p.terminal().ecran_alterne() {
+        let change = if v == VK_ESPACE { p.basculer_repli_bloc() } else { p.choisir_bloc(v == VK_HAUT) };
+        if change {
             let _ = InvalidateRect(hwnd, None, false);
         }
         return SuiteTouche::Pris;
@@ -220,6 +324,26 @@ pub(crate) unsafe fn caractere_terminal(hwnd: HWND, f: &mut Fenetre, unite: u16)
 /// Fichier de l'historique des commandes du terminal (`%LOCALAPPDATA%` : jamais synchronisé d'un PC à l'autre, c'est un choix de T5)
 fn chemin_historique() -> Option<std::path::PathBuf> {
     crate::reglages::dossier_donnees(true).map(|d| d.join("historique-terminal.txt"))
+}
+
+/// Fichier des commandes épinglées par dossier (T9), à côté de l'historique
+fn chemin_epingles() -> Option<std::path::PathBuf> {
+    crate::reglages::dossier_donnees(true).map(|d| d.join("epingles-terminal.txt"))
+}
+
+/// Relit les épingles (petit fichier, lu à chaque touche : rien à garder en mémoire)
+fn lire_epingles() -> crate::terminal::epingles::Epingles {
+    chemin_epingles()
+        .and_then(|c| std::fs::read(c).ok())
+        .map(|o| crate::terminal::epingles::Epingles::depuis_texte(&String::from_utf8_lossy(&o)))
+        .unwrap_or_default()
+}
+
+fn ecrire_epingles(e: &crate::terminal::epingles::Epingles) {
+    if let Some(c) = chemin_epingles() {
+        // Atomique : une coupure en cours d'écriture ne laisse plus un fichier tronqué (épingles perdues, S2-13) ; l'échec est journalisé
+        crate::atomique::ecrire_journalise(&c, e.vers_texte().as_bytes(), "terminal");
+    }
 }
 
 /// Historique de PSReadLine (PowerShell 5 et 7 le partagent) : lu une seule fois, pour amorcer le nôtre

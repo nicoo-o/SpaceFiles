@@ -60,8 +60,8 @@ pub enum Badge {
 impl Badge {
     pub fn libelle(&self) -> &'static str {
         match self {
-            Badge::Installe => "DEJA INSTALLE",
-            Badge::MiseAJour => "MISE A JOUR",
+            Badge::Installe => "DÉJÀ INSTALLÉ",
+            Badge::MiseAJour => "MISE À JOUR",
             Badge::Copie(_) => "COPIE SUR LE PC",
         }
     }
@@ -193,6 +193,35 @@ fn plus_recente(a: &[u32], b: &[u32]) -> bool {
     (0..n).map(|k| (a.get(k).copied().unwrap_or(0), b.get(k).copied().unwrap_or(0))).find(|(x, y)| x != y).is_some_and(|(x, y)| x > y)
 }
 
+/// Programme de la page PROGRAMMES, réduit à ce qu'il faut pour le rapprochement (règle « Installateurs déjà installés »)
+pub struct Reference {
+    pub nom: String,
+    mots: Vec<String>,
+    version: Vec<u32>,
+}
+
+impl Reference {
+    pub fn nouvelle(nom: &str, version_affichee: &str) -> Self {
+        Self { nom: nom.to_string(), mots: mots(nom), version: version(version_affichee) }
+    }
+}
+
+/// Le nom d'un fichier installeur ressemble-t-il à l'un des programmes de `refs` ? Rend son rang. Une indication tirée du
+/// nom seul (jamais de preuve) : un installeur dont la version est plus récente que celle installée n'est pas proposé,
+/// c'est une mise à jour et non un reste.
+pub fn ressemble_a(nom_fichier: &str, refs: &[Reference]) -> Option<usize> {
+    let c = mots(nom_fichier.rsplit_once('.').map_or(nom_fichier, |x| x.0));
+    if c.is_empty() || c.concat().len() < 3 {
+        return None;
+    }
+    let k = refs.iter().position(|r| !r.mots.is_empty() && correspond(&c, &r.mots))?;
+    let v = version_du_nom(nom_fichier);
+    if !v.is_empty() && !refs[k].version.is_empty() && plus_recente(&v, &refs[k].version) {
+        return None;
+    }
+    Some(k)
+}
+
 /// L'installeur `chemin` installe-t-il un programme déjà présent ? DEJA INSTALLE, ou MISE A JOUR s'il
 /// apporte une version plus récente que celle installée
 pub fn deja_installe(chemin: &str, installes: &[Installe]) -> Option<Badge> {
@@ -263,17 +292,23 @@ pub fn badges(dossier: &str, fichiers: &[(String, u64)]) -> HashMap<String, Badg
     v
 }
 
-/// Met des fichiers à la corbeille depuis un fil de fond (nettoyage après extraction)
-pub fn a_la_corbeille(chemins: &[String]) -> bool {
+/// Met des fichiers à la corbeille depuis un fil de fond (nettoyage après extraction). `fenetre` (HWND en entier, comme
+/// `operations.rs`) est le propriétaire de l'avertissement « suppression définitive » : sans lui, la boîte pouvait s'ouvrir
+/// derrière SpaceFiles (S2-04). 0 = pas de propriétaire.
+pub fn a_la_corbeille(chemins: &[String], fenetre: isize) -> bool {
     use windows::Win32::System::Com::*;
     use windows::Win32::UI::Shell::*;
+    let _com = crate::systeme::GardeCom::apartement();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let Ok(op) = CoCreateInstance::<_, IFileOperation>(&FileOperation, None, CLSCTX_ALL) else { return false };
         // FOF_WANTNUKEWARNING : sans Corbeille (clé USB, NAS), Windows demande avant de supprimer pour de bon
         let drapeaux = FOF_SILENT.0 | FOF_NOCONFIRMATION.0 | FOF_WANTNUKEWARNING.0 | FOF_ALLOWUNDO.0 | FOFX_RECYCLEONDELETE.0;
         if op.SetOperationFlags(FILEOPERATION_FLAGS(drapeaux)).is_err() {
             return false;
+        }
+        if fenetre != 0 {
+            // Un propriétaire invalide ne doit pas empêcher la mise à la corbeille : l'échec est ignoré
+            let _ = op.SetOwnerWindow(windows::Win32::Foundation::HWND(fenetre as *mut _));
         }
         for c in chemins {
             if let Ok(i) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(c.as_str()), None) {

@@ -38,7 +38,7 @@ impl Saisie {
         self.texte.is_empty()
     }
 
-    #[cfg(test)]
+    /// T8 : le mot expliqué par F1 est celui sous le curseur
     pub fn curseur(&self) -> usize {
         self.curseur
     }

@@ -81,7 +81,12 @@ pub enum Element {
     Reconstruire,
     RetenirRecents,
     EffacerRecents,
+    /// Compter les visites de dossier pour la section « FRÉQUENTS » de la palette
+    MemoriserFrequents,
+    EffacerFrequents,
     EffacerIndex,
+    /// Historique de l'espace libre (S2) : relevé horaire par le résident
+    HistoriqueEspace,
     /// Ligne d'information (raccourcis, dossier des données) : rien à choisir
     Info,
     /// Touche d'une commande de la table (rang dans `palette::COMMANDES`) : Entrée la change, Suppr rétablit celle d'origine
@@ -115,7 +120,7 @@ impl Element {
             | Element::Regle(_)
             | Element::Exclu(_) => Icone::Dossier,
             Element::Depart => Icone::Maison,
-            Element::RestaurerOnglets | Element::DatesRelatives | Element::NettoyageJours | Element::RetenirRecents | Element::EffacerRecents => Icone::Horloge,
+            Element::RestaurerOnglets | Element::DatesRelatives | Element::NettoyageJours | Element::RetenirRecents | Element::EffacerRecents | Element::MemoriserFrequents | Element::EffacerFrequents => Icone::Horloge,
             Element::WinE => Icone::Executable,
             Element::TailleLignes | Element::VoletDense | Element::VueDefaut => Icone::Tableur,
             Element::Contraste | Element::Apercu | Element::ApercuSysteme | Element::Trame | Element::RefletSurvol => Icone::Image,
@@ -127,7 +132,7 @@ impl Element {
             Element::Extensions | Element::Caches | Element::NettoyerCopies | Element::Essentiel => Icone::Fichier,
             Element::UnClic => Icone::Raccourci,
             Element::ConflitDefaut => Icone::Document,
-            Element::CopieVerifiee | Element::DisqueIndexe(_) | Element::EffacerIndex => Icone::Disque,
+            Element::CopieVerifiee | Element::DisqueIndexe(_) | Element::EffacerIndex | Element::HistoriqueEspace => Icone::Disque,
             Element::Experimental | Element::Version | Element::Profil => Icone::Code,
             Element::TelechargementsNavigateur | Element::Importer => Icone::Telechargement,
             Element::NettoyerArchives | Element::Exporter => Icone::Archive,
@@ -362,7 +367,11 @@ pub fn lignes(r: &Reglages, detectes: &[Lieu], ajoutes: &[Lieu], par_defaut: boo
     l(Element::RetenirRecents, "Retenir les dossiers ouverts", "Proposés par la palette.", oui(r.retenir_recents));
     let n = r.recents.len();
     l(Element::EffacerRecents, "Oublier les dossiers récents", &format!("{n} dossier{} retenu{}", if n > 1 { "s" } else { "" }, if n > 1 { "s" } else { "" }), Valeur::Bouton("Oublier"));
+    l(Element::MemoriserFrequents, "Mémoriser les dossiers fréquents", "Compte les visites pour la section Fréquents de la palette · reste sur ce PC.", oui(r.memoriser_frequents));
+    let nf = r.frequents.len();
+    l(Element::EffacerFrequents, "Effacer l'historique des fréquents", &format!("{nf} dossier{} compté{}", if nf > 1 { "s" } else { "" }, if nf > 1 { "s" } else { "" }), Valeur::Bouton("Effacer"));
     l(Element::EffacerIndex, "Supprimer l'index de recherche", "Noms des fichiers, gardés sur ce PC · refait à la recherche suivante.", Valeur::Bouton("Supprimer"));
+    l(Element::HistoriqueEspace, "Historique de l'espace libre", "Le résident relève les disques fixes une fois par heure (90 jours, sur ce PC) · courbe dans Santé du PC › Vue d'ensemble.", oui(r.historique_espace));
 
     l(Element::Section(CATEGORIES[9]), "", "", Valeur::Rien);
     // Les touches fixes d'abord (non modifiables), puis chaque commande de la table : Entrée change sa touche, Suppr la rétablit.
@@ -764,7 +773,7 @@ mod tests {
             UnClic | Ressort | ConflitDefaut | CopieVerifiee | LimiteReseau | Experimental | Profil => 5,
             TelechargementsNavigateur | NettoyageJours | NettoyerCopies | NettoyerArchives | RangerAuto | Regle(_) => 6,
             DisqueIndexe(_) | Exclu(_) | Reconstruire => 7,
-            RetenirRecents | EffacerRecents | EffacerIndex => 8,
+            RetenirRecents | EffacerRecents | MemoriserFrequents | EffacerFrequents | EffacerIndex | HistoriqueEspace => 8,
             Animations | Sons | PoidsSonore => 10,
             Fichier | Exporter | Importer | Reinitialiser | Version => 11,
             Info => usize::MAX,
@@ -990,11 +999,11 @@ mod tests {
         assert_eq!(touche_lisible("F6"), "F6");
         assert_eq!(touche_lisible("CTRL+,"), "Ctrl+,");
         assert_eq!(touche_lisible("ESPACE"), "Espace");
-        assert_eq!(touche_lisible("ALT+ENTREE"), "Alt+Entrée");
-        assert_eq!(casse_phrase("AJOUTER A UN GROUPE…"), "Ajouter à un groupe…");
-        assert_eq!(casse_phrase("TOUT SELECTIONNER"), "Tout sélectionner");
-        assert_eq!(casse_phrase("REFAIRE CE QUI VIENT D'ETRE ANNULE"), "Refaire ce qui vient d'être annulé");
-        assert_eq!(casse_phrase("VOLET D'APERCU"), "Volet d'aperçu");
+        assert_eq!(touche_lisible("ALT+ENTRÉE"), "Alt+Entrée");
+        assert_eq!(casse_phrase("AJOUTER À UN GROUPE…"), "Ajouter à un groupe…");
+        assert_eq!(casse_phrase("TOUT SÉLECTIONNER"), "Tout sélectionner");
+        assert_eq!(casse_phrase("REFAIRE CE QUI VIENT D'ÊTRE ANNULÉ"), "Refaire ce qui vient d'être annulé");
+        assert_eq!(casse_phrase("VOLET D'APERÇU"), "Volet d'aperçu");
     }
 
     /// Lecteur d'écran : « titre, valeur » par carte, et le rang de la carte choisie dans la page affichée

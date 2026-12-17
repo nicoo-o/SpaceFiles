@@ -1,8 +1,16 @@
 # Notes de version de SpaceFiles
 
-Première pré-version publique (v0.1.0). Cette liste décrit l'état de `main` depuis le reboot du 01/11/2026 (tag `pre-reboot`, `503bb77`). Le numéro dans `Cargo.toml` est `0.1.0`. Installer et désinstaller : `docs/installation.md`.
+Première pré-version publique : v0.1.0 ; version actuelle : 0.2.0. Cette liste décrit l'état de `main` depuis le reboot du 01/11/2026 (tag `pre-reboot`, `503bb77`). Le numéro fait foi dans `Cargo.toml`. Installer et désinstaller : `docs/installation.md`.
 
 Chaque ligne se termine par ses sources entre parenthèses : hash de commit court ou chemin d'un rapport du dépôt. Les lots qui touchent SpaceNotch ou son Hub (autre dépôt) ne sont comptés ici que pour la part côté SpaceFiles.
+
+## [0.2.0] - 2026-12-17
+
+- Installeur `Setup.exe` (Inno Setup, style SpaceFiles) et recherche de mise à jour avec confirmation de l'utilisateur.
+- Page ESPACE : analyse du disque, carte, nettoyage, programmes, démarrage, mémoire, outils, règles automatiques.
+- Terminal intégré, aperçus étendus, doublons, conversions.
+- Démarrage de secours après deux plantages au démarrage, rapport de support local sans donnée personnelle.
+- Audits de sécurité, de robustesse et d'accessibilité.
 
 ## [0.1.0] - 2026-11-14 (pré-version)
 

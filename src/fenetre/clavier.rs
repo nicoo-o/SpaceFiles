@@ -108,7 +108,7 @@ pub(crate) unsafe fn touche_page(hwnd: HWND, f: &mut Fenetre, vk: VIRTUAL_KEY, c
                 // Suppr sur une touche modifiée : celle d'origine revient, sans passer par la capture
                 Some(Element::Raccourci(i)) => {
                     reglages::modifier(|r| r.raccourcis = palette::raccourcis_avec(&r.raccourcis, i, None));
-                    f.app.annoncer("TOUCHE D'ORIGINE RETABLIE", false);
+                    f.app.annoncer("TOUCHE D'ORIGINE RÉTABLIE", false);
                     false
                 }
                 _ => false,
@@ -278,8 +278,12 @@ pub(crate) unsafe fn lancer_palette(hwnd: HWND, f: &mut Fenetre, ctrl: bool) {
 }
 
 /// Carte des conflits : R G N I (Maj : pour tous les restants), ← → pour passer de l'un à l'autre, Échap abandonne
-pub(crate) unsafe fn touche_conflit(hwnd: HWND, a: &mut App, vk: VIRTUAL_KEY, maj: bool) {
+/// `modif` : Ctrl ou Alt tenu. Alt+← (retour) ou Ctrl+Tab ne doivent pas faire avancer la carte, ni Ctrl+R répondre « R ».
+pub(crate) unsafe fn touche_conflit(hwnd: HWND, a: &mut App, vk: VIRTUAL_KEY, maj: bool, modif: bool) {
     let Some(c) = a.conflits.as_mut() else { return };
+    if modif && vk != VK_ESCAPE {
+        return;
+    }
     match vk {
         VK_ESCAPE => a.abandonner_conflits(hwnd),
         VK_LEFT | VK_UP => c.deplacer(-1),
@@ -303,6 +307,49 @@ pub(crate) unsafe fn choisir_conflit(hwnd: HWND, a: &mut App, choix: conflit::Ch
     }
 }
 
+/// Visite guidée : Entrée et flèches avancent ou reculent, Tab change de bouton, Échap passe
+pub(crate) unsafe fn touche_visite(hwnd: HWND, f: &mut Fenetre, vk: VIRTUAL_KEY) {
+    let Some(v) = f.visite.as_mut() else { return };
+    match vk {
+        VK_ESCAPE => f.visite = None,
+        _ => {
+            if v.touche(vk.0) {
+                f.visite = None;
+            }
+        }
+    }
+    let _ = InvalidateRect(hwnd, None, false);
+}
+
+/// Carte de conversion : tout au clavier (Tab, flèches, Espace, Entrée), Échap ferme sans rien lancer
+pub(crate) unsafe fn touche_carte(hwnd: HWND, f: &mut Fenetre, vk: VIRTUAL_KEY, maj: bool) {
+    let Some(c) = f.carte_conv.as_mut() else { return };
+    match vk {
+        VK_ESCAPE => f.carte_conv = None,
+        _ => {
+            let effet = c.touche(vk.0, maj);
+            agir_carte(hwnd, f, effet);
+        }
+    }
+}
+
+/// Suite d'un geste sur la carte de conversion (clavier, souris ou UI Automation)
+pub(crate) unsafe fn agir_carte(hwnd: HWND, f: &mut Fenetre, effet: crate::carte_conversion::Effet) {
+    use crate::carte_conversion::Effet;
+    match effet {
+        Effet::Rien => {}
+        Effet::Fermer => f.carte_conv = None,
+        Effet::Lancer => {
+            if let Some(c) = f.carte_conv.take() {
+                match c.sortie {
+                    crate::carte_conversion::Sortie::Ffmpeg(a) => f.app.agir_ffmpeg(hwnd, a),
+                    _ => f.app.lancer_conversion(hwnd, c),
+                }
+            }
+        }
+    }
+}
+
 pub(crate) unsafe fn touche_lot(hwnd: HWND, f: &mut Fenetre, vk: VIRTUAL_KEY, ctrl: bool, maj: bool) {
     let Some(l) = &mut f.lot else { return };
     match vk {
@@ -310,14 +357,18 @@ pub(crate) unsafe fn touche_lot(hwnd: HWND, f: &mut Fenetre, vk: VIRTUAL_KEY, ct
         VK_RETURN => {
             let Some(l) = f.lot.take() else { return };
             match f.app.appliquer_lot(hwnd, &l) {
+                Ok(0) => f.app.annoncer("RIEN À RENOMMER".to_string(), false),
                 Ok(n) => {
-                    f.app.annoncer(format!("{n} ELEMENTS RENOMMES · CTRL+Z POUR ANNULER"), false);
+                    f.app.annoncer(format!("{n} ÉLÉMENT{} RENOMMÉ{} · CTRL+Z POUR ANNULER", if n > 1 { "S" } else { "" }, if n > 1 { "S" } else { "" }), false);
                     sons::jouer(sons::Son::Fini);
                 }
-                Err(e) => {
+                Err((n, e)) => {
                     f.app.annoncer(e, true);
                     sons::jouer(sons::Son::Erreur);
-                    f.lot = Some(l);
+                    // Formulaire rouvert seulement si rien n'a changé : sinon ses anciens noms n'existent plus
+                    if n == 0 {
+                        f.lot = Some(l);
+                    }
                 }
             }
         }
@@ -331,6 +382,20 @@ pub(crate) unsafe fn touche_lot(hwnd: HWND, f: &mut Fenetre, vk: VIRTUAL_KEY, ct
             editer(hwnd, &mut l.champs[k], vk, ctrl, maj);
         }
     }
+}
+
+/// Zoom arrière du coup d'œil : le « - » du pavé numérique, `VK_OEM_MINUS` (QWERTY), ou la touche qui donne « - » **sans Maj**
+/// dans la disposition en cours (AZERTY : la touche 6). `VkKeyScanW` ne lit que la disposition, aucune entrée n'est simulée.
+fn est_touche_moins(vk: VIRTUAL_KEY, maj: bool) -> bool {
+    if vk == VK_SUBTRACT || vk == VK_OEM_MINUS {
+        return true;
+    }
+    if maj {
+        return false;
+    }
+    // SAFETY : appel sans pointeur ; renvoie -1 si le caractère n'existe pas dans la disposition.
+    let r = unsafe { VkKeyScanW(u16::from(b'-')) };
+    r != -1 && (r & 0x0100) == 0 && (r & 0xFF) as u16 == vk.0
 }
 
 /// Coup d'œil : ← → passent à l'élément voisin ; ↑ ↓ et PgUp PgDn tournent les pages quand il y en a plusieurs (PDF, document,
@@ -355,7 +420,8 @@ pub(crate) unsafe fn touche_galerie(hwnd: HWND, f: &mut Fenetre, vk: VIRTUAL_KEY
         VK_TAB if f.galerie.as_ref().is_some_and(|g| g.systeme) => crate::hote_apercu::prendre_le_focus(),
         // Zoom au clavier : + / − (rangée du haut ou pavé numérique), 0 revient à l'ajustement
         VK_OEM_PLUS | VK_ADD => zoomer_galerie(hwnd, f, 1.25, None),
-        VK_OEM_MINUS | VK_SUBTRACT => zoomer_galerie(hwnd, f, 0.8, None),
+        // « - » de la disposition en cours : sur AZERTY il est sur la touche 6 (0x36), pas sur VK_OEM_MINUS (défaut A5)
+        v if est_touche_moins(v, maj) => zoomer_galerie(hwnd, f, 0.8, None),
         VK_NUMPAD0 | VIRTUAL_KEY(0x30) => ajuster_galerie(hwnd, f),
         // Maj + flèches : déplace l'image zoomée (sans zoom, elles gardent leur sens habituel)
         VK_LEFT if maj && zoome => deplacer_galerie(hwnd, f, 80.0, 0.0),
@@ -447,5 +513,54 @@ mod tests {
         // A sans Ctrl est une lettre : elle arrive par WM_CHAR, pas ici
         assert!(!taper(&mut ed, VK_A, false));
         assert_eq!(ed.valeur(), "abc");
+    }
+
+    /// Audit S7-09 : chaque modale se ferme à Échap. Les handlers veulent une vraie fenêtre (HWND, Direct2D), qu'un test ne
+    /// peut pas construire : le test lit donc la liste de `modale()` et exige, pour chacune, la ligne qui la ferme sur Échap
+    /// (le menu, lui, a son état propre testé dans `menu.rs`). Une modale ajoutée sans ligne ici fait échouer le test.
+    #[test]
+    fn chaque_modale_se_ferme_a_echap() {
+        let mod_rs = include_str!("mod.rs");
+        let debut = mod_rs.find("pub(crate) fn modale(&self) -> bool").expect("fn modale introuvable");
+        let corps = &mod_rs[debut..mod_rs[debut..].find("
+    }
+").map_or(mod_rs.len(), |k| debut + k)];
+        // Les lignes cherchées sont assemblées pour ne pas se trouver elles-mêmes dans ce fichier
+        let attendues: [(&str, String); 7] = [
+            ("self.palette.is_some()", format!("VK_ESCAPE => f.{} = None", "palette")),
+            ("self.lot.is_some()", format!("VK_ESCAPE => f.{} = None", "lot")),
+            ("self.carte_conv.is_some()", format!("VK_ESCAPE => f.{} = None", "carte_conv")),
+            ("self.visite.is_some()", format!("VK_ESCAPE => f.{} = None", "visite")),
+            ("self.galerie.is_some()", format!("VK_ESCAPE | VK_SPACE => f.{} = None", "galerie")),
+            ("a.conflits.is_some()", format!("VK_ESCAPE => a.abandonner{}(hwnd)", "_conflits")),
+            ("self.menu.is_some()", "menu : Menu::touche(Échap), testé dans menu.rs".to_string()),
+        ];
+        let clavier = include_str!("clavier.rs");
+        // Autant de modales dans `modale()` que dans la table : sinon une nouvelle modale échappe au test
+        assert_eq!(corps.matches(".is_some()").count(), attendues.len(), "modale() a changé : compléter la table de ce test");
+        for (condition, ligne) in attendues {
+            assert!(corps.contains(condition), "`{condition}` n'est plus dans modale()");
+            if !ligne.starts_with("menu") {
+                assert!(clavier.contains(ligne.as_str()), "la modale `{condition}` ne se ferme plus à Échap : `{ligne}` a disparu de clavier.rs");
+            }
+        }
+    }
+
+    /// Défaut A5 : le zoom arrière du coup d'œil doit répondre au « - » de la disposition en cours (AZERTY : touche 6), jamais à
+    /// une lettre, et jamais avec Maj.
+    #[test]
+    fn zoom_arriere_suit_le_moins_de_la_disposition() {
+        assert!(est_touche_moins(VK_SUBTRACT, false));
+        assert!(est_touche_moins(VK_OEM_MINUS, false));
+        assert!(!est_touche_moins(VK_A, false));
+        // SAFETY : lecture de la disposition, sans pointeur.
+        let r = unsafe { VkKeyScanW(u16::from(b'-')) };
+        if r != -1 && (r & 0x0100) == 0 {
+            let vk = VIRTUAL_KEY((r & 0xFF) as u16);
+            assert!(est_touche_moins(vk, false), "la touche qui donne « - » doit zoomer en arrière");
+            if vk != VK_OEM_MINUS {
+                assert!(!est_touche_moins(vk, true), "avec Maj, la touche du « - » (ex. 6 en AZERTY) ne zoome pas");
+            }
+        }
     }
 }

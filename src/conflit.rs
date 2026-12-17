@@ -42,16 +42,16 @@ impl Choix {
             Choix::Remplacer => "REMPLACER",
             Choix::Garder => "GARDER LES DEUX",
             Choix::Ignorer => "IGNORER",
-            Choix::PlusRecent => "LE PLUS RECENT",
+            Choix::PlusRecent => "LE PLUS RÉCENT",
         }
     }
 
     pub fn detail(self) -> &'static str {
         match self {
-            Choix::Remplacer => "ANCIEN A LA CORBEILLE",
-            Choix::Garder => "NOUVEAU RENOMME (2)",
+            Choix::Remplacer => "ANCIEN À LA CORBEILLE",
+            Choix::Garder => "NOUVEAU RENOMMÉ (2)",
             Choix::Ignorer => "RIEN NE CHANGE",
-            Choix::PlusRecent => "REMPLACE SI PLUS RECENT",
+            Choix::PlusRecent => "REMPLACE SI PLUS RÉCENT",
         }
     }
 
@@ -70,7 +70,10 @@ impl Fiche {
     fn lire(chemin: &str, m: &std::fs::Metadata) -> Fiche {
         let nom = chemin.trim_end_matches('\\').rsplit('\\').next().unwrap_or(chemin);
         let dossier = m.is_dir();
-        Fiche { chemin: chemin.to_string(), entree: dossier::entree_fichier(nom, if dossier { 0 } else { m.len() }, m.last_write_time(), dossier) }
+        let mut entree = dossier::entree_fichier(nom, if dossier { 0 } else { m.len() }, m.last_write_time(), dossier);
+        // Garde « en ligne » : sans elle, la vignette du panneau de conflit téléchargeait le fichier (QFS6-b)
+        entree.nuage = dossier::nuage_de_attributs(m.file_attributes());
+        Fiche { chemin: chemin.to_string(), entree }
     }
 }
 

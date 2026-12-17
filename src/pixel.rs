@@ -3,6 +3,9 @@
 // Décision de l'auteur : deux barres verticales arrondies, jamais un visage plus détaillé ; chaque état se reconnaît à sa
 // FORME (la couleur ne porte jamais seule un état).
 
+use crate::dossier::Emplacement;
+use crate::palette::Commande;
+
 /// Ce que dit Pixel de l'application
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EtatPixel {
@@ -39,6 +42,23 @@ pub enum Teinte {
     Doux,
     Blanc,
     Erreur,
+}
+
+impl Teinte {
+    /// Nombre de teintes
+    pub const NOMBRE: usize = 5;
+    pub const TOUTES: [Teinte; Teinte::NOMBRE] = [Teinte::Cyan, Teinte::Ambre, Teinte::Doux, Teinte::Blanc, Teinte::Erreur];
+
+    pub fn rang(self) -> usize {
+        self as usize
+    }
+
+    /// Poids de la teinte seule : 1 à son rang, 0 ailleurs (un mélange de teintes est une somme de ces poids)
+    pub fn poids(self) -> [f32; Teinte::NOMBRE] {
+        let mut p = [0.0; Teinte::NOMBRE];
+        p[self.rang()] = 1.0;
+        p
+    }
 }
 
 /// Durée pendant laquelle Pixel garde les chevrons après une opération finie (ms)
@@ -328,15 +348,36 @@ pub fn regard(rang: usize, total: usize) -> f32 {
     ((rang.min(total - 1) as f32 / (total - 1) as f32) * 8.0 - 4.0).round()
 }
 
-/// Texte de l'état vide de la liste (`#emptyTxt` de la maquette) : « Aucun résultat pour « requête ». » quand un filtre est tapé,
-/// sinon « Dossier vide. Glissez des fichiers ici. ». Une requête faite d'espaces ne compte pas.
-pub fn texte_vide(requete: &str) -> String {
-    let q = requete.trim();
-    if q.is_empty() {
-        "Dossier vide. Glissez des fichiers ici.".to_string()
-    } else {
-        format!("Aucun résultat pour « {q} ».")
+/// État vide de la liste : la phrase (`#emptyTxt` de la maquette), puis quoi faire ensuite, une ligne par geste (F2). Les touches
+/// sont celles en vigueur. Seuls des gestes qui existent à cet endroit sont proposés. Une requête faite d'espaces ne compte pas.
+pub fn etat_vide(lieu: &Emplacement, filtre: &str) -> (String, Vec<String>) {
+    let touche = crate::palette::touche_de;
+    let retour = "ALT+GAUCHE : revenir".to_string();
+    let q = filtre.trim();
+    if !q.is_empty() {
+        let mut suite = vec!["ÉCHAP : effacer le filtre".to_string()];
+        if matches!(lieu, Emplacement::Dossier(_)) {
+            suite.push("CTRL+F : chercher aussi dans les sous-dossiers".into());
+        }
+        return (format!("Aucun résultat pour « {q} »."), suite);
     }
+    let (phrase, suite) = match lieu {
+        Emplacement::Dossier(_) => (
+            "Dossier vide. Glissez des fichiers ici.",
+            vec![format!("{} : coller", touche(Commande::Coller)), format!("{} : nouveau dossier", touche(Commande::NouveauDossier))],
+        ),
+        Emplacement::Recherche { .. } => ("Aucun résultat.", vec![retour, format!("{} : chercher dans tout le PC", touche(Commande::RechercheGlobale))]),
+        Emplacement::Serveur(_) => ("Aucun dossier partagé visible sur ce serveur.", vec![format!("{} : réessayer", touche(Commande::Actualiser)), retour]),
+        Emplacement::Corbeille => ("La Corbeille est vide.", vec![format!("Les éléments supprimés avec {} arrivent ici", touche(Commande::Supprimer)), retour]),
+        Emplacement::Doublons(_) => ("Aucun doublon sous ce dossier.", vec![retour]),
+        Emplacement::Orphelins(_) => ("Aucun orphelin sous ce dossier.", vec![retour]),
+        Emplacement::Groupe(_) => ("Ce groupe est vide.", vec![format!("Ailleurs, choisissez des éléments puis {}", touche(Commande::NouveauGroupe)), retour]),
+        Emplacement::Recents => ("Aucun élément récent.", vec!["Les fichiers ouverts apparaîtront ici".into(), retour]),
+        Emplacement::Sftp { .. } => ("Dossier distant vide.", vec![format!("{} : relire", touche(Commande::Actualiser)), retour]),
+        Emplacement::Archive { .. } => ("Archive vide.", vec![retour]),
+        _ => ("Rien à afficher.", vec![retour]),
+    };
+    (phrase.to_string(), suite)
 }
 
 /// Yeux de l'état vide (`eyeSvg('open')`) : (teinte, échelle verticale). La nuit écrase les yeux à 14 % comme ceux de la barre d'état.
@@ -571,10 +612,36 @@ mod tests {
 
     #[test]
     fn texte_de_l_etat_vide() {
-        assert_eq!(texte_vide(""), "Dossier vide. Glissez des fichiers ici.");
-        assert_eq!(texte_vide("   "), "Dossier vide. Glissez des fichiers ici.");
-        assert_eq!(texte_vide("rapport"), "Aucun résultat pour « rapport ».");
-        assert_eq!(texte_vide("  a b "), "Aucun résultat pour « a b ».");
+        let dossier = Emplacement::Dossier("C:\\x".into());
+        assert_eq!(etat_vide(&dossier, "").0, "Dossier vide. Glissez des fichiers ici.");
+        assert_eq!(etat_vide(&dossier, "   ").1, ["CTRL+V : coller", "CTRL+MAJ+N : nouveau dossier"]);
+        assert_eq!(etat_vide(&dossier, "rapport").0, "Aucun résultat pour « rapport ».");
+        assert_eq!(etat_vide(&dossier, "  a b ").0, "Aucun résultat pour « a b ».");
+        assert_eq!(etat_vide(&dossier, "a").1.len(), 2);
+        assert_eq!(etat_vide(&Emplacement::Corbeille, "a").1, ["ÉCHAP : effacer le filtre"]);
+    }
+
+    /// F2 : chaque liste qui peut être vide dit quoi faire ensuite, et ne propose pas de coller là où l'on ne peut pas
+    #[test]
+    fn f2_chaque_etat_vide_dit_quoi_faire() {
+        let lieux = [
+            Emplacement::Dossier("C:\\x".into()),
+            Emplacement::Recherche { racine: "C:\\x".into(), motif: "a".into() },
+            Emplacement::Serveur("nas".into()),
+            Emplacement::Corbeille,
+            Emplacement::Doublons("C:\\x".into()),
+            Emplacement::Orphelins("C:\\x".into()),
+            Emplacement::Groupe("g".into()),
+            Emplacement::Recents,
+            Emplacement::Sftp { hote: "a@b:22".into(), chemin: "/".into() },
+            Emplacement::Archive { fichier: "C:\\a.zip".into(), interne: String::new() },
+        ];
+        for lieu in &lieux {
+            let (phrase, suite) = etat_vide(lieu, "");
+            assert!(phrase.ends_with('.'), "{phrase}");
+            assert!(!suite.is_empty() && suite.iter().all(|l| !l.is_empty()), "{phrase}");
+            assert_eq!(suite.iter().any(|l| l.contains("coller")), matches!(lieu, Emplacement::Dossier(_)), "{phrase}");
+        }
     }
 
     #[test]

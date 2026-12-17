@@ -18,11 +18,12 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Security::{EqualSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel, TokenIsAppContainer, TokenUser, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER};
 use windows::Win32::Storage::FileSystem::{CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_SHARE_MODE, OPEN_EXISTING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
 use windows::Win32::System::Pipes::{GetNamedPipeServerProcessId, WaitNamedPipeW};
-use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 use super::json::{champ, Json};
-use super::trame::{analyser_reponse, trame_sortante, Corps, MAX_TRAME, PROTOCOLE};
+use super::manifeste::unix_depuis_iso;
+use super::trame::{analyser_reponse, trame_sortante, version_commune, Corps, ARGS_HELLO, MAX_TRAME};
 
 /// Budget total d'un appel : connexion, vérification, envoi et réponse
 pub const BUDGET_DEFAUT: Duration = Duration::from_millis(300);
@@ -68,7 +69,10 @@ pub enum ExeAttendu {
 /// À qui l'on parle : le tube et ce qu'on exige de l'exe qui le sert
 #[derive(Debug, Clone)]
 pub struct Cible {
+    /// Ancien nom (`Eco.<app>.<utilisateur>`), celui du manifeste ; ou le tube d'essai
     pub nom_tube: String,
+    /// Nouveau nom (`Eco.<app>.<SID>`, QA1-04), essayé AVANT l'ancien ; None en essai ou si le SID est illisible
+    pub nom_tube_sid: Option<String>,
     pub attendu: ExeAttendu,
 }
 
@@ -76,17 +80,39 @@ impl Cible {
     /// Une application d'après l'utilisateur Windows ; `essai` (variable `SPACEFILES_PIPE`) donne un tube d'essai, sans
     /// exigence sur l'exe (un faux serveur de test n'est pas l'exe du manifeste)
     pub fn pour(app: &str, utilisateur: &str, essai: Option<&str>) -> Cible {
+        Cible::pour_avec_sid(app, utilisateur, essai, super::sid_utilisateur().as_deref())
+    }
+
+    /// Comme `pour`, avec le SID donné (testable sans toucher au jeton). Jamais de nom au SID en mode essai.
+    pub fn pour_avec_sid(app: &str, utilisateur: &str, essai: Option<&str>, sid: Option<&str>) -> Cible {
         let essai = essai.filter(|e| !e.is_empty());
         Cible {
             nom_tube: super::nom_tube(app, utilisateur, essai),
+            nom_tube_sid: sid.filter(|_| essai.is_none()).map(|s| super::nom_tube_sid(app, s)),
             attendu: if essai.is_some() { ExeAttendu::Quelconque } else { ExeAttendu::Manifeste(app.to_string()) },
         }
+    }
+
+    /// Les noms à essayer, dans l'ordre : le nouveau (SID) puis l'ancien
+    fn noms(&self) -> Vec<&str> {
+        self.nom_tube_sid.iter().map(String::as_str).chain(std::iter::once(self.nom_tube.as_str())).collect()
+    }
+
+    /// L'un des deux tubes existe-t-il ? (sans l'ouvrir)
+    pub fn present(&self) -> bool {
+        self.noms().into_iter().any(present)
     }
 
     /// Tube et exigence donnés tels quels (tests : un faux serveur à un nom unique)
     #[cfg(test)]
     pub fn avec(nom_tube: &str, attendu: ExeAttendu) -> Cible {
-        Cible { nom_tube: nom_tube.to_string(), attendu }
+        Cible { nom_tube: nom_tube.to_string(), nom_tube_sid: None, attendu }
+    }
+
+    /// Tests : le nouveau nom puis l'ancien
+    #[cfg(test)]
+    pub fn avec_deux(nouveau: &str, ancien: &str, attendu: ExeAttendu) -> Cible {
+        Cible { nom_tube: ancien.to_string(), nom_tube_sid: Some(nouveau.to_string()), attendu }
     }
 }
 
@@ -168,42 +194,135 @@ fn chemin_exe(processus: HANDLE) -> Option<String> {
     Some(String::from_utf16_lossy(&tampon[..n as usize]))
 }
 
-fn exe_depuis_manifeste(texte: &str) -> Option<String> {
+/// Ce que le client retient d'un manifeste : l'exe, et le `pid` avec l'heure de démarrage (QA1-05, tous deux facultatifs)
+#[derive(Debug, Clone, PartialEq)]
+struct InfoManifeste {
+    exe: String,
+    pid: Option<u32>,
+    /// `startedAt` en secondes Unix UTC ; None : absent ou illisible
+    demarre: Option<i64>,
+}
+
+fn info_depuis_manifeste(texte: &str) -> Option<InfoManifeste> {
     let Some(Json::Objet(o)) = super::json::analyser_json(texte.trim_start_matches('\u{feff}')) else { return None };
-    match champ(&o, "exe") {
-        Some(Json::Texte(t)) if !t.is_empty() => Some(t.clone()),
+    let exe = match champ(&o, "exe") {
+        Some(Json::Texte(t)) if !t.is_empty() => t.clone(),
+        _ => return None,
+    };
+    // Un `pid` ou un `startedAt` mal formé est comme absent : ce ne sont que des indices
+    let pid = match champ(&o, "pid") {
+        Some(Json::Nombre(n)) if n.fract() == 0.0 && *n >= 1.0 && *n <= u32::MAX as f64 => Some(*n as u32),
         _ => None,
+    };
+    let demarre = match champ(&o, "startedAt") {
+        Some(Json::Texte(t)) => unix_depuis_iso(t),
+        _ => None,
+    };
+    Some(InfoManifeste { exe, pid, demarre })
+}
+
+/// Ce que Windows dit d'un processus
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum EtatProcessus {
+    /// Existe et tourne ; heure de création en secondes Unix si on a pu la lire
+    Vivant(Option<i64>),
+    Mort,
+    /// Existe mais on ne peut pas l'interroger (accès refusé)
+    Indetermine,
+}
+
+/// Heures de création et de démarrage annoncée : la création ne précède `startedAt` que de quelques secondes (l'application
+/// écrit son manifeste peu après son démarrage), et ne le suit jamais de beaucoup (un pid réutilisé est un processus plus récent)
+const AVANCE_CREATION_MAX: i64 = 5;
+const RETARD_ECRITURE_MAX: i64 = 120;
+
+/// Décision pure (testée) : le `pid` du manifeste désigne-t-il encore le processus qui l'a écrit ? Seulement un indice :
+/// `serveur_fiable` reste l'autorité. Pas de `pid` : rien à contredire. Processus mort : non. Heure de création connue des
+/// deux côtés mais éloignée de `startedAt` : pid réutilisé, non.
+fn manifeste_plausible(info: &InfoManifeste, etat: EtatProcessus) -> bool {
+    if info.pid.is_none() {
+        return true;
     }
+    match etat {
+        EtatProcessus::Mort => false,
+        EtatProcessus::Indetermine | EtatProcessus::Vivant(None) => true,
+        EtatProcessus::Vivant(Some(creation)) => match info.demarre {
+            None => true,
+            Some(annonce) => creation <= annonce + AVANCE_CREATION_MAX && annonce - creation <= RETARD_ECRITURE_MAX,
+        },
+    }
+}
+
+/// Heure de création d'un processus, en secondes Unix UTC
+fn creation_unix(processus: HANDLE) -> Option<i64> {
+    let (mut creation, mut fin, mut noyau, mut utilisateur) = Default::default();
+    // SAFETY : `processus` est un handle de processus ouvert (ou le pseudo-handle du processus courant) ; les quatre FILETIME
+    // sont valides pendant l'appel.
+    unsafe { GetProcessTimes(processus, &mut creation, &mut fin, &mut noyau, &mut utilisateur) }.ok()?;
+    let ticks = ((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64;
+    // FILETIME : intervalles de 100 ns depuis le 01/01/1601 ; 11 644 473 600 s jusqu'à l'époque Unix
+    Some((ticks / 10_000_000) as i64 - 11_644_473_600)
+}
+
+/// Heure de création du processus courant (écrite dans `startedAt` du manifeste)
+pub(super) fn creation_unix_courante() -> Option<i64> {
+    // SAFETY : pseudo-handle du processus courant (ne se ferme pas).
+    creation_unix(unsafe { GetCurrentProcess() })
+}
+
+fn etat_du_processus(pid: u32) -> EtatProcessus {
+    // SAFETY : handle de processus fermé par `Poignee` ; droit minimal (requêtes limitées).
+    let processus = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(h) => Poignee(h),
+        Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => return EtatProcessus::Indetermine,
+        Err(_) => return EtatProcessus::Mort,
+    };
+    let mut code = 0u32;
+    // SAFETY : `processus` est ouvert ; `code` est valide pendant l'appel. 259 = STILL_ACTIVE.
+    if unsafe { GetExitCodeProcess(processus.0, &mut code) }.is_ok() && code != 259 {
+        return EtatProcessus::Mort;
+    }
+    EtatProcessus::Vivant(creation_unix(processus.0))
 }
 
 /// Taille maximale lue d'un manifeste (le vrai en fait moins de 2 Ko)
 const MANIFESTE_MAX: u64 = 64 * 1024;
 
-type EntreeManifeste = (std::path::PathBuf, std::time::SystemTime, u64, Option<String>);
+type EntreeManifeste = (std::path::PathBuf, std::time::SystemTime, u64, Option<InfoManifeste>);
 
-/// Dernier `exe` lu par manifeste : (chemin, date de modification, taille, exe). Le disque n'est relu que si le fichier a
-/// changé : la vérification d'un serveur ne lit ni ne décode un fichier à chaque connexion.
+/// Dernier contenu lu par manifeste : (chemin, date de modification, taille, infos). Le disque n'est relu que si le fichier a
+/// changé : la vérification d'un serveur ne lit ni ne décode un fichier à chaque connexion. L'état du processus, lui, est
+/// interrogé à chaque fois (il change sans que le fichier change).
 static MANIFESTES: Mutex<Vec<EntreeManifeste>> = Mutex::new(Vec::new());
 #[cfg(test)]
 static MANIFESTES_LUS: AtomicU32 = AtomicU32::new(0);
 
+/// `exe` d'un manifeste. Un manifeste dont le `pid` est mort ou réutilisé est ignoré (None) ; SpaceFiles ne le supprime
+/// jamais (le Hub le propose, chaque application ne retire que le sien).
 fn exe_du_fichier(f: &std::path::Path) -> Option<String> {
     use std::io::Read;
     let m = std::fs::metadata(f).ok()?;
     let (date, taille) = (m.modified().ok()?, m.len());
-    let mut cache = MANIFESTES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, _, _, exe)) = cache.iter().find(|(c, d, t, _)| c == f && *d == date && *t == taille) {
-        return exe.clone();
-    }
-    // Lecture bornée : un manifeste gonflé (ou un fichier sans fin) ne coûte jamais plus que `MANIFESTE_MAX`
-    let mut octets = Vec::new();
-    std::fs::File::open(f).ok()?.take(MANIFESTE_MAX + 1).read_to_end(&mut octets).ok()?;
-    #[cfg(test)]
-    MANIFESTES_LUS.fetch_add(1, Ordering::SeqCst);
-    let exe = if octets.len() as u64 > MANIFESTE_MAX { None } else { exe_depuis_manifeste(&String::from_utf8_lossy(&octets)) };
-    cache.retain(|(c, _, _, _)| c != f);
-    cache.push((f.to_path_buf(), date, taille, exe.clone()));
-    exe
+    let info = {
+        let mut cache = MANIFESTES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, _, _, info)) = cache.iter().find(|(c, d, t, _)| c == f && *d == date && *t == taille) {
+            info.clone()
+        } else {
+            // Lecture bornée : un manifeste gonflé (ou un fichier sans fin) ne coûte jamais plus que `MANIFESTE_MAX`
+            let mut octets = Vec::new();
+            std::fs::File::open(f).ok()?.take(MANIFESTE_MAX + 1).read_to_end(&mut octets).ok()?;
+            #[cfg(test)]
+            MANIFESTES_LUS.fetch_add(1, Ordering::SeqCst);
+            let info = if octets.len() as u64 > MANIFESTE_MAX { None } else { info_depuis_manifeste(&String::from_utf8_lossy(&octets)) };
+            cache.retain(|(c, _, _, _)| c != f);
+            cache.push((f.to_path_buf(), date, taille, info.clone()));
+            info
+        }
+    };
+    let info = info?;
+    // Hors du verrou : interroger le processus ne bloque pas les autres lecteurs
+    let etat = info.pid.map_or(EtatProcessus::Indetermine, etat_du_processus);
+    manifeste_plausible(&info, etat).then_some(info.exe)
 }
 
 fn exe_du_manifeste(app: &str) -> Option<String> {
@@ -378,24 +497,33 @@ unsafe fn terminer(h: HANDLE, ov: &mut OVERLAPPED, lance: windows::core::Result<
 // ───────────────────────── Appels ─────────────────────────
 
 static COMPTEUR: AtomicU32 = AtomicU32::new(0);
-/// (nom du tube, instant, réponse) de chaque `hello` réussi
-static CACHE_HELLO: Mutex<Vec<(String, Instant, Reponse)>> = Mutex::new(Vec::new());
+/// (nom du tube, instant, réponse, version retenue) de chaque `hello` réussi
+static CACHE_HELLO: Mutex<Vec<(String, Instant, Reponse, u32)>> = Mutex::new(Vec::new());
 
 fn identifiant() -> String {
     format!("c{}", COMPTEUR.fetch_add(1, Ordering::Relaxed))
 }
 
-fn hello_en_cache(nom_tube: &str) -> Option<Reponse> {
+fn hello_en_cache(nom_tube: &str) -> Option<(Reponse, u32)> {
     let mut c = CACHE_HELLO.lock().unwrap_or_else(|e| e.into_inner());
-    c.retain(|(_, t, _)| t.elapsed() < DUREE_CACHE_HELLO);
-    c.iter().find(|(n, _, _)| n == nom_tube).map(|(_, _, r)| r.clone())
+    c.retain(|(_, t, _, _)| t.elapsed() < DUREE_CACHE_HELLO);
+    c.iter().find(|(n, _, _, _)| n == nom_tube).map(|(_, _, r, v)| (r.clone(), *v))
 }
 
-/// `hello` annonçant un protocole plus récent que le nôtre (ou pas de `protocol`) : on ne sait pas le parler, on se dégrade
-fn controler_hello(r: Reponse) -> Issue {
-    match champ(&r.resultat, "protocol") {
-        Some(Json::Nombre(n)) if *n >= 1.0 && *n <= PROTOCOLE as f64 => Issue::Ok(r),
-        _ => Issue::Protocole,
+/// Version négociée avec ce tube d'après son dernier `hello` gardé (60 s) ; None : pas de `hello` en cache. Aujourd'hui toujours
+/// 1 : v2 n'existe pas, le mécanisme est posé pour qu'un appelant s'y replie le jour venu.
+#[allow(dead_code)]
+pub fn version_retenue(nom_tube: &str) -> Option<u32> {
+    hello_en_cache(nom_tube).map(|(_, v)| v)
+}
+
+/// Négociation d'après le `hello` (QA1-01) : la plus haute version commune (`trame::version_commune` : pair sans `versions` =
+/// v1 s'il annonce `protocol` 1). Intersection vide, `versions` mal formé ou protocole inconnu : on ne sait pas le parler,
+/// on se dégrade (`Protocole`) au lieu de se taire.
+fn controler_hello(r: Reponse) -> Result<(Reponse, u32), Issue> {
+    match version_commune(&r.resultat) {
+        Some(v) => Ok((r, v)),
+        None => Err(Issue::Protocole),
     }
 }
 
@@ -408,18 +536,41 @@ fn se_connecter(nom_tube: &str, attendu: &ExeAttendu, fin: Instant) -> Result<Tu
     Ok(t)
 }
 
+/// Essaie le nouveau nom (SID) puis l'ancien, sur le même budget. L'absence d'un tube n'est pas une faute : on passe au
+/// suivant sans attendre. Un serveur non fiable sur un nom (imposteur) est refusé SANS rien lui envoyer, et l'autre nom est
+/// encore essayé (le vrai serveur n'a peut-être pu prendre que celui-là). Un délai épuisé met fin à la recherche. Si aucun nom
+/// ne répond : `NonFiable` si l'un l'était, sinon `Absent`. Rend aussi le nom qui a répondu.
+fn se_connecter_a_un_nom<'a>(cible: &'a Cible, fin: Instant) -> Result<(Tube, &'a str), Issue> {
+    let mut refus = Issue::Absent;
+    for nom in cible.noms() {
+        match se_connecter(nom, &cible.attendu, fin) {
+            Ok(t) => return Ok((t, nom)),
+            Err(Issue::Absent) => {}
+            Err(Issue::NonFiable) => refus = Issue::NonFiable,
+            Err(autre) => return Err(autre),
+        }
+    }
+    Err(refus)
+}
+
 /// Appelle `nom` chez `cible`. `args` : objet JSON déjà écrit. `hello` : la réponse est gardée 60 s (un `hello` raté
 /// n'est pas gardé).
 pub fn appeler(cible: &Cible, nom: &str, args: &str, budget: Duration) -> Issue {
-    let (nom_tube, attendu) = (cible.nom_tube.as_str(), &cible.attendu);
     if nom == "hello" {
-        if let Some(r) = hello_en_cache(nom_tube) {
-            return Issue::Ok(r);
+        for n in cible.noms() {
+            if let Some((r, _)) = hello_en_cache(n) {
+                return Issue::Ok(r);
+            }
         }
     }
+    // Notre `hello` annonce nos versions ; un autre appel garde ses arguments
+    let args = if nom == "hello" && args == "{}" { ARGS_HELLO } else { args };
     let fin = Instant::now() + budget;
+    // Le nom qui a répondu (celui de la connexion réussie) : c'est lui que le cache du `hello` mémorise
+    let mut nom_repondu = cible.nom_tube.as_str();
     let issue = (|| -> Result<Issue, Issue> {
-        let t = se_connecter(nom_tube, attendu, fin)?;
+        let (t, n) = se_connecter_a_un_nom(cible, fin)?;
+        nom_repondu = n;
         let id = identifiant();
         let trame = trame_sortante("call", &id, nom, args);
         t.ecrire_tout(format!("{trame}\n").as_bytes(), fin)?;
@@ -433,11 +584,11 @@ pub fn appeler(cible: &Cible, nom: &str, args: &str, budget: Duration) -> Issue 
     let issue = issue.unwrap_or_else(|e| e);
     match (nom, issue) {
         ("hello", Issue::Ok(r)) => match controler_hello(r) {
-            Issue::Ok(r) => {
-                CACHE_HELLO.lock().unwrap_or_else(|e| e.into_inner()).push((nom_tube.to_string(), Instant::now(), r.clone()));
+            Ok((r, version)) => {
+                CACHE_HELLO.lock().unwrap_or_else(|e| e.into_inner()).push((nom_repondu.to_string(), Instant::now(), r.clone(), version));
                 Issue::Ok(r)
             }
-            autre => autre,
+            Err(autre) => autre,
         },
         (_, i) => i,
     }
@@ -445,9 +596,8 @@ pub fn appeler(cible: &Cible, nom: &str, args: &str, budget: Duration) -> Issue 
 
 /// Envoie un événement (aucune réponse attendue). Mêmes garde-fous qu'un appel : tube présent, serveur vérifié, budget.
 pub fn emettre(cible: &Cible, nom: &str, args: &str, budget: Duration) -> Result<(), Issue> {
-    let (nom_tube, attendu) = (cible.nom_tube.as_str(), &cible.attendu);
     let fin = Instant::now() + budget;
-    let t = se_connecter(nom_tube, attendu, fin)?;
+    let (t, _) = se_connecter_a_un_nom(cible, fin)?;
     let trame = trame_sortante("event", &identifiant(), nom, args);
     t.ecrire_tout(format!("{trame}\n").as_bytes(), fin)
 }
@@ -469,7 +619,7 @@ mod tests {
     }
 
     fn serveur(nom: &str, g: Box<Gestionnaire>) -> Serveur {
-        let config = Config { nom_tube: nom.to_string(), instances: INSTANCES, inactivite: Duration::from_millis(1500), trace: sans_trace };
+        let config = Config { noms_tubes: vec![nom.to_string()], instances: INSTANCES, inactivite: Duration::from_millis(1500), trace: sans_trace };
         crate::eco::some(Serveur::demarrer(config, g), "serveur de test")
     }
 
@@ -533,14 +683,111 @@ mod tests {
 
     #[test]
     fn exe_lu_dans_le_manifeste() {
-        assert_eq!(exe_depuis_manifeste("{\"id\":\"a\",\"exe\":\"C:\\\\x\\\\a.exe\"}"), Some(r"C:\x\a.exe".to_string()));
-        assert_eq!(exe_depuis_manifeste("\u{feff}{\"exe\":\"C:\\\\a.exe\"}"), Some(r"C:\a.exe".to_string()), "BOM toléré");
+        let exe = |t: &str| info_depuis_manifeste(t).map(|i| i.exe);
+        assert_eq!(exe("{\"id\":\"a\",\"exe\":\"C:\\\\x\\\\a.exe\"}"), Some(r"C:\x\a.exe".to_string()));
+        assert_eq!(exe("\u{feff}{\"exe\":\"C:\\\\a.exe\"}"), Some(r"C:\a.exe".to_string()), "BOM toléré");
         for t in ["", "{}", "{\"exe\":3}", "{\"exe\":\"\"}", "pas du json"] {
-            assert_eq!(exe_depuis_manifeste(t), None, "{t}");
+            assert_eq!(exe(t), None, "{t}");
         }
         assert!(meme_exe(r"C:\Prog\A.exe", r"c:\prog\a.EXE"));
         assert!(meme_exe(r"C:\Prog\Été.exe", r"c:\prog\été.EXE"), "casse Unicode");
         assert!(!meme_exe(r"C:\Prog\A.exe", r"C:\Prog\B.exe"));
+    }
+
+    #[test]
+    fn cible_avec_le_nom_du_sid() {
+        let sid = "S-1-5-21-1-2-3-1001";
+        let c = Cible::pour_avec_sid("spacenotch", "utilisateur", None, Some(sid));
+        assert_eq!(c.nom_tube, r"\\.\pipe\Eco.spacenotch.utilisateur", "l'ancien nom reste celui du manifeste");
+        assert_eq!(c.nom_tube_sid.as_deref(), Some(r"\\.\pipe\Eco.spacenotch.S-1-5-21-1-2-3-1001"));
+        assert_eq!(c.noms(), vec![r"\\.\pipe\Eco.spacenotch.S-1-5-21-1-2-3-1001", r"\\.\pipe\Eco.spacenotch.utilisateur"], "le nouveau d'abord");
+        // Essai : un seul nom, jamais celui du SID ; SID illisible : l'ancien seul
+        assert_eq!(Cible::pour_avec_sid("spacenotch", "utilisateur", Some("t1"), Some(sid)).noms(), vec![r"\\.\pipe\Eco.spacenotch.t1"]);
+        assert_eq!(Cible::pour_avec_sid("spacenotch", "utilisateur", None, None).noms().len(), 1);
+    }
+
+    /// Serveur de test qui compte les appels reçus
+    fn serveur_compteur(nom: &str) -> (Serveur, Arc<AtomicUsize>) {
+        let appels = Arc::new(AtomicUsize::new(0));
+        let compte = appels.clone();
+        let s = serveur(
+            nom,
+            Box::new(move |id, appel, _| {
+                compte.fetch_add(1, Ordering::SeqCst);
+                Some(if matches!(appel, Appel::Hello) { reponse_hello(id) } else { reponse_code(id, "essai", "x") })
+            }),
+        );
+        (s, appels)
+    }
+
+    /// QA1-04b : l'ancien nom seul (serveur N-1) : l'appel aboutit, sans répit, et le cache mémorise l'ancien nom
+    #[test]
+    fn client_ancien_nom_seul() {
+        let (nouveau, ancien) = (nom_unique("n-absent"), nom_unique("a-seul"));
+        let (s, _) = serveur_compteur(&ancien);
+        let cible = Cible::avec_deux(&nouveau, &ancien, ExeAttendu::Quelconque);
+        assert!(cible.present());
+        let debut = Instant::now();
+        assert!(matches!(appeler(&cible, "hello", "{}", BUDGET_DEFAUT), Issue::Ok(_)));
+        assert!(debut.elapsed() < BUDGET_DEFAUT, "l'absence du nouveau nom n'est pas une faute : {:?}", debut.elapsed());
+        assert_eq!(version_retenue(&ancien), Some(1));
+        assert_eq!(version_retenue(&nouveau), None);
+        assert_eq!(emettre(&cible, "progress", "{}", BUDGET_DEFAUT), Ok(()));
+        assert!(s.arreter());
+    }
+
+    /// QA1-04b : le nouveau nom seul (serveur sans l'ancien) : l'appel aboutit, le cache mémorise le nouveau nom
+    #[test]
+    fn client_nouveau_nom_seul() {
+        let (nouveau, ancien) = (nom_unique("n-seul"), nom_unique("a-absent"));
+        let (s, _) = serveur_compteur(&nouveau);
+        let cible = Cible::avec_deux(&nouveau, &ancien, ExeAttendu::Quelconque);
+        assert!(cible.present());
+        assert!(matches!(appeler(&cible, "hello", "{}", BUDGET_DEFAUT), Issue::Ok(_)));
+        assert_eq!(version_retenue(&nouveau), Some(1));
+        assert_eq!(version_retenue(&ancien), None);
+        assert!(s.arreter());
+    }
+
+    /// QA1-04b : les deux noms : le nouveau est essayé d'abord, l'ancien n'est pas touché
+    #[test]
+    fn client_les_deux_noms_prefere_le_nouveau() {
+        let (nouveau, ancien) = (nom_unique("n-deux"), nom_unique("a-deux"));
+        let (sn, appels_n) = serveur_compteur(&nouveau);
+        let (sa, appels_a) = serveur_compteur(&ancien);
+        let cible = Cible::avec_deux(&nouveau, &ancien, ExeAttendu::Quelconque);
+        assert!(matches!(appeler(&cible, "search.query", "{\"q\":\"abc\"}", BUDGET_DEFAUT), Issue::Erreur { .. }));
+        assert_eq!((appels_n.load(Ordering::SeqCst), appels_a.load(Ordering::SeqCst)), (1, 0));
+        // Le hello suivant : cache du nom qui a répondu
+        assert!(matches!(appeler(&cible, "hello", "{}", BUDGET_DEFAUT), Issue::Ok(_)));
+        assert!(matches!(appeler(&cible, "hello", "{}", BUDGET_DEFAUT), Issue::Ok(_)));
+        assert_eq!((appels_n.load(Ordering::SeqCst), appels_a.load(Ordering::SeqCst)), (2, 0), "le second hello vient du cache");
+        assert_eq!(version_retenue(&nouveau), Some(1));
+        assert!(sn.arreter() && sa.arreter());
+    }
+
+    /// QA1-04b : un serveur qui n'est pas l'exe attendu sur les deux noms : `NonFiable`, rien n'est envoyé à aucun des deux
+    #[test]
+    fn client_imposteur_sur_les_deux_noms() {
+        let (nouveau, ancien) = (nom_unique("n-imp"), nom_unique("a-imp"));
+        let (sn, appels_n) = serveur_compteur(&nouveau);
+        let (sa, appels_a) = serveur_compteur(&ancien);
+        let cible = Cible::avec_deux(&nouveau, &ancien, ExeAttendu::Chemin(r"C:\autre\programme.exe".into()));
+        assert_eq!(appeler(&cible, "hello", "{}", BUDGET_DEFAUT), Issue::NonFiable);
+        assert_eq!(emettre(&cible, "progress", "{}", BUDGET_DEFAUT), Err(Issue::NonFiable));
+        assert_eq!((appels_n.load(Ordering::SeqCst), appels_a.load(Ordering::SeqCst)), (0, 0), "rien envoye a un imposteur");
+        assert!(sn.arreter() && sa.arreter());
+    }
+
+    /// QA1-04b : aucun des deux tubes : `Absent`, tout de suite (pas de répit)
+    #[test]
+    fn client_aucun_nom_absent_vite() {
+        let cible = Cible::avec_deux(&nom_unique("n-rien"), &nom_unique("a-rien"), ExeAttendu::Quelconque);
+        let debut = Instant::now();
+        assert_eq!(appeler(&cible, "hello", "{}", BUDGET_DEFAUT), Issue::Absent);
+        assert_eq!(emettre(&cible, "progress", "{}", BUDGET_DEFAUT), Err(Issue::Absent));
+        assert!(!cible.present());
+        assert!(debut.elapsed() < BUDGET_DEFAUT, "{:?}", debut.elapsed());
     }
 
     #[test]
@@ -653,7 +900,8 @@ mod tests {
             &nom,
             Box::new(move |id, _, _| {
                 c.fetch_add(1, Ordering::SeqCst);
-                Some(reponse_hello(id).replace("\"protocol\":1", "\"protocol\":2").replace("\"capabilities\":[", "\"capabilities\":[\"futur.chose\","))
+                // Pair N-1 qui parle déjà la 2 : ni `versions` (inconnu de lui), ni notre version
+                Some(reponse_hello(id).replace("\"protocol\":1,\"versions\":[1]", "\"protocol\":2").replace("\"capabilities\":[", "\"capabilities\":[\"futur.chose\","))
             }),
         );
         assert_eq!(appeler(&Cible::avec(&nom, ExeAttendu::Quelconque), "hello", "{}", BUDGET_DEFAUT), Issue::Protocole);
@@ -663,8 +911,145 @@ mod tests {
         // Et les autres cas : protocol absent, texte, zéro
         for corps in ["{\"app\":\"x\"}", "{\"protocol\":\"1\"}", "{\"protocol\":0}"] {
             let r = Reponse { resultat: match crate::eco::json::analyser_json(corps) { Some(Json::Objet(o)) => o, _ => Vec::new() } };
-            assert_eq!(controler_hello(r), Issue::Protocole, "{corps}");
+            assert_eq!(controler_hello(r).map(|(_, v)| v), Err(Issue::Protocole), "{corps}");
         }
+    }
+
+    /// Faux pair dont le `hello` est la réponse de notre serveur retouchée par `retouche`
+    fn pair_hello(s: &str, retouche: impl Fn(String) -> String + Send + Sync + 'static) -> (String, Serveur) {
+        let nom = nom_unique(s);
+        let serv = serveur(&nom, Box::new(move |id, _, _| Some(retouche(reponse_hello(id)))));
+        (nom, serv)
+    }
+
+    /// Tests N / N-1 de la négociation (QA1-01) : le `hello` d'un pair est lu selon ses `versions`, la version retenue est gardée
+    #[test]
+    fn hello_versions_du_pair_n_et_n_moins_1() {
+        let hello = |nom: &str| appeler(&Cible::avec(nom, ExeAttendu::Quelconque), "hello", "{}", BUDGET_DEFAUT);
+        // N-1 : ni `versions`, ni rien d'autre que `protocol:1` = v1
+        let (nom, s) = pair_hello("sans", |h| h.replace("\"versions\":[1],", ""));
+        assert!(!reponse_hello("x").replace("\"versions\":[1],", "").contains("versions"), "le retrait doit marcher");
+        assert!(matches!(hello(&nom), Issue::Ok(_)));
+        assert_eq!(version_retenue(&nom), Some(1));
+        assert!(s.arreter());
+        // N : `versions:[1]`
+        let (nom, s) = pair_hello("n", |h| h);
+        assert!(matches!(hello(&nom), Issue::Ok(_)));
+        assert_eq!(version_retenue(&nom), Some(1));
+        assert!(s.arreter());
+        // [1,2] avec `protocol:2` : la plus haute commune est 1
+        let (nom, s) = pair_hello("12", |h| h.replace("\"protocol\":1", "\"protocol\":2").replace("\"versions\":[1]", "\"versions\":[1,2]"));
+        assert!(matches!(hello(&nom), Issue::Ok(_)));
+        assert_eq!(version_retenue(&nom), Some(1));
+        assert!(s.arreter());
+        // `versions` sans `protocol` : on lit `versions`
+        let (nom, s) = pair_hello("sans-protocol", |h| h.replace("\"protocol\":1,", ""));
+        assert!(matches!(hello(&nom), Issue::Ok(_)));
+        assert!(s.arreter());
+        // [2,3] : intersection vide, Protocole, rien n'est gardé
+        let (nom, s) = pair_hello("23", |h| h.replace("\"protocol\":1", "\"protocol\":2").replace("\"versions\":[1]", "\"versions\":[2,3]"));
+        assert_eq!(hello(&nom), Issue::Protocole);
+        assert_eq!(version_retenue(&nom), None);
+        assert!(s.arreter());
+        // Mal formé : Protocole aussi, même si `protocol:1` est là
+        for (i, mauvais) in ["\"1\"", "[\"1\"]", "[1,null]", "{}", "[]"].iter().enumerate() {
+            let m = mauvais.to_string();
+            let (nom, s) = pair_hello(&format!("mal{i}"), move |h| h.replace("\"versions\":[1]", &format!("\"versions\":{m}")));
+            assert_eq!(hello(&nom), Issue::Protocole, "versions = {mauvais}");
+            assert!(s.arreter());
+        }
+    }
+
+    /// Le `hello` retenu est servi 60 s sans rappeler le pair, avec sa version
+    #[test]
+    fn version_retenue_dans_le_cache_du_hello() {
+        let nom = nom_unique("cache-version");
+        let appels = Arc::new(AtomicUsize::new(0));
+        let c = appels.clone();
+        let s = serveur(
+            &nom,
+            Box::new(move |id, _, _| {
+                c.fetch_add(1, Ordering::SeqCst);
+                Some(reponse_hello(id).replace("\"versions\":[1]", "\"versions\":[3,1]"))
+            }),
+        );
+        let cible = Cible::avec(&nom, ExeAttendu::Quelconque);
+        assert_eq!(version_retenue(&nom), None);
+        assert!(matches!(appeler(&cible, "hello", "{}", BUDGET_DEFAUT), Issue::Ok(_)));
+        assert_eq!(version_retenue(&nom), Some(1));
+        assert!(matches!(appeler(&cible, "hello", "{}", BUDGET_DEFAUT), Issue::Ok(_)));
+        assert_eq!(appels.load(Ordering::SeqCst), 1);
+        assert!(s.arreter());
+    }
+
+    fn info(pid: Option<u32>, demarre: Option<i64>) -> InfoManifeste {
+        InfoManifeste { exe: r"C:.exe".into(), pid, demarre }
+    }
+
+    /// QA1-05 : le `pid` est un indice ; mort ou réutilisé = manifeste ignoré
+    #[test]
+    fn decision_manifeste_plausible() {
+        let t = 1_800_000_000;
+        assert!(manifeste_plausible(&info(None, None), EtatProcessus::Mort), "sans pid : rien à contredire");
+        assert!(manifeste_plausible(&info(Some(4), Some(t)), EtatProcessus::Vivant(Some(t))));
+        assert!(manifeste_plausible(&info(Some(4), Some(t + 3)), EtatProcessus::Vivant(Some(t))), "écrit quelques secondes après la création");
+        assert!(manifeste_plausible(&info(Some(4), Some(t)), EtatProcessus::Vivant(Some(t + 2))), "léger écart d'horloge");
+        assert!(!manifeste_plausible(&info(Some(4), Some(t)), EtatProcessus::Mort));
+        assert!(!manifeste_plausible(&info(Some(4), Some(t)), EtatProcessus::Vivant(Some(t + 3600))), "pid réutilisé par un processus plus récent");
+        assert!(!manifeste_plausible(&info(Some(4), Some(t + 3600)), EtatProcessus::Vivant(Some(t))), "processus bien plus ancien que l'annonce");
+        assert!(manifeste_plausible(&info(Some(4), None), EtatProcessus::Vivant(Some(t))), "sans startedAt : seul le vivant compte");
+        assert!(manifeste_plausible(&info(Some(4), Some(t)), EtatProcessus::Indetermine), "accès refusé : on ne conclut pas");
+        assert!(manifeste_plausible(&info(Some(4), Some(t)), EtatProcessus::Vivant(None)));
+    }
+
+    #[test]
+    fn pid_et_horodatage_lus_dans_le_manifeste() {
+        let lu = |t: &str| info_depuis_manifeste(t);
+        assert_eq!(lu("{\"exe\":\"x\",\"pid\":42,\"startedAt\":\"1970-01-01T00:01:00Z\"}"), Some(InfoManifeste { exe: "x".into(), pid: Some(42), demarre: Some(60) }));
+        assert_eq!(lu("{\"exe\":\"x\"}"), Some(info_sans("x")));
+        // Mal formés : comme absents (ce sont des indices, jamais une cause de refus)
+        for mauvais in ["\"pid\":\"42\"", "\"pid\":0", "\"pid\":-3", "\"pid\":1.5", "\"pid\":null", "\"pid\":99999999999", "\"startedAt\":3", "\"startedAt\":\"hier\""] {
+            assert_eq!(lu(&format!("{{\"exe\":\"x\",{mauvais}}}")), Some(info_sans("x")), "{mauvais}");
+        }
+    }
+
+    fn info_sans(exe: &str) -> InfoManifeste {
+        InfoManifeste { exe: exe.into(), pid: None, demarre: None }
+    }
+
+    /// Le manifeste d'un fichier réel : sans `pid`, processus vivant (le nôtre), mort, réutilisé
+    #[test]
+    fn manifeste_selon_le_pid() {
+        use crate::eco::manifeste::iso_depuis_unix;
+        let d = std::env::temp_dir().join(format!("eco-man-pid-{}", std::process::id()));
+        crate::eco::ok(std::fs::create_dir_all(&d), "dossier");
+        let ecrire = |nom: &str, pid: Option<u32>, demarre: Option<i64>| {
+            let f = d.join(nom);
+            let pid = pid.map_or(String::new(), |p| format!(",\"pid\":{p}"));
+            let demarre = demarre.map_or(String::new(), |t| format!(",\"startedAt\":\"{}\"", iso_depuis_unix(t)));
+            crate::eco::ok(std::fs::write(&f, format!("{{\"exe\":\"C:\\\\a.exe\"{pid}{demarre}}}")), "ecriture");
+            f
+        };
+        let exe = Some(r"C:\a.exe".to_string());
+        let moi = std::process::id();
+        let ma_creation = crate::eco::some(creation_unix_courante(), "heure de creation");
+        // Sans pid : lu comme avant
+        assert_eq!(exe_du_fichier(&ecrire("sans.json", None, None)), exe);
+        // Vivant : notre propre pid et notre heure de création
+        assert_eq!(exe_du_fichier(&ecrire("vivant.json", Some(moi), Some(ma_creation))), exe);
+        assert_eq!(exe_du_fichier(&ecrire("vivant-sans-heure.json", Some(moi), None)), exe);
+        // Réutilisé : notre pid, mais le manifeste date d'il y a une heure (un autre processus l'a écrit)
+        assert_eq!(exe_du_fichier(&ecrire("reutilise.json", Some(moi), Some(ma_creation - 3600))), None);
+        // Mort : un processus fils lancé puis terminé
+        let mut fils = crate::eco::ok(std::process::Command::new("cmd").args(["/C", "exit"]).spawn(), "fils");
+        let pid_fils = fils.id();
+        crate::eco::ok(fils.wait(), "attente du fils");
+        assert_eq!(exe_du_fichier(&ecrire("mort.json", Some(pid_fils), Some(ma_creation))), None);
+        // Pid qu'aucun processus ne peut avoir
+        assert_eq!(exe_du_fichier(&ecrire("inexistant.json", Some(4_000_000_000), None)), None);
+        // Le fichier n'est jamais supprimé par le lecteur
+        assert!(d.join("mort.json").exists() && d.join("reutilise.json").exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

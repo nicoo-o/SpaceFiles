@@ -291,3 +291,80 @@ fn la_lecture_du_path_a_froid_et_en_cache_reste_courte() {
     assert!(froid < std::time::Duration::from_secs(3), "PATH trop lent : {froid:?}");
     assert!(chaud < std::time::Duration::from_millis(500), "complétion avec cache trop lente : {chaud:?}");
 }
+
+// ───────────────────────── D-T3 : conversion des réponses de PowerShell ─────────────────────────
+
+fn element(liste: &str, texte: &str, type_ps: &str, info: &str) -> crate::terminal::moteur_ps::Element {
+    crate::terminal::moteur_ps::Element { liste: liste.into(), texte: texte.into(), type_ps: type_ps.into(), info: info.into() }
+}
+
+#[test]
+fn ps_prefixe_shell_ramene_le_debut_dans_la_ligne_entiere() {
+    assert_eq!(longueur_prefixe_shell("ps: Get-Ch"), 4);
+    assert_eq!(longueur_prefixe_shell("cmd:dir"), 4);
+    assert_eq!(longueur_prefixe_shell("Get-Ch"), 0);
+    let rep = crate::terminal::moteur_ps::Reponse {
+        index: 0,
+        longueur: 6,
+        elements: vec![element("Get-ChildItem", "Get-ChildItem", "Command", "Get-ChildItem")],
+    };
+    let p = proposition_depuis_ps("ps: Get-Ch", &rep);
+    assert_eq!(p.debut, 4);
+    assert_eq!(p.prefixe, "Get-Ch");
+    assert!(!p.chemins);
+    // Une infobulle qui répète le nom est effacée
+    assert_eq!(&*p.candidats[0].description, "");
+    assert_eq!(p.candidats[0].genre, Genre::Commande);
+}
+
+#[test]
+fn ps_decalages_utf16_deviennent_des_rangs_de_caracteres() {
+    // « 😀 » vaut 2 unités UTF-16 mais 1 caractère
+    assert_eq!(rang_depuis_utf16("😀ab", 2), 1);
+    assert_eq!(rang_depuis_utf16("😀ab", 4), 3);
+    assert_eq!(rang_depuis_utf16("ab", 9), 2);
+}
+
+#[test]
+fn ps_genres_et_description_de_variable() {
+    assert_eq!(genre_de_resultat("ProviderContainer"), Genre::Dossier);
+    assert_eq!(genre_de_resultat("ProviderItem"), Genre::Fichier);
+    assert_eq!(genre_de_resultat("ParameterName"), Genre::Option);
+    let rep = crate::terminal::moteur_ps::Reponse {
+        index: 0,
+        longueur: 5,
+        elements: vec![element("$env:Path", "$env:Path", "Variable", "= C:/Windows")],
+    };
+    let p = proposition_depuis_ps("$env:", &rep);
+    assert_eq!(&*p.candidats[0].description, "= C:/Windows");
+}
+
+#[test]
+fn variables_cmd_donne_nom_et_valeur() {
+    std::env::set_var("SPACEFILES_T_VAR", "valeur");
+    let v = variables_cmd("spacefiles_t_");
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].nom, "%SPACEFILES_T_VAR%");
+    assert_eq!(&*v[0].description, "= valeur");
+}
+
+#[test]
+fn completer_complet_reste_hors_ligne_sous_test() {
+    // Sous cfg!(test) le moteur ne répond jamais : le résultat est celui de la table maison
+    let a = completer("git sta", "C:\\");
+    let b = completer_complet("git sta", "C:\\", std::time::Duration::from_millis(10));
+    assert_eq!(a.candidats.len(), b.candidats.len());
+    let ligne = r"dir \\serveur\partage\";
+    let r = completer_complet(ligne, "C:\\", std::time::Duration::from_millis(10));
+    assert_eq!(r.debut, completer(ligne, "C:\\").debut);
+}
+
+#[test]
+fn portee_etiquette_les_commandes_connues() {
+    assert_eq!(portee("winget", "install", false), Some("installe pour tout le PC"));
+    assert_eq!(portee("git", "clone", false), Some("agit dans ce dossier"));
+    assert_eq!(portee("npm", "install", true), Some("ADMIN : agit dans ce dossier"));
+    assert_eq!(portee("git", "status", false), None);
+    let p = completer("winget inst", "C:\\");
+    assert!(p.candidats.iter().any(|c| c.nom == "install" && c.description.ends_with("installe pour tout le PC") || c.description.contains("ADMIN")));
+}

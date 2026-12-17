@@ -317,7 +317,8 @@ mod tests {
         let debut = Instant::now();
         let _ = port_smb_ouvert("127.0.0.1", Duration::from_millis(500));
         assert!(!port_smb_ouvert("sf-lot14b-hote-inexistant.invalid", Duration::from_millis(500)));
-        assert!(debut.elapsed() < Duration::from_secs(5));
+        // 15 s : la résolution d'un nom inexistant n'est pas bornée par le délai de connexion et dépasse 5 s sous charge
+        assert!(debut.elapsed() < Duration::from_secs(15));
     }
 
     #[test]

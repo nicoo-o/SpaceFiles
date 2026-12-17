@@ -19,7 +19,7 @@ pub fn diff(a: &str, b: &str) -> Result<String, String> {
         return Ok(String::new());
     }
     if ma.len() > MAX_MILIEU || mb.len() > MAX_MILIEU {
-        return Err(format!("TROP DE LIGNES DIFFERENTES (PLUS DE {MAX_MILIEU} DE CHAQUE COTE)"));
+        return Err(format!("TROP DE LIGNES DIFFÉRENTES (PLUS DE {MAX_MILIEU} DE CHAQUE CÔTÉ)"));
     }
     // Plus longue sous-suite commune du milieu, table remplie depuis la fin pour être relue dans l'ordre
     let (n, m) = (ma.len(), mb.len());

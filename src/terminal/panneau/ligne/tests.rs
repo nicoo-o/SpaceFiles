@@ -537,7 +537,7 @@ fn la_liste_automatique_vient_a_la_deuxieme_lettre_et_met_l_historique_d_abord()
     assert_eq!(menu.selection, None);
     assert_eq!(menu.lignes[0].nom, "git log");
     assert_eq!(menu.lignes[1].nom, "git status");
-    assert_eq!((menu.lignes[0].genre, menu.lignes[0].description), (Genre::Historique, "historique"));
+    assert_eq!((menu.lignes[0].genre, &*menu.lignes[0].description), (Genre::Historique, "historique"));
     assert_eq!(e.saisie().texte(), "gi");
 }
 
@@ -678,4 +678,109 @@ fn pas_de_liste_curseur_au_milieu_multiligne_ou_pendant_un_rappel() {
     e.coller("git status\ngit log");
     e.rafraichir(&h, D);
     assert!(e.vue_menu().is_none());
+}
+
+// ---- T8 : F1 explique la commande tapée ----
+
+fn texte_bulle(e: &EtatLigne) -> String {
+    e.vue_menu().map(|v| v.lignes.iter().map(|l| l.nom.clone()).collect::<Vec<_>>().join("
+")).unwrap_or_default()
+}
+
+#[test]
+fn f1_ouvre_l_explication_sans_rien_executer() {
+    let mut e = EtatLigne::default();
+    taper(&mut e, "git commit");
+    assert!(e.f1(None).is_none(), "le premier F1 ne lit aucune aide réelle");
+    assert!(e.aide_ouverte());
+    let v = e.vue_menu().expect("bulle");
+    assert!(v.texte && v.selection.is_none());
+    assert!(texte_bulle(&e).to_lowercase().contains("git"));
+    // La ligne n'a pas bougé
+    assert_eq!(e.saisie().texte(), "git commit");
+}
+
+#[test]
+fn f1_deux_fois_demande_l_aide_reelle_puis_la_montre() {
+    let mut e = EtatLigne::default();
+    taper(&mut e, "git");
+    e.f1(None);
+    let demande = e.f1(None);
+    assert!(demande.is_some(), "le second F1 demande l'aide réelle");
+    assert!(texte_bulle(&e).contains("Lecture"));
+    // Un troisième F1 pendant l'attente ne relance rien et ne ferme pas
+    assert!(e.f1(None).is_none());
+    assert!(e.aide_ouverte());
+    e.aide_recue(Ok(vec!["usage: git".into(), "autre".into()]));
+    assert!(texte_bulle(&e).contains("usage: git"));
+    // Aide réelle montrée : F1 referme
+    assert!(e.f1(None).is_none());
+    assert!(!e.aide_ouverte());
+}
+
+#[test]
+fn echap_ferme_la_bulle_et_ne_touche_pas_la_ligne() {
+    let mut e = EtatLigne::default();
+    let h = Historique::default();
+    taper(&mut e, "dir");
+    e.f1(None);
+    assert_eq!(touche(&mut e, VK_ESCAPE, nu(), &h), Effet::Pris);
+    assert!(!e.aide_ouverte());
+    assert_eq!(e.saisie().texte(), "dir");
+}
+
+#[test]
+fn un_caractere_ferme_la_bulle() {
+    let mut e = EtatLigne::default();
+    taper(&mut e, "dir");
+    e.f1(None);
+    e.caractere('x');
+    assert!(!e.aide_ouverte());
+}
+
+#[test]
+fn l_aide_arrivee_apres_fermeture_est_ignoree() {
+    let mut e = EtatLigne::default();
+    taper(&mut e, "git");
+    e.f1(None);
+    e.f1(None);
+    e.caractere('x');
+    e.aide_recue(Ok(vec!["tard".into()]));
+    assert!(!e.aide_ouverte());
+}
+
+#[test]
+fn le_defilement_reste_dans_les_bornes() {
+    let mut e = EtatLigne::default();
+    let h = Historique::default();
+    taper(&mut e, "git");
+    e.f1(None);
+    e.f1(None);
+    e.aide_recue(Ok((0..25).map(|i| format!("ligne {i}")).collect()));
+    let v = e.vue_menu().unwrap();
+    assert_eq!(v.lignes.len(), AIDE_RANGEES);
+    assert_eq!(v.debut, 0);
+    for _ in 0..100 {
+        touche(&mut e, VK_DOWN, nu(), &h);
+    }
+    let v = e.vue_menu().unwrap();
+    assert_eq!(v.debut, 25 - AIDE_RANGEES);
+    assert_eq!(v.lignes.last().unwrap().nom, "ligne 24");
+    for _ in 0..100 {
+        touche(&mut e, VK_UP, nu(), &h);
+    }
+    assert_eq!(e.vue_menu().unwrap().debut, 0);
+    assert!(v.pied.contains("sur 25"));
+    // Une autre touche ferme la bulle
+    touche(&mut e, VK_END, nu(), &h);
+    assert!(!e.aide_ouverte());
+}
+
+#[test]
+fn le_menu_de_completion_est_remplace_par_la_bulle() {
+    let mut e = EtatLigne::default();
+    taper(&mut e, "git ");
+    touche(&mut e, VK_TAB, nu(), &Historique::default());
+    e.f1(None);
+    assert!(e.vue_menu().unwrap().texte);
 }

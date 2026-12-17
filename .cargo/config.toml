@@ -1,0 +1,4 @@
+# S5-02 : build reproductible sur la cible GNU (le PC de l'auteur). Sans horodatage dans l'en-tete PE, deux builds
+# identiques donnent le meme exe (mesure : 0 octet d'ecart avec cmp -l). Ne vaut que pour cette cible.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-arg=-Wl,--no-insert-timestamp"]

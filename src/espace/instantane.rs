@@ -105,7 +105,7 @@ pub fn comparer(avant: &Instantane, apres: &Instantane) -> Ecart {
     let octets = |i: &Instantane, id: &str| i.categories.iter().find(|(x, _)| x == id).map_or(0, |(_, o)| *o);
     let mut par_categorie: Vec<(String, i64)> =
         ids.into_iter().map(|id| (id.to_string(), signe(octets(apres, id), octets(avant, id)))).filter(|(_, d)| *d != 0).collect();
-    par_categorie.sort_by(|a, b| b.1.unsigned_abs().cmp(&a.1.unsigned_abs()).then_with(|| a.0.cmp(&b.0)));
+    crate::tri::trier_par(&mut par_categorie, |a, b| b.1.unsigned_abs().cmp(&a.1.unsigned_abs()).then_with(|| a.0.cmp(&b.0)));
     Ecart { delta: signe(total(apres), total(avant)), depuis: apres.date.saturating_sub(avant.date), par_categorie }
 }
 
@@ -166,20 +166,20 @@ pub fn lire_de(chemin: &Path) -> Option<Instantane> {
 /// Écrit l'instantané : fichier voisin puis renommage, pour qu'un arrêt en pleine écriture ne laisse jamais un fichier
 /// tronqué à la place du précédent
 pub fn enregistrer_dans(chemin: &Path, i: &Instantane) -> bool {
-    let tmp = chemin.with_extension("tmp");
-    if let Some(d) = chemin.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
     // L'analyse qu'on remplace devient « la précédente » (E9), mais seulement si elle est lisible : un fichier abîmé ne doit pas
     // écraser une bonne précédente
     if lire_de(chemin).is_some() {
         let _ = std::fs::copy(chemin, precedent_de(chemin));
     }
-    let ok = std::fs::write(&tmp, encoder(i)).is_ok() && std::fs::rename(&tmp, chemin).is_ok();
-    if !ok {
-        let _ = std::fs::remove_file(&tmp);
+    // Écriture atomique commune : temporaire unique (deux fenêtres ou le résident ne se marchent pas dessus), `sync_all`
+    // avant le renommage (sinon, après une coupure de courant, le fichier pouvait être vide) ; crée aussi le dossier parent
+    match crate::atomique::ecrire(chemin, encoder(i).as_bytes()) {
+        Ok(()) => true,
+        Err(e) => {
+            crate::journal::ecrire(crate::journal::Niveau::Erreur, "espace", &format!("instantané non enregistré : {e}"));
+            false
+        }
     }
-    ok
 }
 
 /// Une analyse automatique court : on n'en lance pas une seconde
@@ -206,7 +206,9 @@ pub fn lancer_si_ancienne() -> bool {
             }
             let maintenant = SystemTime::now();
             let cats = nettoyage::mesurer_tout(&Racines::systeme(), maintenant, nettoyage::taille_corbeille);
-            enregistrer_dans(&chemin, &de_mesure(&cats, maintenant));
+            let inst = de_mesure(&cats, maintenant);
+            enregistrer_dans(&chemin, &inst);
+            crate::eco::disque::alerter_si_plein(total(&inst));
             oublier_resume();
             EN_COURS.store(false, Ordering::Release);
         })

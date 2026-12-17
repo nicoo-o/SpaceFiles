@@ -1,7 +1,7 @@
 # SpaceFiles (ex-Nothing Explorer)
 
 Explorateur de fichiers pour Windows 11 au style Nothing : Rust (édition 2021), Win32 natif et
-Direct2D/DirectWrite, sans WebView ni framework d'interface. Une seule fenêtre sans bordure, fond noir opaque
+Direct2D/DirectWrite, sans framework d'interface (une seule exception : WebView2, via `webview2-com`, pour le coup d'œil HTML, voir `docs/ui/webview2-dependance.md`). Une seule fenêtre sans bordure, fond noir opaque
 (plus d'acrylique depuis le lot 1 de l'alignement sur la maquette v6), police Doto. Lancé avec Windows en processus résident (`--resident`).
 
 Format [AGENTS.md](https://agents.md), lu par tout agent de code. Réglages propres à Claude Code : `CLAUDE.md`.
@@ -19,6 +19,10 @@ Une tâche est **terminée** seulement quand tout ceci est vrai ; sinon elle est
 4. Le rapport dit : ce qui a changé et pourquoi, les commandes lancées **avec leur résultat exact**, ce qui n'a pas
    été vu, les limites. Une vitesse s'annonce avec un chiffre mesuré, sinon « non mesurée ».
 
+5. **Après chaque étape terminée (règle de l'auteur du 26/11/2026, sans redemander)** : commit local (jamais de push),
+   `cargo build --release`, `installer.ps1` (fermer l'ancienne instance d'abord), puis le rapport donne **la liste des
+   vérifications que l'auteur doit faire lui-même** (clé USB, `.ipt`, souris, plusieurs écrans…), étape par étape.
+
 Une demande sans critère d'acceptation : en fixer un et le prouver. Une idée nouvelle en route va dans
 `docs/IDEES.md`, pas dans le point en cours. L'ordre de travail est `docs/ORDRE.md` : « continue » = premier point
 non terminé.
@@ -31,6 +35,10 @@ cargo build --release  # binaire : target\release\spacefiles.exe (LTO, panic = a
 cargo test             # tests unitaires (une vingtaine de secondes)
 ```
 
+- Garde-fou des budgets (`tools/bench/garde-fou.ps1`, détails dans `tools/bench/README.md`) : `-Rapide` (taille de l'exe, 4 s)
+  avant chaque commit ; `-Complet` (environ 10 min, PC au repos) avant chaque commit d'un lot de performance ou de la feuille
+  « Santé du PC ». Un verdict DÉGRADÉ (sortie 1) bloque le lot ; DÉPASSÉ seul ne bloque pas. Références : `tools/bench/budgets.json`,
+  réécrites par `-Enregistrer` seulement quand l'auteur le décide.
 - `cargo build` (debug) est lent à l'exécution : ne rien mesurer dessus.
 - Après `cargo build --release`, relancer `installer.ps1` (copie l'exe dans `%LOCALAPPDATA%\Programs\SpaceFiles`,
   recrée le raccourci et l'icône ; ferme aussi l'ancien résident `NothingExplorerResident`). Une instance qui tourne
@@ -54,6 +62,13 @@ cargo test             # tests unitaires (une vingtaine de secondes)
 
 - **Tout est en français** : commentaires, documentation, titres, libellés affichés (entrées de menu en
   majuscules : `OUVRIR AVEC ▸`).
+- **Les capitales gardent leurs accents** (règle de l'auteur du 28/11/2026, audit S7-10) : tout texte affiché en capitales
+  s'écrit `APERÇU`, `ENTRÉE`, `RÉGLAGES`, `ÉLÉMENT`, `RÉESSAYEZ`, `ACCÈS`, `DÉPLIER`, `TÉLÉCHARGER`, `RÉSULTAT`, `FENÊTRE`, `À`
+  (Doto et Segoe UI Variable ont les glyphes). Un nom de touche reste tel quel (`Ctrl`, `Alt`, `Suppr`). Ne jamais accentuer une clé
+  de réglage, un identifiant, une valeur écrite sur disque (action du journal CSV, par exemple `DEPLACEMENT`). Le test
+  `textes_en_capitales_sans_accent_manquant` (`theme.rs`) refuse les mots courants sans accent dans les chaînes.
+- **Messages d'erreur** (audit S7-13) : court, en français, avec l'action à faire (vérifier les droits, réessayer, ouvrir le
+  journal) ; jamais de texte brut du système ni d'anglais (`operations::message_code` et son repli français).
 - Un commentaire dit **pourquoi** (le défaut corrigé, la mesure, la contrainte), pas ce que fait la ligne.
 - Les mesures de `theme.rs` sont en DIP : passer par le facteur DPI de la fenêtre pour les pixels physiques.
 - Win32 via le crate `windows` 0.58. Un `unsafe` reste minimal et porte un commentaire sur son invariant (durée de
@@ -62,7 +77,7 @@ cargo test             # tests unitaires (une vingtaine de secondes)
   l'annulation et les conflits.
 - Une fonctionnalité qui écoute le système (dossier, veille, disques) se désabonne quand elle n'est plus affichée.
   Préférer un événement système à une minuterie.
-- Pas de nouvelle dépendance sans la justifier par écrit, mesure avant / après à l'appui : taille de l'exe (3,70 Mo
+- Pas de nouvelle dépendance sans la justifier par écrit, mesure avant / après à l'appui : taille de l'exe (budget relevé à 6,2 Mo (6 200 000 o) par l'auteur le 12/12 pour C6, F2, l'étape 15 et les idées N ; avant : 5,8 Mo le 01/12 pour S4, 5,7 Mo le 28/11, 5,54 Mo mesurés ; 5,5 Mo le 26/11 ; avant : 3,70 Mo
   au 09/11, budget accepté par l'auteur le 10/11 ; 2,8 Mo au 24/10) et mémoire du résident (16 Mo de working set)
   sont des objectifs mesurés.
 

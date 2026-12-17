@@ -6,6 +6,7 @@ use crate::*;
 mod arbre;
 mod clavier;
 mod logique;
+pub(crate) mod messages;
 mod procedure;
 mod session;
 pub(crate) mod souris;
@@ -26,6 +27,10 @@ pub(crate) const WM_STOCKAGE: u32 = WM_APP + 6;
 /// (`Panneau::pomper`) et redessine. Posté par un fil de la session ; sans paramètre (le panneau est dans `Fenetre`).
 pub(crate) const WM_TERMINAL: u32 = WM_APP + 60;
 
+/// Éjection ou retrait d'un disque reçu pendant une boucle modale (S2-07) : wparam = lettre du volume, sans pointeur. Retenu
+/// par la table des modales, il est rejoué à la fin de la modale et la fenêtre lâche alors le dossier ouvert sur ce disque.
+pub(crate) const WM_LACHER_DISQUE: u32 = WM_APP + 68;
+
 /// Un fil court a déposé le chemin reçu par `explorer.open {reuse}` dans `OUVERTURES` : la fenêtre l'ouvre en onglet.
 /// Aucun paramètre (ni pointeur). Voir `recevoir_ouvrir_ici`.
 pub(crate) const WM_OUVRIR_ICI: u32 = WM_APP + 31;
@@ -40,6 +45,8 @@ pub(crate) const WM_ONGLETS_COPIES: u32 = WM_APP + 34;
 static MODALES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Parmi `MODALES`, celles qui sont des glisser-déposer internes (`GardeModale::nouvelle_glisser`)
 static GLISSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Vrai quand la procédure a pris possession de l'état (`Fenetre`) à `WM_NCCREATE` : `main` ne le libère alors pas si la création échoue
+pub(crate) static ETAT_REPRIS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Un `WM_DPICHANGED` est arrivé pendant une modale : `WM_APPARENCE` applique la nouvelle échelle à l'état une fois la modale finie
 pub(crate) static ECHELLE_EN_ATTENTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Un `WM_PAINT` a été validé sans dessin pendant une modale : un nouveau est demandé à sa fin
@@ -66,6 +73,18 @@ pub(crate) enum SortModale {
     /// `WM_DPICHANGED` : le rectangle proposé (`lparam`) n'est valable que pendant l'appel, donc la fenêtre est replacée tout de
     /// suite (sans toucher à l'état) et le changement d'échelle est rejoué à la fin (`ECHELLE_EN_ATTENTE`)
     Echelle,
+    /// `WM_WTSSESSION_CHANGE` : l'état de session (atomiques) est noté tout de suite, sans toucher à `Fenetre`, et la reprise
+    /// est rejouée à la fin de la modale par `WM_SESSION_CHANGEE`. Le retenir tel quel perdrait un verrouillage suivi d'un
+    /// déverrouillage puis d'un verrouillage (un message sans charge déjà en attente n'est pas doublé).
+    Session,
+}
+
+/// Alt+F4 (sans Ctrl) : convention Windows, la fenêtre se ferme. Décision pure (testée) : les couches posées par-dessus (menu,
+/// palette, lot, galerie, carte de conflits) prenaient toutes les touches et avalaient Alt+F4 sans que `DefWindowProc` le voie
+/// (QUI3-a).
+pub(crate) fn est_alt_f4(vk: u16, alt: bool, ctrl: bool) -> bool {
+    const VK_F4: u16 = 0x73;
+    vk == VK_F4 && alt && !ctrl
 }
 
 /// Table de décision, pure (testée). Tous les messages privés `WM_APP..` viennent d'un fil ou d'un `PostMessage` et prennent
@@ -74,12 +93,14 @@ pub(crate) fn sort_en_modale(msg: u32) -> SortModale {
     match msg {
         WM_PAINT => SortModale::Valider,
         // WM_CLOSE : le laisser passer détruirait la fenêtre (WM_DESTROY libère `Fenetre`) sous l'appelant de la modale
-        WM_TIMER | WM_SIZE | WM_CLOSE => SortModale::Retenir,
+        // WM_DISPLAYCHANGE : relit l'échelle dans l'état de la fenêtre, donc attend la fin de la modale
+        WM_TIMER | WM_SIZE | WM_CLOSE | WM_DISPLAYCHANGE => SortModale::Retenir,
         // WM_NCHITTEST, WM_SETCURSOR, WM_GETOBJECT : lisent l'état pour répondre tout de suite, donc ne peuvent pas attendre
         WM_NCHITTEST | WM_SETCURSOR | WM_GETOBJECT => SortModale::Systeme,
         // WM_SETTINGCHANGE : `lparam` pointe sur un texte que Windows reprend au retour
         WM_SETTINGCHANGE => SortModale::Signaler,
         WM_DPICHANGED => SortModale::Echelle,
+        crate::session_windows::WM_WTSSESSION_CHANGE => SortModale::Session,
         // Clavier (0x100..=0x109), souris (0x200..=0x20E), menu contextuel (0x7B). `WM_MOUSELEAVE` (0x2A3) est retenu : le perdre
         // laisserait le survol collé une fois la fenêtre revenue (le suivi de souris ne se réarme qu'à lui)
         0x0100..=0x0109 | 0x0200..=0x020E | 0x007B => SortModale::Ignorer,
@@ -159,8 +180,14 @@ impl Drop for GardeModale {
                 // SAFETY: `l` est soit 0, soit le pointeur de la boîte que l'expéditeur a donnée à ce message ; si l'envoi échoue
                 // (fenêtre détruite) personne ne la recevra et `liberer_charge` la reprend avec son vrai type
                 unsafe {
-                    if PostMessageW(self.0, msg, WPARAM(w), LPARAM(l)).is_err() && l != 0 {
-                        liberer_charge(msg, l);
+                    if PostMessageW(self.0, msg, WPARAM(w), LPARAM(l)).is_err() {
+                        if l != 0 {
+                            liberer_charge(msg, l);
+                        }
+                        // Sans cela, le drapeau « image en attente » resterait vrai et l'animation ne repartirait plus
+                        if msg == minuteries::WM_IMAGE_ANIMATION {
+                            minuteries::lever_image_en_attente();
+                        }
                     }
                 }
             }
@@ -181,6 +208,7 @@ unsafe fn liberer_charge(msg: u32, p: isize) {
         WM_PALETTE_RECHERCHE => drop(Box::from_raw(p as *mut (String, Option<Vec<palette::Trouve>>))),
         WM_PALETTE_LECTURE => drop(Box::from_raw(p as *mut assistant::Lecture)),
         WM_PALETTE_TACHE | WM_OUTIL => drop(Box::from_raw(p as *mut Fini)),
+        WM_SAUVEGARDE => drop(Box::from_raw(p as *mut std::result::Result<(Vec<String>, String), &'static str>)),
         WM_LECTURE => drop(Box::from_raw(p as *mut Lecture)),
         WM_GIT => drop(Box::from_raw(p as *mut (u64, Option<Git>))),
         WM_FOND => drop(Box::from_raw(p as *mut MessageFond)),
@@ -190,9 +218,31 @@ unsafe fn liberer_charge(msg: u32, p: isize) {
         WM_GALERIE => drop(Box::from_raw(p as *mut crate::apercu::PageGalerie)),
         WM_OPERATION_FINIE => drop(Box::from_raw(p as *mut Bilan)),
         WM_STOCKAGE => drop(Box::from_raw(p as *mut std::result::Result<String, String>)),
+        WM_CONVERSION => drop(Box::from_raw(p as *mut crate::carte_conversion::FinConversion)),
+        // L'avancement de ffmpeg n'a pas de charge (`lparam` nul) ; seule sa fin en porte une
+        crate::ffmpeg::WM_FFMPEG if p as usize != 0 => drop(Box::from_raw(p as *mut crate::ffmpeg::Fin)),
         WM_APERCU => drop(Box::from_raw(p as *mut Apercu)),
         _ => {}
     }
+}
+
+/// Garde le disque `lettre` à lâcher quand la modale en cours se termine (S2-07). Le même disque n'est gardé qu'une fois
+/// (`empiler` ne double pas un message sans charge). Sans effet utile hors modale : la procédure lâche alors tout de suite.
+pub(crate) fn differer_lacher_disque(lettre: char) {
+    RETENUS.lock().unwrap_or_else(|e| e.into_inner()).empiler(WM_LACHER_DISQUE, lettre as usize, 0);
+}
+
+/// Changement de session reçu (`WM_WTSSESSION_CHANGE`), sous modale ou non : l'état est noté tout de suite (atomiques, aucun
+/// `&mut Fenetre`), le mouvement est recalculé si la session distante a changé, puis `WM_SESSION_CHANGEE` est posté ; la fenêtre
+/// y règle ses minuteries et, à la reprise, relit. Posté sous modale, il est retenu et rejoué à sa fin.
+pub(crate) unsafe fn session_changee(hwnd: HWND, code: usize) {
+    if crate::session_windows::noter(code) {
+        reglages::rafraichir_mouvement();
+        // Halo, clignement : réévalués comme après un changement de « Effets d'animation » de Windows
+        let _ = PostMessageW(hwnd, WM_APPARENCE, WPARAM(0), LPARAM(0));
+    }
+    // Échec (fenêtre détruite) : sans suite, plus personne ne regarde
+    let _ = PostMessageW(hwnd, crate::session_windows::WM_SESSION_CHANGEE, WPARAM(0), LPARAM(0));
 }
 
 /// Une boucle modale tient-elle l'état de la fenêtre ? (UI Automation refuse alors ses actions)
@@ -232,6 +282,10 @@ pub(crate) unsafe fn retenir_si_modale(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             RETENUS.lock().unwrap_or_else(|e| e.into_inner()).empiler(WM_APPARENCE, 0, 0);
             Some(LRESULT(0))
         }
+        SortModale::Session => {
+            session_changee(hwnd, wparam.0);
+            Some(LRESULT(0))
+        }
         SortModale::Ignorer => Some(LRESULT(0)),
         SortModale::Systeme => Some(DefWindowProcW(hwnd, msg, wparam, lparam)),
         SortModale::Signaler => {
@@ -257,12 +311,21 @@ mod tests_modale {
     fn les_messages_prives_sont_retenus() {
         // Les quatorze qui n'avaient aucune retenue, plus ceux qui en avaient une éparpillée
         for m in [
-            WM_PROGRES, WM_CHANGEMENT, WM_LECTURE, WM_VIGNETTE, WM_GALERIE, WM_OPERATION_FINIE, etats::WM_ETATS, index::WM_INDEX, WM_GIT, WM_FOND, WM_OUTIL, ocr::WM_OCR, WM_STOCKAGE, WM_TERMINAL,
+            WM_PROGRES, WM_CHANGEMENT, WM_LECTURE, WM_VIGNETTE, WM_GALERIE, WM_OPERATION_FINIE, etats::WM_ETATS, index::WM_INDEX, WM_GIT, WM_FOND, WM_OUTIL, WM_AUDIO, WM_CONVERSION, crate::ffmpeg::WM_FFMPEG, ocr::WM_OCR, WM_STOCKAGE, WM_TERMINAL,
             WM_APERCU, WM_APPARENCE, minuteries::WM_IMAGE_ANIMATION, navigateur::WM_TELECHARGEMENT, WM_OUVRIR_ICI, WM_ONGLETS_COPIES, WM_PALETTE_RECHERCHE, WM_PALETTE_LECTURE, WM_PALETTE_TACHE,
-            accessibilite::WM_UIA_ACTION,
+            WM_SAUVEGARDE, accessibilite::WM_UIA_ACTION, WM_LACHER_DISQUE,
         ] {
             assert_eq!(sort_en_modale(m), SortModale::Retenir, "message {m:#x}");
         }
+    }
+
+    #[test]
+    fn un_disque_a_lacher_n_est_retenu_qu_une_fois() {
+        let mut f = FileRetenue::vide();
+        f.empiler(WM_LACHER_DISQUE, 'E' as usize, 0);
+        f.empiler(WM_LACHER_DISQUE, 'E' as usize, 0);
+        f.empiler(WM_LACHER_DISQUE, 'F' as usize, 0);
+        assert_eq!(f.vider().len(), 2);
     }
 
     #[test]
@@ -279,13 +342,32 @@ mod tests_modale {
     }
 
     #[test]
+    fn alt_f4_ferme_meme_sous_une_couche() {
+        assert!(est_alt_f4(0x73, true, false));
+        // F4 seul, Ctrl+Alt+F4 ou une autre touche avec Alt : traités comme avant
+        assert!(!est_alt_f4(0x73, false, false));
+        assert!(!est_alt_f4(0x73, true, true));
+        assert!(!est_alt_f4(0x74, true, false));
+    }
+
+    #[test]
     fn fermeture_echelle_et_sortie_de_souris() {
         // Fermer pendant une modale détruirait `Fenetre` sous l'appelant : retenu, rejoué à la fin
         assert_eq!(sort_en_modale(WM_CLOSE), SortModale::Retenir);
         // Le rectangle de WM_DPICHANGED ne survit pas à l'appel : traitement dédié
         assert_eq!(sort_en_modale(WM_DPICHANGED), SortModale::Echelle);
+        // Session verrouillée ou déconnectée : noté tout de suite, jamais retenu tel quel (voir `SortModale::Session`)
+        assert_eq!(sort_en_modale(crate::session_windows::WM_WTSSESSION_CHANGE), SortModale::Session);
+        // Le message de reprise est dans la plage privée : retenu comme les autres, rejoué à la fin de la modale
+        assert_eq!(sort_en_modale(crate::session_windows::WM_SESSION_CHANGEE), SortModale::Retenir);
         // Perdre WM_MOUSELEAVE laisserait le survol collé
         assert_eq!(sort_en_modale(0x02A3), SortModale::Retenir);
+    }
+
+    /// S2-09 : un changement d'affichage pendant une modale attend la fin de celle-ci (il relit l'état de la fenêtre)
+    #[test]
+    fn le_changement_d_affichage_est_retenu_en_modale() {
+        assert_eq!(sort_en_modale(WM_DISPLAYCHANGE), SortModale::Retenir);
     }
 
     #[test]
@@ -293,7 +375,7 @@ mod tests_modale {
         assert_eq!(sort_en_glisse(WM_PAINT), SortModale::Passer);
         assert_eq!(sort_en_glisse(WM_TIMER), SortModale::Passer);
         // Le reste suit la table ordinaire
-        for m in [WM_PROGRES, WM_CLOSE, WM_SIZE, WM_DPICHANGED, WM_KEYDOWN, WM_NCHITTEST, WM_SETTINGCHANGE] {
+        for m in [WM_PROGRES, WM_CLOSE, WM_SIZE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_NCHITTEST, WM_SETTINGCHANGE] {
             assert_eq!(sort_en_glisse(m), sort_en_modale(m), "message {m:#x}");
         }
     }
@@ -371,6 +453,10 @@ pub(crate) struct Fenetre {
     pub(crate) apercu_demande: Option<String>,
     pub(crate) apercu_numero: u64,
     pub(crate) apercu_attente: Option<(String, Option<Entree>)>,
+    /// Instant où la lecture d'aperçu en cours est partie (vidé à l'arrivée de l'aperçu) : sert au message « APERCU INDISPONIBLE »
+    pub(crate) apercu_demande_le: Option<std::time::Instant>,
+    /// N20 : journal suivi dans le volet ; le lâcher arrête son fil
+    pub(crate) suivi: Option<crate::suivi::Suivi>,
     /// Panneau terminal intégré (bouton `>_` du chemin ou Ctrl+Alt+T) : un panneau par onglet (T4a), chacun avec son shell ;
     /// vide = panneau fermé. Fermer un onglet détruit son panneau (et tue sa session), aucun shell ne tourne tant que le
     /// panneau est fermé
@@ -391,8 +477,19 @@ pub(crate) struct Fenetre {
     /// `%APPDATA%\SpaceFiles\historique-terminal.txt` à la première frappe, pas au démarrage (`historique_terminal_charge`)
     pub(crate) historique_terminal: crate::terminal::historique::Historique,
     pub(crate) historique_terminal_charge: bool,
+    /// T18 : la session sauvée (dossiers des onglets) a déjà été proposée depuis le lancement : seule la première ouverture du
+    /// panneau la rouvre, les suivantes ouvrent un onglet neuf comme avant
+    pub(crate) terminal_session_proposee: bool,
+    /// Onglets réseau de la session sauvée non rouverts (sans réponse dans le budget de sondes) : tant que > 0, la session
+    /// écrite n'est pas réécrite (voir `sauver_session_terminal`)
+    pub(crate) terminal_ecartes: usize,
     /// Le clavier va au shell (clic dans la grille) plutôt qu'à l'explorateur
     pub(crate) terminal_focus: bool,
+    /// T11 : le passage en Simple a été demandé une fois alors qu'un programme tourne dans le terminal ; la seconde demande ferme
+    pub(crate) simple_attend: bool,
+    /// T14 : (modèle épinglé, ligne posée après substitution) : sert à reconnaître la ligne posée par Ctrl+Maj+B pour continuer
+    /// le cycle des épingles et pour épingler le modèle (avec ses marques) plutôt que les chemins d'une sélection passée
+    pub(crate) epingle_posee: Option<(String, String)>,
     /// Un glissement de la souris sélectionne du texte dans la grille du terminal (la souris est capturée)
     pub(crate) terminal_glisse: bool,
     /// T3 : le bouton gauche est tenu dans la grille et c'est le programme du terminal (vim, htop…) qui reçoit le
@@ -415,6 +512,9 @@ pub(crate) struct Fenetre {
     pub(crate) win_e: bool,
     /// Double panneau (F6) : l'autre panneau ; `app` est toujours celui qui a le focus
     pub(crate) second: Option<App>,
+    /// Second panneau qu'on vient de fermer (F6) et heure de la fermeture : il reste dessiné le temps de sa sortie
+    /// (`SECOND_PANNEAU_SORTIE_MS`) avec son dernier contenu, puis est lâché au dessin suivant
+    pub(crate) second_sortant: Option<(App, u64)>,
     /// Le panneau qui a le focus est celui de droite
     pub(crate) focus_droite: bool,
     /// Une touche a été utilisée depuis le dernier clic : le focus clavier se voit (anneau de 2 px).
@@ -425,6 +525,10 @@ pub(crate) struct Fenetre {
     /// Défilement du tiroir (DIP depuis le haut de la liste) ; borné au dessin
     pub(crate) historique_defilement: f32,
     pub(crate) lot: Option<Lot>,
+    /// Carte de « CONVERTIR EN … » ouverte : modale, comme le renommage par lot
+    pub(crate) carte_conv: Option<crate::carte_conversion::Carte>,
+    /// Visite guidée (F2), modale tant qu'elle est là
+    pub(crate) visite: Option<crate::visite::Visite>,
     pub(crate) galerie: Option<Galerie>,
     pub(crate) galerie_numero: u64,
     /// Coup d'œil : dernier point (DIP) du glissement qui déplace l'image zoomée ; `None` hors glissement
@@ -456,6 +560,8 @@ pub(crate) struct Fenetre {
     pub(crate) reduite: bool,
     /// Minuterie de clignement (9 s) armée ; elle lance un clignement de 630 ms (`Yeux::cligner`)
     pub(crate) clignement_arme: bool,
+    /// Minuterie de 1 s de la page VUE D'ENSEMBLE armée (armée seulement page affichée, voir `minuteries::regler_sante`)
+    pub(crate) sante_armee: bool,
     /// Regard voulu des yeux de Pixel (DIP, quantifié), calculé depuis `pointeur` : un écart avec la valeur précédente est la seule
     /// raison de repeindre la bande sur un `WM_MOUSEMOVE`
     pub(crate) regard_voulu: (f32, f32),
@@ -616,7 +722,7 @@ impl Fenetre {
         }
         if let Some(d) = du_shell {
             let deja = self.app.dossier().is_some_and(|c| crate::terminal::panneau::meme_dossier(c, &d));
-            if self.terminal_affiche() && !deja && std::path::Path::new(&d).is_dir() {
+            if self.terminal_affiche() && !deja && crate::operations::est_dossier(&d) {
                 self.terminal_dossier_liste = Some(d.clone());
                 self.app.naviguer(hwnd, crate::dossier::Emplacement::Dossier(d));
             }
@@ -642,7 +748,48 @@ impl Fenetre {
         self.terminal_journal = false;
         self.terminal_focus = true;
         self.terminal_molette_reste = 0.0;
+        self.sauver_session_terminal();
         true
+    }
+
+    /// T18 : écrit les dossiers des onglets et le rang affiché (`terminal::restauration`). Sans onglet, n'écrit rien : la
+    /// dernière session connue reste.
+    ///
+    /// Tant que des onglets réseau ont été écartés à la restauration (partage mort ou budget de sondes épuisé), la session déjà
+    /// écrite est gardée telle quelle : la réécrire sans eux les perdrait pour de bon alors que le partage reviendra peut-être.
+    pub(crate) fn sauver_session_terminal(&self) {
+        if self.terminal_ecartes > 0 {
+            return;
+        }
+        let Some(chemin) = chemin_session_terminal() else { return };
+        let s = crate::terminal::restauration::SessionSauvee {
+            dossiers: self.terminaux.iter().map(|p| p.terminal().dossier().unwrap_or(p.dossier()).to_string()).collect(),
+            actif: self.terminal_actif,
+        };
+        crate::terminal::restauration::sauver(&chemin, &s);
+    }
+
+    /// T18 : la session à rouvrir, une seule fois par lancement : les onglets sauvés dont le dossier existe encore. Vide si rien
+    /// n'est sauvé, si tout a disparu, ou si elle a déjà été proposée.
+    pub(crate) fn session_terminal_a_rouvrir(&mut self) -> crate::terminal::restauration::SessionSauvee {
+        if std::mem::replace(&mut self.terminal_session_proposee, true) {
+            return Default::default();
+        }
+        let Some(chemin) = chemin_session_terminal() else { return Default::default() };
+        // S1-08 : un partage réseau mort fait attendre 2 s par sonde sur le fil d'interface ; avec plusieurs onglets dessus, la
+        // restauration gèlerait la fenêtre N × 2 s. Le temps total des sondes est donc borné (le reste est tenu pour absent)
+        let limite = std::time::Instant::now() + std::time::Duration::from_millis(crate::operations::BUDGET_SONDES_RESEAU_MS);
+        let ecartes = std::cell::Cell::new(0usize);
+        let session = crate::terminal::restauration::charger(&chemin).restaurable(|d| {
+            let present = crate::operations::est_dossier_avant(d, limite);
+            // Un chemin local absent est vraiment parti ; un chemin réseau sans réponse peut revenir : il compte comme écarté
+            if !present && crate::operations::sur_le_reseau(d) {
+                ecartes.set(ecartes.get() + 1);
+            }
+            present
+        });
+        self.terminal_ecartes = ecartes.get();
+        session
     }
 
     /// Un glissement commencé dans l'onglet affiché (sélection de texte ou souris transmise au programme) ne peut pas
@@ -737,7 +884,7 @@ impl Fenetre {
             return;
         }
         if self.terminaux.len() == 1 {
-            self.fermer_terminal();
+            self.fermer_terminal_pour_de_bon();
             return;
         }
         let etait_actif = i == self.terminal_actif;
@@ -747,6 +894,7 @@ impl Fenetre {
         }
         self.terminaux.remove(i);
         self.terminal_actif = crate::terminal::onglets::apres_fermeture(self.terminal_actif, i, self.terminaux.len());
+        self.sauver_session_terminal();
         if etait_actif {
             self.terminal_molette_reste = 0.0;
             if let Some(p) = self.terminal_mut() {
@@ -757,6 +905,24 @@ impl Fenetre {
 
     /// Ferme le panneau terminal entier : toutes les sessions (et leurs descendants) sont tuées par le `Drop` des panneaux
     pub(crate) fn fermer_terminal(&mut self) {
+        // T18 : les dossiers du moment sont gardés avant de tout fermer (fermer le programme passe aussi par ici)
+        self.sauver_session_terminal();
+        self.vider_terminal();
+    }
+
+    /// Fermeture voulue par l'utilisateur (bouton, Échap, dernier onglet, bascule du panneau) : la session sauvée est effacée.
+    /// Sans cela `sauver` (qui ignore une session vide) laissait l'ancienne session et le prochain lancement ressuscitait des
+    /// onglets que l'utilisateur venait de fermer (S1-09). Fermer la fenêtre, elle, passe par `fermer_terminal` et garde la session.
+    pub(crate) fn fermer_terminal_pour_de_bon(&mut self) {
+        if let Some(chemin) = chemin_session_terminal() {
+            crate::terminal::restauration::effacer(&chemin);
+        }
+        // Session effacée : plus rien à protéger, les prochaines sauvegardes sont de nouveau permises
+        self.terminal_ecartes = 0;
+        self.vider_terminal();
+    }
+
+    fn vider_terminal(&mut self) {
         self.terminaux.clear();
         self.terminal_actif = 0;
         self.terminal_journal = false;
@@ -779,6 +945,7 @@ impl Fenetre {
     pub(crate) fn mouvement_hors_yeux(&self, maintenant: u64) -> bool {
         self.ouverture_attend
             || self.fermeture.is_some()
+            || self.second_sortant.as_ref().is_some_and(|(_, d)| mouvement::sortie_second_en_cours(*d, maintenant))
             || self.ouverture.is_some_and(|d| maintenant < d + mouvement::OUVERTURE_MS.max(mouvement::CASCADE_TOTAL_MS))
             || self.rendu.mouvements.borrow().en_cours_hors_yeux(maintenant)
     }
@@ -828,7 +995,8 @@ impl Fenetre {
             let onglet = if plusieurs { format!(" · ONGLET {}", k + 1) } else { String::new() };
             if let Some(op) = &a.operation {
                 let phase = a.phase_operation().and_then(|p| p.libelle()).map(|m| format!("{m} · ")).unwrap_or_default();
-                let detail = format!("{phase}{} %{onglet}", (op.avancement * 100.0).round() as i32);
+                let restant = a.temps_restant().map(|t| format!(" · {t}")).unwrap_or_default();
+                let detail = format!("{phase}{} %{restant}{onglet}", (op.avancement * 100.0).round() as i32);
                 v.push(LigneOp { genre: GenreLigneOp::EnCours(k), titre: op.nom_court.clone(), detail });
             }
             for (rang, nom) in a.noms_en_file().into_iter().enumerate() {
@@ -849,7 +1017,7 @@ impl Fenetre {
 
     /// Une fenêtre modale cache les pastilles : palette, renommage par lot, coup d'œil, menu, carte des conflits
     pub(crate) fn modale(&self) -> bool {
-        self.palette.is_some() || self.lot.is_some() || self.galerie.is_some() || self.menu.is_some() || self.apps().any(|a| a.conflits.is_some())
+        self.palette.is_some() || self.lot.is_some() || self.carte_conv.is_some() || self.visite.is_some() || self.galerie.is_some() || self.menu.is_some() || self.apps().any(|a| a.conflits.is_some())
     }
 
     /// Une pastille de fin, d'erreur ou d'annulation attend d'être effacée (tous les onglets, pas seulement l'affiché)
@@ -1130,7 +1298,7 @@ impl Fenetre {
     pub(crate) unsafe fn geo_accessible(&self, hwnd: HWND) -> Option<accessibilite::Geo> {
         let (w, _) = taille_client(hwnd);
         let lt = w as f32 * 96.0 / self.dpi;
-        let double = self.second.is_some();
+        let double = self.double_panneau_affiche();
         let largeur = theme::largeur_panneau(theme::largeur_liste(lt, self.apercu_visible), double);
         let decalage = if double && self.focus_droite { largeur - theme::largeur_volet() } else { 0.0 };
         Some(accessibilite::Geo { dpi: self.dpi, largeur, decalage })
@@ -1146,6 +1314,197 @@ impl Fenetre {
         let pos = page::positions(&lignes, self.page.categorie);
         let places = page::plage(&lignes, self.page.categorie).map(|k| (page::PAGE_Y + pos[k].0 - self.page.defilement, pos[k].1, lignes[k].compacte())).collect();
         Some(accessibilite::PageLue { places, categorie: page::CATEGORIES[self.page.categorie].to_string(), cartes, focus })
+    }
+
+    /// Couches interactives (onglets, barre de chemin, palette, menus) telles que les lit un lecteur d'écran
+    pub(crate) fn arbre_uia(&self) -> crate::arbre_uia::Arbre {
+        let chemin = self.app.emplacement.segments().into_iter().map(|s| s.0).collect::<Vec<_>>().join(" › ");
+        let palette = self.palette.as_ref().map(crate::arbre_uia::palette_lue);
+        let menu = self.menu.as_ref().map(crate::arbre_uia::menu_lu);
+        let mut arbre = crate::arbre_uia::Arbre::construire(palette.as_ref(), menu.as_deref(), &self.titres(), self.rang, &chemin);
+        if let Some(m) = &self.menu {
+            let fichier = match m.cible {
+                Some((Cible::Ligne(i), ..)) => self.app.entrees.get(i).map_or("", |e| e.nom.as_str()),
+                _ => "",
+            };
+            arbre.cible_menu(&format!("{chemin}|{:?}|{:?}|{fichier}", m.outil, m.cible.map(|c| c.0)));
+        }
+        if let Some(c) = &self.carte_conv {
+            arbre.carte(c);
+        }
+        if let Some(v) = &self.visite {
+            arbre.visite(v);
+        }
+        // Lot puis coup d'œil : même priorité qu'au clavier, et seulement si rien n'est posé par-dessus
+        if arbre.modale.is_none() {
+            if let Some(l) = &self.lot {
+                arbre.lot(l);
+            } else if let Some(g) = &self.galerie {
+                arbre.galerie(g, self.app.selection.unwrap_or(0), self.app.entrees.len());
+            }
+        }
+        if !self.modale() {
+            self.volet_et_terminal_lus(&mut arbre);
+        }
+        if let Some(o) = self.app.barre_focus.filter(|_| !self.modale()) {
+            let outils: Vec<_> = self.app.zones.barre.iter().map(|p| (p.outil, self.app.outil_possible(p.outil))).collect();
+            arbre.barre(&outils, o);
+        }
+        // La carte des conflits passe devant tout : ajoutée en dernier, elle prend la modale et le focus
+        if let Some(c) = self.apps().find_map(|a| a.conflits.as_ref()) {
+            arbre.conflit(c);
+        }
+        arbre
+    }
+
+    /// Volet d'aperçu et terminal affichés (jamais sur une page), lus comme ils sont dessinés
+    fn volet_et_terminal_lus(&self, arbre: &mut crate::arbre_uia::Arbre) {
+        if self.app.emplacement.est_page() {
+            return;
+        }
+        if self.apercu_visible && self.rendu.apercu_dessine() {
+            let depuis = self.apercu_demande_le.map(|t| t.elapsed());
+            match crate::rendu::apercu_a_montrer(self.apercu.as_ref(), self.apercu_numero, depuis) {
+                Some(a) => arbre.volet(Ok(&crate::arbre_uia::VoletLu { nom: a.nom.clone(), infos: a.infos.clone(), texte: a.texte.clone().unwrap_or_default() })),
+                None => arbre.volet(Err(crate::rendu::message_apercu_absent(depuis))),
+            }
+        }
+        let Some(p) = self.terminaux.get(self.terminal_actif) else { return };
+        let vt = p.terminal();
+        let message = match (p.erreur(), p.fini()) {
+            // Jamais le texte brut du système : en français, avec l'action à faire
+            (Some(_), _) => "LE TERMINAL N'A PAS PU DÉMARRER. VÉRIFIEZ QUE LE SHELL EST INSTALLÉ, PUIS OUVREZ UN NOUVEL ONGLET".to_string(),
+            (None, Some(code)) => format!("SHELL TERMINÉ (CODE {code}), ENTRÉE POUR RELANCER"),
+            (None, None) => String::new(),
+        };
+        let lu = crate::arbre_uia::TerminalLu {
+            onglets: self.terminaux.iter().enumerate().map(|(k, p)| crate::terminal::onglets::libelle(k, p.terminal().dossier().unwrap_or(p.dossier()), 60)).collect(),
+            actif: self.terminal_actif,
+            journal: self.terminal_journal,
+            lignes: (0..vt.lignes()).map(|i| p.ligne_visible(i).map(crate::terminal::vt::texte_de).unwrap_or_default()).collect(),
+            curseur: p.rangee_du_curseur(),
+            // La ligne entière, pas seulement la part qui tient à l'écran
+            saisie: p.texte_ligne(),
+            focus: self.terminal_focus,
+            message,
+            operations: if self.terminal_journal { self.terminal_operations.iter().map(|o| format!("{} {} {}", o.heure(), o.action.to_uppercase(), o.detail)).collect() } else { Vec::new() },
+        };
+        arbre.terminal(&lu);
+    }
+
+    /// Action d'un lecteur d'écran sur une couche : refaite seulement si le nœud est toujours celui que le lecteur a lu. Faux : refusée.
+    ///
+    /// # Safety
+    /// À appeler sur le fil d'interface, avec `hwnd` la fenêtre de `self` (elle reçoit les commandes lancées) et `&mut self` exclusif,
+    /// hors de toute boucle modale (menu du Shell, glisser) : l'action peut lancer une commande ou fermer le menu.
+    pub(crate) unsafe fn action_couche_uia(&mut self, hwnd: HWND, action: crate::arbre_uia::ActionUia, identite: &str) -> bool {
+        use crate::arbre_uia::ActionUia;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_ESCAPE, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT};
+        // Toute action se revalide sur un arbre refait (identité, outil actif, modale au premier plan), puis suit le même chemin que
+        // le clavier
+        if !self.arbre_uia().offre(action, identite) {
+            return false;
+        }
+        match action {
+            ActionUia::ConflitChoisir(_)
+            | ActionUia::ConflitAnnuler
+            | ActionUia::LotRegex
+            | ActionUia::LotValider
+            | ActionUia::LotAnnuler
+            | ActionUia::GalerieElement(_)
+            | ActionUia::GaleriePage(_)
+            | ActionUia::GalerieFermer
+            | ActionUia::TerminalOnglet(_)
+            | ActionUia::TerminalJournal => {
+                match action {
+                    ActionUia::ConflitChoisir(c) => {
+                        if let Some(a) = self.tous().find(|a| a.conflits.is_some()) {
+                            clavier::choisir_conflit(hwnd, a, c, false);
+                        }
+                        synchroniser_palette(self);
+                    }
+                    ActionUia::ConflitAnnuler => {
+                        if let Some(a) = self.tous().find(|a| a.conflits.is_some()) {
+                            a.abandonner_conflits(hwnd);
+                        }
+                        synchroniser_palette(self);
+                    }
+                    ActionUia::LotRegex => clavier::touche_lot(hwnd, self, VIRTUAL_KEY(u16::from(b'R')), true, false),
+                    ActionUia::LotValider => clavier::touche_lot(hwnd, self, VK_RETURN, false, false),
+                    ActionUia::LotAnnuler => clavier::touche_lot(hwnd, self, VK_ESCAPE, false, false),
+                    ActionUia::GalerieElement(pas) => clavier::touche_galerie(hwnd, self, if pas < 0 { VK_LEFT } else { VK_RIGHT }, false),
+                    ActionUia::GaleriePage(pas) => clavier::touche_galerie(hwnd, self, if pas < 0 { VK_PRIOR } else { VK_NEXT }, false),
+                    ActionUia::GalerieFermer => clavier::touche_galerie(hwnd, self, VK_ESCAPE, false),
+                    ActionUia::TerminalOnglet(k) => {
+                        self.choisir_onglet_terminal(k);
+                        self.terminal_focus = true;
+                    }
+                    _ => self.basculer_journal_terminal(),
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+                true
+            }
+            ActionUia::PaletteChoisir(k) | ActionUia::PaletteLancer(k) => {
+                let Some(p) = self.palette.as_mut().filter(|p| !p.lance) else { return false };
+                p.choix = k;
+                if matches!(action, ActionUia::PaletteLancer(_)) {
+                    clavier::lancer_palette(hwnd, self, false);
+                }
+                true
+            }
+            ActionUia::MenuActiver(i, k) => {
+                let Some(m) = self.menu.as_mut() else { return false };
+                let a = m.activer(i, k);
+                crate::agir_menu(hwnd, self, a);
+                true
+            }
+            ActionUia::CarteActiver(e) => {
+                let Some(c) = self.carte_conv.as_mut() else { return false };
+                let effet = c.activer(e);
+                clavier::agir_carte(hwnd, self, effet);
+                true
+            }
+            ActionUia::VisiteActiver(passer) => {
+                let Some(v) = self.visite.as_mut() else { return false };
+                if v.activer(passer) {
+                    self.visite = None;
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+                true
+            }
+            ActionUia::OutilActiver(o) => {
+                // `modale()` couvre aussi ce que l'arbre ne montre pas
+                if self.modale() {
+                    return false;
+                }
+                self.app.barre_focus = None;
+                crate::commandes::clic_outil(hwnd, self, o);
+                true
+            }
+            ActionUia::OngletAller(k) => {
+                if self.modale() {
+                    return false;
+                }
+                self.aller_onglet(k);
+                true
+            }
+        }
+    }
+
+    /// Ligne lue de la tuile choisie (Vue d'ensemble) ou de la règle choisie (Automatique) ; None ailleurs
+    pub(crate) fn lecture_vue(&self) -> Option<String> {
+        if self.app.emplacement != Emplacement::Espace {
+            return None;
+        }
+        let e = &self.espace;
+        // AUTOMATIQUE : la ligne de la règle (ou de l'élément) choisie passe par la même zone de statut
+        if e.page == espace::PAGE_AUTOMATIQUE {
+            return Some(e.auto.lecture());
+        }
+        if e.page != espace::PAGE_VUE {
+            return None;
+        }
+        e.ensemble.lecture.get(e.ensemble.tuile).cloned()
     }
 
     /// Lignes de la page des réglages
@@ -1177,7 +1536,8 @@ impl Fenetre {
     /// Lot 14b : mesure l'état des lignes CLOUD et SERVEURS dans un fil (jamais au dessin). Fenêtre cachée ou réduite : rien.
     /// Une mesure à la fois, au plus toutes les 30 s, sauf s'il y a un lieu jamais mesuré.
     pub(crate) unsafe fn mesurer_etats(&mut self, hwnd: HWND) {
-        if self.etats_en_cours || self.reduite || !IsWindowVisible(hwnd).as_bool() {
+        // Session verrouillée ou déconnectée : pas de sondage de partage ni de client cloud ; la reprise remet `etats_mesure` à zéro
+        if self.etats_en_cours || self.reduite || !IsWindowVisible(hwnd).as_bool() || crate::session_windows::suspendue() {
             return;
         }
         let d = etats::demandes(&self.app.nuages, &self.app.serveurs);
@@ -1212,15 +1572,37 @@ impl Fenetre {
         }
     }
 
+    /// Le double panneau est-il à l'écran ? Vrai aussi pendant la sortie du second panneau (240 ms) : le dessin, les clics, les
+    /// survols et la géométrie de UI Automation partent de ce seul critère, sans quoi un clic visait un seul panneau sous deux.
+    pub(crate) fn double_panneau_affiche(&self) -> bool {
+        self.second.is_some() || self.second_sortant.is_some()
+    }
+
+    /// Lâche le panneau sortant (sortie finie, fenêtre réduite, mouvement réduit) : libère l'`App` et sa surveillance, et remet le
+    /// focus à gauche, côté du panneau unique.
+    pub(crate) fn lacher_second_sortant(&mut self) {
+        if self.second_sortant.take().is_some() && self.second.is_none() {
+            self.focus_droite = false;
+        }
+    }
+
     /// F6 : ouvre ou ferme le double panneau
     pub(crate) unsafe fn double_panneau(&mut self, hwnd: HWND) {
-        if self.second.take().is_some() {
-            self.focus_droite = false;
+        if let Some(o) = self.second.take() {
             self.app.annoncer("PANNEAU UNIQUE", false);
+            // Sortie en glissant : le panneau garde sa place à l'écran 240 ms. Mouvement réduit ou fenêtre réduite : fermeture immédiate.
+            if mouvement::sortie_second_voulue(reglages::animations_actives() && !self.reduite) {
+                // `focus_droite` reste tel quel jusqu'au lâcher du sortant : le survivant garde son côté et le sortant le sien
+                // (remis à gauche par `lacher_second_sortant`), sans quoi les deux panneaux changeaient de côté pendant 240 ms
+                self.second_sortant = Some((o, mouvement::maintenant_ms()));
+                minuteries::animer(hwnd, self);
+            } else {
+                self.focus_droite = false;
+            }
             return;
         }
         self.double_panneau_sur(hwnd, self.app.emplacement.clone());
-        self.app.annoncer("DOUBLE PANNEAU · TAB : CHANGER DE PANNEAU · F5 / MAJ+F6 : COPIER / DEPLACER EN FACE", false);
+        self.app.annoncer("DOUBLE PANNEAU · TAB : CHANGER DE PANNEAU · F5 / MAJ+F6 : COPIER / DÉPLACER EN FACE", false);
     }
 
     /// Ouvre le second panneau sur cet emplacement (F6 : le même que le premier ; une session : celui qu'elle a gardé)
@@ -1232,6 +1614,7 @@ impl Fenetre {
         o.etats = self.etats.clone();
         o.epingles = self.app.epingles.clone();
         o.charger(hwnd);
+        self.second_sortant = None;
         self.second = Some(o);
         self.focus_droite = false;
     }
@@ -1243,10 +1626,13 @@ impl Fenetre {
             return;
         };
         let chemins = self.app.chemins_choisis();
-        if chemins.is_empty() || self.app.sans_fichiers() {
+        // Un refus se dit (QUI4-b / QFN5-h) : le même geste muet laissait croire que la touche n'avait rien fait
+        if let Some(refus) = refus_vers_autre(self.app.sans_fichiers(), chemins.is_empty()) {
+            self.app.annoncer(refus, true);
             return;
         }
-        // L'autre panneau resélectionne ce qui arrive
+        // `deposer` ne resélectionne les noms que dans le panneau actif, et seulement si son dossier est aussi la destination (deux panneaux
+        // sur le même dossier) : l'autre panneau ne reçoit aucune sélection.
         self.app.deposer(hwnd, chemins, dest, deplacer);
     }
 
@@ -1257,24 +1643,28 @@ impl Fenetre {
             Emplacement::Globale { motif } => Some(format!("?{motif}")),
             _ => self.app.dossier().map(str::to_string),
         }) else {
-            self.app.annoncer("SEUL UN DOSSIER OU UNE RECHERCHE PEUT ETRE EPINGLE", true);
+            self.app.annoncer("SEUL UN DOSSIER OU UNE RECHERCHE PEUT ÊTRE ÉPINGLÉ", true);
             return;
         };
-        let deja = reglages::actuels().epingles.iter().any(|e| e.eq_ignore_ascii_case(&d));
+        let cle = reglages::cle_epingle(&d);
+        let deja = reglages::actuels().epingles.iter().any(|e| reglages::cle_epingle(e) == cle);
         reglages::modifier(|r| {
             if deja {
-                r.epingles.retain(|e| !e.eq_ignore_ascii_case(&d));
+                r.epingles.retain(|e| reglages::cle_epingle(e) != cle);
             } else {
                 r.epingles.push(d.clone());
             }
         });
         self.rafraichir_lieux();
-        self.app.annoncer(if deja { "RETIRE DES EPINGLES" } else if d.starts_with('?') { "RECHERCHE ENREGISTREE DANS LE VOLET" } else { "EPINGLE DANS LE VOLET" }, false);
+        self.app.annoncer(if deja { "RETIRÉ DES ÉPINGLES" } else if d.starts_with('?') { "RECHERCHE ENREGISTRÉE DANS LE VOLET" } else { "ÉPINGLÉ DANS LE VOLET" }, false);
         sons::jouer(sons::Son::Tic);
     }
 
     /// Recalcule les propositions de la palette
     pub(crate) fn remplir_palette(&mut self) {
+        if let Some(p) = &mut self.palette {
+            p.rafraichir_motif(self.app.entrees.iter().map(|e| e.nom.to_string()));
+        }
         let r = reglages::actuels();
         let dossier_ouvert = self.app.dossier().map(str::to_string);
         // Les éléments du dossier ouvert : le chemin se compose sans rien lire (jamais `chemin_de`, qui touche la corbeille ou le disque)
@@ -1289,11 +1679,20 @@ impl Fenetre {
         } else {
             self.app.choisis().into_iter().filter_map(|i| self.app.entrees.get(i)).filter_map(|e| Some((self.app.chemin_de(e)?, e.est_conteneur(), icones::pour(e)))).collect()
         };
+        let documents = !matches!(self.app.emplacement, Emplacement::Archive { .. } | Emplacement::Sftp { .. }) && !self.app.choisis().into_iter().filter_map(|i| self.app.entrees.get(i)).any(|e| matches!(e.genre, dossier::Genre::Disque { .. }));
         let volet = self.app.favoris.iter().chain(self.app.epingles.iter()).filter_map(|v| if let Emplacement::Dossier(c) = &v.emplacement { Some((v.nom.clone(), c.clone())) } else { None }).collect();
         let autre_panneau = self.second.as_ref().and_then(|o| o.dossier().map(str::to_string));
         let recents_elements = assistant::elements_recents(&r.reprises, &r.recents);
+        // Onglets de la barre : le dossier de chacun (vide pour Ce PC, les réglages, une recherche…)
+        let onglets: Vec<(usize, String, String)> = self.emplacements().iter().enumerate().map(|(k, e)| (k, e.titre(), if let Emplacement::Dossier(c) = e { c.clone() } else { String::new() })).collect();
+        // Fréquents : le test d'existence ne sert qu'aux dossiers locaux (un serveur lent ne doit pas figer la palette)
+        let frequents = reglages::frequents_visibles(&r.frequents, |d| d.starts_with("\\\\") || d.starts_with("sftp://") || crate::operations::est_dossier(d), palette::FREQUENTS_AFFICHES);
+        let programmes = crate::idees::programmes_presents();
+        let unc = self.app.a_un_chemin_unc();
         if let Some(p) = &mut self.palette {
             p.remplir(&palette::Sources {
+                programmes,
+                unc,
                 epingles: &r.epingles,
                 recents: &r.recents,
                 recents_elements,
@@ -1301,9 +1700,13 @@ impl Fenetre {
                 groupes: &self.app.groupes,
                 sessions: &r.sessions,
                 selection,
+                documents,
                 dossier_ouvert,
                 volet,
                 autre_panneau,
+                onglets,
+                onglet_actif: self.rang,
+                frequents,
             });
         }
     }
@@ -1317,9 +1720,23 @@ impl Fenetre {
 
     /// Rouvre le dernier onglet fermé, à l'emplacement où il était
     pub(crate) unsafe fn rouvrir_onglet(&mut self, hwnd: HWND) {
-        match self.fermes.pop() {
-            Some(emp) => self.nouvel_onglet(hwnd, emp),
-            None => self.app.annoncer("AUCUN ONGLET FERME A ROUVRIR", false),
+        // Un onglet dont le dossier a disparu (clé USB retirée, dossier supprimé) est écarté sans ouvrir d'onglet d'erreur : on
+        // dépile jusqu'au premier qui existe encore (QFN4-a). Les serveurs ne sont pas testés (lents à répondre).
+        let mut ecartes = 0;
+        while let Some(emp) = self.fermes.pop() {
+            if let Emplacement::Dossier(c) = &emp {
+                if !c.starts_with("\\\\") && !c.starts_with("sftp://") && !crate::operations::est_dossier(c) {
+                    ecartes += 1;
+                    continue;
+                }
+            }
+            self.nouvel_onglet(hwnd, emp);
+            return;
+        }
+        if ecartes > 0 {
+            self.app.annoncer("LE DOSSIER DE L'ONGLET FERMÉ N'EXISTE PLUS", true);
+        } else {
+            self.app.annoncer("AUCUN ONGLET FERMÉ À ROUVRIR · FERMEZ-EN UN AVEC CTRL+W", false);
         }
     }
 
@@ -1384,7 +1801,7 @@ pub(crate) fn combinaison(vk: VIRTUAL_KEY, ctrl: bool, alt: bool, maj: bool) -> 
     let nom = match vk.0 {
         0x41..=0x5A | 0x30..=0x39 => (vk.0 as u8 as char).to_string(),
         0x70..=0x7B => format!("F{}", vk.0 - 0x6F),
-        0x0D => "ENTREE".into(),
+        0x0D => "ENTRÉE".into(),
         0x2E => "SUPPR".into(),
         0x20 => "ESPACE".into(),
         0x09 => "TAB".into(),
@@ -1412,6 +1829,17 @@ pub(crate) enum ActionF5 {
     Actualiser,
 }
 
+/// Pourquoi F5 / Maj+F6 ne part pas (QUI4-b / QFN5-h) : le message à annoncer, ou `None` si la copie peut partir
+pub(crate) fn refus_vers_autre(sans_fichiers: bool, selection_vide: bool) -> Option<&'static str> {
+    if sans_fichiers {
+        Some("RIEN À COPIER OU DÉPLACER ICI")
+    } else if selection_vide {
+        Some("CHOISISSEZ DES ÉLÉMENTS")
+    } else {
+        None
+    }
+}
+
 /// F5 copie vers l'autre panneau en double panneau (Maj+F5 le fait toujours, et dit d'ouvrir le double panneau s'il manque) ;
 /// avec Ctrl ou Alt, ou en simple panneau, il actualise comme avant.
 pub(crate) fn action_f5(double: bool, maj: bool, ctrl: bool, alt: bool) -> ActionF5 {
@@ -1424,6 +1852,29 @@ pub(crate) fn action_f5(double: bool, maj: bool, ctrl: bool, alt: bool) -> Actio
 
 pub(crate) fn touche(vk: VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(vk.0 as i32) < 0 }
+}
+
+/// Le bouton gauche est tenu d'après le WPARAM d'un `WM_MOUSEMOVE` (MK_LBUTTON, 0x0001). Un lasso ou un panoramique de galerie
+/// qui reçoit un mouvement sans ce bit a perdu son relâchement (capture retirée, Alt+Tab) : il doit se terminer (QUI8-a). Le
+/// WPARAM est l'état du bouton au moment du message, plus sûr que `GetKeyState` qui lit l'état au moment où on le demande.
+pub(crate) fn bouton_gauche_tenu(wparam: usize) -> bool {
+    wparam & 0x0001 != 0
+}
+
+#[cfg(test)]
+mod tests_glisse {
+    use super::bouton_gauche_tenu;
+
+    #[test]
+    fn bouton_gauche_lu_dans_le_wparam_du_mouvement() {
+        assert!(bouton_gauche_tenu(0x0001));
+        // Gauche avec Ctrl (0x0008) ou avec le bouton droit (0x0002)
+        assert!(bouton_gauche_tenu(0x0001 | 0x0008));
+        assert!(bouton_gauche_tenu(0x0001 | 0x0002));
+        assert!(!bouton_gauche_tenu(0));
+        // Droit, Ctrl ou Maj seuls : le gauche n'est pas tenu
+        assert!(!bouton_gauche_tenu(0x0002 | 0x0008 | 0x0004));
+    }
 }
 
 /// Mode sombre immersif, couleur de la barre et de la bordure selon le thème. La barre DWM est masquée par le client
@@ -1548,6 +1999,13 @@ mod tests {
     }
 
     #[test]
+    fn f5_sans_selection_ou_sans_fichiers_annonce_un_refus() {
+        assert_eq!(refus_vers_autre(false, true), Some("CHOISISSEZ DES ÉLÉMENTS"));
+        assert!(refus_vers_autre(true, false).is_some() && refus_vers_autre(true, true).is_some());
+        assert_eq!(refus_vers_autre(false, false), None);
+    }
+
+    #[test]
     fn f5_est_dans_la_table_des_raccourcis_pour_les_deux_modes() {
         let noms: Vec<&str> = palette::COMMANDES.iter().filter(|c| c.2 == "F5").map(|c| c.1).collect();
         assert!(noms.contains(&"ACTUALISER"), "{noms:?}");
@@ -1569,7 +2027,7 @@ mod tests {
         assert_eq!(combinaison(VK_D, true, true, true).as_deref(), Some("CTRL+ALT+MAJ+D"));
         assert_eq!(combinaison(VK_F2, false, false, false).as_deref(), Some("F2"));
         assert_eq!(combinaison(VK_F5, false, false, true).as_deref(), Some("MAJ+F5"));
-        assert_eq!(combinaison(VK_RETURN, true, false, false).as_deref(), Some("CTRL+ENTREE"));
+        assert_eq!(combinaison(VK_RETURN, true, false, false).as_deref(), Some("CTRL+ENTRÉE"));
         assert_eq!(combinaison(VK_DELETE, false, true, true).as_deref(), Some("ALT+MAJ+SUPPR"));
         // Sans Ctrl ni Alt, seules les touches F ont un nom : Entrée, Suppr ou Maj+Suppr seuls restent aux gestes de la liste
         assert_eq!(combinaison(VK_RETURN, false, false, false), None);
@@ -1579,4 +2037,9 @@ mod tests {
         // Une touche absente de la table n'a pas de nom
         assert_eq!(combinaison(VK_LEFT, true, false, false), None);
     }
+}
+
+/// T18 : fichier de la session du terminal (`%APPDATA%\SpaceFiles`, comme le prévoit le plan)
+fn chemin_session_terminal() -> Option<std::path::PathBuf> {
+    crate::reglages::dossier_donnees(false).map(|d| d.join("terminal-session.txt"))
 }

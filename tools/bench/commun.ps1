@@ -83,6 +83,9 @@ function Poser-FauxProfil([string]$Racine) {
     $local = Join-Path $Racine 'Local'; $roaming = Join-Path $Racine 'Roaming'
     New-Item -ItemType Directory -Force (Join-Path $local 'SpaceFiles'), (Join-Path $roaming 'SpaceFiles') | Out-Null
     $env:LOCALAPPDATA = $local; $env:APPDATA = $roaming; $env:SPACEFILES_SANS_REGISTRE = '1'
+    # Un profil vide ouvrirait la visite guidée par-dessus ce qu'on mesure
+    $reglages = Join-Path $roaming 'SpaceFiles\reglages.toml'
+    if (-not (Test-Path -LiteralPath $reglages)) { [IO.File]::WriteAllText($reglages, "visite_vue = true`n") }
     [pscustomobject]@{ Local = $local; Roaming = $roaming; Journal = (Join-Path $local 'SpaceFiles\journal.txt') }
 }
 

@@ -74,7 +74,7 @@ impl Sorte {
             Sorte::Zima => "SERVEUR ZIMAOS",
             Sorte::WebDav => "WEBDAV / NEXTCLOUD",
             Sorte::Dossier => "DOSSIER OU LECTEUR",
-            Sorte::Sftp => "SFTP (CLE SSH)",
+            Sorte::Sftp => "SFTP (CLÉ SSH)",
         }
     }
 
@@ -82,7 +82,7 @@ impl Sorte {
     pub fn exemple(self) -> &'static str {
         match self {
             Sorte::Smb => "\\\\NAS  OU  192.168.0.20",
-            Sorte::Zima => "ZIMAOS  OU  10.240.X.X (ACCES DISTANT)",
+            Sorte::Zima => "ZIMAOS  OU  10.240.X.X (ACCÈS DISTANT)",
             Sorte::WebDav => "HTTPS://CLOUD.EXEMPLE.FR/REMOTE.PHP/DAV",
             Sorte::Dossier => "G:\\MON DRIVE",
             Sorte::Sftp => "SERVEUR  OU  SERVEUR:2222/CHEMIN",
@@ -161,7 +161,7 @@ pub fn adresse_permise_maintenant(adresse: &str) -> bool {
 }
 
 /// Message de la barre d'état quand une fonction gelée est demandée
-pub const MESSAGE_EXPERIMENTAL: &str = "FONCTION EXPERIMENTALE : ACTIVEZ-LA DANS LES REGLAGES";
+pub const MESSAGE_EXPERIMENTAL: &str = "FONCTION EXPÉRIMENTALE : ACTIVEZ-LA DANS LES RÉGLAGES";
 
 /// Réglage `experimental` en vigueur (lu sans verrou ; premier appel : charge les réglages)
 pub fn experimental() -> bool {
@@ -198,6 +198,10 @@ pub struct Reglages {
     pub ressort_ms: u32,
     /// Téléchargements : fichiers arrivés depuis plus de N jours mis à la corbeille (0 = jamais)
     pub nettoyage_jours: u32,
+    /// T19 : une commande du terminal plus longue que ce seuil (secondes) est annoncée à SpaceNotch à sa fin ; 0 = jamais
+    pub terminal_notif_secondes: u32,
+    /// E16 : le lecteur système plus plein que ce pourcentage est annoncé à SpaceNotch après l'analyse automatique ; 0 = jamais
+    pub disque_alerte_pourcent: u32,
     /// Téléchargements : un fichier copié ailleurs sur le PC part à la corbeille
     pub nettoyer_copies: bool,
     /// Volet : section ARBORESCENCE (arbre de dossiers)
@@ -213,6 +217,10 @@ pub struct Reglages {
     pub raccourcis: Vec<String>,
     /// « dossier\tnom » : les 5 derniers dossiers quittés et leur sélection
     pub reprises: Vec<String>,
+    /// Dossiers fréquents : « visites\tdossier » (200 au plus, décroissance au-delà d'un total) ; rien ne quitte le PC
+    pub frequents: Vec<String>,
+    /// Compter les visites de dossier pour la palette (réglage « Mémoriser les dossiers fréquents »)
+    pub memoriser_frequents: bool,
     /// Copie vers un NAS, un partage ou une clé : compare l'empreinte SHA-256 de chaque fichier à son original (V16)
     pub copie_verifiee: bool,
     /// Dossiers non fiables (V11) : pas d'aperçu, de vignettes, de propriétés ni de Git dedans ni dans leurs sous-dossiers
@@ -220,6 +228,30 @@ pub struct Reglages {
     pub ranger_auto: bool,
     /// Téléchargements : détecte ceux du navigateur (fichiers .crdownload / .part) et les montre en pastille ; vrai par défaut
     pub telechargements_navigateur: bool,
+    /// Page AUTOMATIQUE (S3) : règle « Installateurs déjà installés » activée (vrai) et son seuil en jours (14)
+    pub regle_installateurs: bool,
+    pub regle_installateurs_jours: u32,
+    /// Règle « Téléchargements anciens » : désactivée au départ (faux), seuil 60 jours
+    pub regle_anciens: bool,
+    pub regle_anciens_jours: u32,
+    /// Règle « Doublons » : activée (vrai) ; le dossier à analyser est choisi par l'utilisateur (vide = pas encore choisi)
+    pub regle_doublons: bool,
+    pub regle_doublons_dossier: String,
+    /// Règle « Caches sûrs » : activée (vrai)
+    pub regle_caches: bool,
+    /// Déclencheurs (S4), tous désactivés au départ : seuil de remplissage du lecteur système (et son %), planning
+    /// (0 aucun, 1 à l'ouverture de session, 2 chaque semaine, 3 chaque mois), inactivité ; ils ne font que PRÉPARER un aperçu
+    pub declencheur_seuil: bool,
+    pub declencheur_seuil_pct: u32,
+    pub declencheur_planning: u32,
+    /// Date (secondes Unix) du dernier aperçu préparé par le planning : une exécution manquée ne se rattrape qu'une fois
+    pub declencheur_derniere: u64,
+    /// Date (secondes Unix) du dernier départ automatique (seuil, planning, inactivité), tous processus confondus : le délai de
+    /// 6 h entre deux préparations survit à un redémarrage de SpaceFiles
+    pub declencheur_depart: u64,
+    pub declencheur_inactivite: bool,
+    /// Seuls les caches « effacés directement » de la liste blanche partent sans clic ; désactivé au départ
+    pub caches_auto: bool,
     pub etat_cloud: bool,
     /// Densité de la liste : 0 compacte (30 DIP), 1 confort (40 DIP)
     pub taille_lignes: u32,
@@ -257,6 +289,11 @@ pub struct Reglages {
     pub limite_reseau_mo: u32,
     /// Chronologie en points sous la liste (O3)
     pub chronologie: bool,
+    /// Historique de l'espace libre (S2) : le résident relève les disques fixes une fois par heure. Lecture seule, activé par défaut
+    pub historique_espace: bool,
+    /// F2 : la visite guidée du premier lancement a été montrée. Faux seulement pour un profil sans fichier de réglages : `lire`
+    /// le met à vrai pour tout fichier existant qui n'a pas la clé (utilisateur d'avant la visite)
+    pub visite_vue: bool,
     /// Notes de dossier (O8) : « chemin|texte », gardées ici plutôt que dans un fichier caché du dossier
     pub notes: Vec<String>,
     /// Glyphs de dossier (O1) : « NOM|chemin »
@@ -312,6 +349,8 @@ impl Default for Reglages {
             un_clic: false,
             ressort_ms: 700,
             nettoyage_jours: 0,
+            terminal_notif_secondes: 30,
+            disque_alerte_pourcent: 90,
             nettoyer_copies: false,
             arbre: false,
             nettoyer_archives: false,
@@ -320,10 +359,26 @@ impl Default for Reglages {
             sauvegarde: Vec::new(),
             raccourcis: Vec::new(),
             reprises: Vec::new(),
+            frequents: Vec::new(),
+            memoriser_frequents: true,
             copie_verifiee: false,
             non_fiables: Vec::new(),
             ranger_auto: false,
             telechargements_navigateur: true,
+            regle_installateurs: true,
+            regle_installateurs_jours: 14,
+            regle_anciens: false,
+            regle_anciens_jours: 60,
+            regle_doublons: true,
+            regle_doublons_dossier: String::new(),
+            regle_caches: true,
+            declencheur_seuil: false,
+            declencheur_seuil_pct: 90,
+            declencheur_planning: 0,
+            declencheur_derniere: 0,
+            declencheur_depart: 0,
+            declencheur_inactivite: false,
+            caches_auto: false,
             etat_cloud: true,
             taille_lignes: 1,
             extensions: true,
@@ -343,6 +398,8 @@ impl Default for Reglages {
             retenir_recents: true,
             limite_reseau_mo: 0,
             chronologie: false,
+            historique_espace: true,
+            visite_vue: false,
             notes: Vec::new(),
             glyphes: Vec::new(),
             poids_sonore: false,
@@ -424,14 +481,85 @@ pub fn onglets_de_session(ligne: &str) -> Vec<&str> {
     ligne.split('|').skip(1).filter(|x| !x.starts_with('@')).collect()
 }
 
+/// N11 : vue enregistrée pour l'onglet de rang `k` (`@vues=012`)
+pub fn vue_de_session(ligne: &str, k: usize) -> Option<crate::app::Affichage> {
+    use crate::app::Affichage;
+    let c = *champ_de_session(ligne, "vues")?.as_bytes().get(k)?;
+    [Affichage::Liste, Affichage::Grille, Affichage::Colonnes].into_iter().find(|&a| c == b'0' + a as u8)
+}
+
+/// N11 : renomme sans écraser (un nom déjà pris ne change rien)
+pub fn renommer_session(sessions: &mut [String], ancien: &str, nouveau: &str) -> bool {
+    let nom = |x: &str| x.split('|').next().unwrap_or("").to_string();
+    if sessions.iter().any(|x| nom(x) == nouveau) {
+        return false;
+    }
+    let Some(x) = sessions.iter_mut().find(|x| nom(x) == ancien) else { return false };
+    *x = format!("{nouveau}{}", &x[ancien.len()..]);
+    true
+}
+
 /// Valeur d'un champ `@clé=valeur` d'une session
 pub fn champ_de_session<'a>(ligne: &'a str, cle: &str) -> Option<&'a str> {
     ligne.split('|').skip(1).find_map(|x| x.strip_prefix('@')?.strip_prefix(cle)?.strip_prefix('='))
 }
 
+/// Épingles réécrites après un renommage ou un déplacement (`paires` : ancien, nouveau chemin) : le dossier épinglé et ceux
+/// qu'il contient suivent. Casse de Windows ignorée ; les recherches épinglées (`?motif`) ne bougent pas. `None` si rien ne change
+/// (QFN8-b).
+pub fn epingles_suivies(epingles: &[String], paires: &[(String, String)]) -> Option<Vec<String>> {
+    let mut change = false;
+    let v: Vec<String> = epingles
+        .iter()
+        .map(|e| {
+            if e.starts_with('?') {
+                return e.clone();
+            }
+            let bas = e.to_lowercase();
+            for (a, n) in paires {
+                let base = a.trim_end_matches('\\').to_lowercase();
+                if base.is_empty() || (bas.trim_end_matches('\\') != base && !bas.starts_with(&format!("{base}\\"))) {
+                    continue;
+                }
+                // `to_lowercase` peut changer la longueur : on ne coupe l'original que si les longueurs concordent
+                let reste = if e.len() == bas.len() { &e[base.len().min(e.len())..] } else { continue };
+                change = true;
+                return format!("{}{}", n.trim_end_matches('\\'), reste);
+            }
+            e.clone()
+        })
+        .collect();
+    change.then_some(v)
+}
+
+/// Le fichier de réglages existe mais n'a pas pu être lu (voir `LECTURE_ILLISIBLE`)
+pub fn lecture_illisible() -> bool {
+    LECTURE_ILLISIBLE.load(Ordering::Relaxed)
+}
+
 pub fn actuels() -> Reglages {
     let mut g = REGLAGES.lock().unwrap_or_else(|e| e.into_inner());
     g.get_or_insert_with(charger).clone()
+}
+
+/// Clé de comparaison d'une épingle : `/` lu comme `\`, `\` final retiré (sauf racine `C:\`), minuscules Unicode. Sans elle
+/// `C:\D` et `C:\D\` s'épinglaient deux fois (QFN8-o). Une recherche épinglée (`?motif`) ne se normalise pas.
+pub fn cle_epingle(c: &str) -> String {
+    if c.starts_with('?') {
+        return c.to_lowercase();
+    }
+    let mut s: String = c.trim().chars().map(|x| if x == '/' { '\\' } else { x }).collect();
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    s.to_lowercase()
+}
+
+/// Deux chemins désignent-ils le même dossier ? Même comparaison (minuscules Unicode) que celle de `memoriser_tri` et
+/// `memoriser_disposition` pour retirer l'ancienne ligne : avec `eq_ignore_ascii_case` à la lecture, un dossier à accent
+/// (`É` contre `é`) gardait deux entrées, l'une jamais retrouvée (QFN8-l).
+fn meme_chemin(a: &str, b: &str) -> bool {
+    a == b || a.to_lowercase() == b.to_lowercase()
 }
 
 /// Tri d'un dossier : celui choisi la dernière fois, sinon le plus récent d'abord (fichiers et dossiers
@@ -441,7 +569,7 @@ pub fn tri_du_dossier(chemin: &str) -> (Colonne, bool, bool) {
     let memorise = r.tris.iter().find_map(|t| {
         let mut p = t.splitn(4, '|');
         let (col, croissant, melange, c) = (p.next()?, p.next()?, p.next()?, p.next()?);
-        c.eq_ignore_ascii_case(chemin).then(|| {
+        meme_chemin(c, chemin).then(|| {
             let col = match col { "D" => Colonne::Date, "T" => Colonne::Type, "S" => Colonne::Taille, "X" => Colonne::Dimensions, "U" => Colonne::Duree, "A" => Colonne::Auteur, "O" => Colonne::Origine, "G" => Colonne::Signature, _ => Colonne::Nom };
             (col, croissant == "1", melange == "1")
         })
@@ -519,7 +647,7 @@ static LOCAL: std::sync::Mutex<Option<(u32, u32)>> = std::sync::Mutex::new(None)
 fn disposition(ligne: &str, chemin: &str) -> Option<(u32, u32)> {
     let mut p = ligne.splitn(3, '|');
     let (c, l, d) = (p.next()?.parse::<u32>().ok()?, p.next()?.parse::<u32>().ok()?, p.next()?);
-    d.eq_ignore_ascii_case(chemin).then_some((c.min(2047), l.min(1)))
+    meme_chemin(d, chemin).then_some((c.min(2047), l.min(1)))
 }
 
 /// À appeler quand un dossier s'affiche (ou qu'on change d'onglet) : ses colonnes et ses lignes, ou celles par défaut
@@ -565,11 +693,25 @@ pub fn memoriser_tri(chemin: &str, tri: (Colonne, bool, bool)) {
 
 /// Modifie les réglages et les enregistre tout de suite
 pub fn modifier(f: impl FnOnce(&mut Reglages)) {
+    // Enveloppe mince : le corps est dans `modifier_dyn`, instancié une seule fois. Générique, il était copié pour chacun des
+    // ~50 appelants (20 Ko au total sur la carte du lieur de l'étape O4, docs/mesures/o4-2026-12-09.md).
+    let mut f = Some(f);
+    modifier_dyn(&mut |r| {
+        if let Some(f) = f.take() {
+            f(r)
+        }
+    });
+}
+
+fn modifier_dyn(f: &mut dyn FnMut(&mut Reglages)) {
     let copie = {
         let mut g = REGLAGES.lock().unwrap_or_else(|e| e.into_inner());
         // Relire le fichier avant d'appliquer : une autre fenêtre (Win+E en lance une nouvelle) a pu
         // l'écrire depuis notre démarrage, et réécrire notre copie effacerait ses changements.
         // Fichier absent ou illisible : on garde la copie en mémoire.
+        // Limite connue (N7-b, laissée telle quelle) : si le fichier est tenu par un autre processus, `relire` dort jusqu'à
+        // 3 × 50 ms sous ce verrou, sur le fil appelant (souvent celui de l'interface). Raccourcir les essais ferait plus
+        // souvent conclure « illisible » et bloquerait l'enregistrement du réglage : on préfère un à-coup rare à un réglage perdu.
         let r = match relire() {
             Some(neuf) => g.insert(neuf),
             None => g.get_or_insert_with(charger),
@@ -602,7 +744,7 @@ pub fn appliquer(r: &Reglages) {
     TAILLE_LIGNES.store(propre.map_or(r.taille_lignes, |p| p.1), Ordering::Relaxed);
     EXTENSIONS.store(r.extensions, Ordering::Relaxed);
     VOLET_DENSE.store(r.volet_dense, Ordering::Relaxed);
-    *RACCOURCIS.lock().unwrap_or_else(|e| e.into_inner()) = r.raccourcis.iter().filter_map(|x| x.split_once('=')).map(|(t, c)| (t.trim().to_uppercase(), c.trim().to_uppercase())).collect();
+    *RACCOURCIS.lock().unwrap_or_else(|e| e.into_inner()) = r.raccourcis.iter().filter_map(|x| x.split_once('=')).map(|(t, c)| (touche_normalisee(t), c.trim().to_uppercase())).collect();
     relire_echelle_texte();
     let w = contraste_windows();
     CONTRASTE_WINDOWS.store(w, Ordering::Relaxed);
@@ -747,7 +889,13 @@ pub fn rafraichir_mouvement() -> bool {
     unsafe {
         let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut systeme as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
     }
-    MOUVEMENT.fixer(ANIMATIONS.load(Ordering::Relaxed), systeme.as_bool(), crate::eco::partage::mouvement_partage())
+    MOUVEMENT.fixer(ANIMATIONS.load(Ordering::Relaxed), effets_systeme_permis(systeme.as_bool(), crate::session_windows::distante()), crate::eco::partage::mouvement_partage())
+}
+
+/// QC6-03 : en Bureau à distance, Direct2D passe sans accélération matérielle et chaque image coûte de la bande passante : les
+/// animations sont coupées comme si Windows lui-même les avait coupées. Seules elles : le rendu reste le même. Fonction pure (testée).
+pub fn effets_systeme_permis(effets_windows: bool, session_distante: bool) -> bool {
+    effets_windows && !session_distante
 }
 pub static DATES_RELATIVES: AtomicBool = AtomicBool::new(false);
 pub static ETAT_CLOUD: AtomicBool = AtomicBool::new(true);
@@ -756,6 +904,22 @@ pub static TAILLE_LIGNES: std::sync::atomic::AtomicU32 = std::sync::atomic::Atom
 pub static EXTENSIONS: AtomicBool = AtomicBool::new(true);
 /// Contraste renforcé actif : réglage ou thème Contraste élevé de Windows (lu à chaque changement de réglage)
 /// Raccourcis choisis (touche, commande), tout en majuscules : lus à chaque touche, sans recopier les réglages
+/// Touche d'un raccourci écrite en capitales, avec les noms de touches accentués depuis le lot S7 (`combinaison` produit
+/// « ENTRÉE ») : un `reglages.toml` d'avant garde « CTRL+ENTREE » ou « ECHAP », lus comme « CTRL+ENTRÉE » et « ÉCHAP ».
+/// Seule la partie touche change, jamais le nom de la commande
+fn touche_normalisee(t: &str) -> String {
+    t.trim()
+        .to_uppercase()
+        .split('+')
+        .map(|p| match p.trim() {
+            concat!("ENTR", "EE") => "ENTRÉE",
+            concat!("EC", "HAP") => "ÉCHAP",
+            autre => autre,
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
 static RACCOURCIS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
 /// Commande (nom en majuscules) liée à cette combinaison de touches par l'utilisateur
@@ -795,6 +959,17 @@ pub fn echelle_texte() -> f32 {
     TEXTE_POUR_CENT.load(Ordering::Relaxed).clamp(100, TEXTE_MAX) as f32 / 100.0
 }
 
+/// Valeur brute (en centièmes) de l'échelle de texte courante : sert à la rétablir si les formats n'ont pas pu être refaits.
+pub fn echelle_texte_pour_cent() -> u32 {
+    TEXTE_POUR_CENT.load(Ordering::Relaxed)
+}
+
+/// Remet une valeur lue par `echelle_texte_pour_cent` : tant que les formats de texte sont les anciens, l'échelle doit rester
+/// l'ancienne, et la prochaine relecture (nouveau changement de réglage) la verra de nouveau différente et retentera.
+pub fn retablir_echelle_texte(pour_cent: u32) {
+    TEXTE_POUR_CENT.store(pour_cent, Ordering::Relaxed);
+}
+
 /// Relit « Taille du texte » ; vrai si le facteur a changé (les polices sont alors à recréer).
 /// `SPACEFILES_TEXTE_POUR_CENT` (100 à 225) le fixe sans toucher au réglage de Windows : sert aux captures et aux essais.
 pub fn relire_echelle_texte() -> bool {
@@ -824,18 +999,163 @@ pub static POIDS_SONORE: AtomicBool = AtomicBool::new(false);
 pub static VOLET_REPLIE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 pub static VOLET_MASQUE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// Réglages du fichier, tels qu'il est maintenant (None s'il est absent ou illisible)
+/// Le fichier de réglages existe mais n'a pas pu être lu (verrou passager, antivirus, erreur d'E/S) : les réglages en mémoire
+/// ne viennent pas de lui, donc les enregistrer écraserait le vrai fichier par des valeurs par défaut (QRC4/6-a). Revient à
+/// faux dès qu'une lecture réussit, ou que le fichier est absent.
+static LECTURE_ILLISIBLE: AtomicBool = AtomicBool::new(false);
+
+/// Ce que donne la lecture du fichier : absent (les valeurs par défaut sont légitimes) ou illisible (elles ne le sont pas)
+enum Lecture {
+    Absent,
+    Lu(Vec<u8>),
+    Illisible(std::io::Error),
+}
+
+/// Lit `chemin` en réessayant `essais` fois (`pause_ms` entre deux) une erreur autre que « introuvable » : un verrou
+/// passager disparaît en quelques dizaines de millisecondes
+fn lire_octets(chemin: &std::path::Path, essais: u32, pause_ms: u64) -> Lecture {
+    let mut derniere = None;
+    for k in 0..essais.max(1) {
+        match std::fs::read(chemin) {
+            Ok(o) => return Lecture::Lu(o),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Lecture::Absent,
+            Err(e) => {
+                derniere = Some(e);
+                if k + 1 < essais {
+                    std::thread::sleep(std::time::Duration::from_millis(pause_ms));
+                }
+            }
+        }
+    }
+    Lecture::Illisible(derniere.unwrap_or_else(|| std::io::Error::other("lecture impossible")))
+}
+
+/// Le fichier lu ressemble-t-il à des réglages (N7-a) : UTF-8 sans octet nul, et chaque ligne utile est un commentaire,
+/// un `[[stockage]]` ou un `clé = valeur`. Un fichier tronqué ou rempli d'octets étrangers ne devient pas la « dernière copie bonne ».
+fn octets_valides(octets: &[u8]) -> bool {
+    let Ok(texte) = std::str::from_utf8(octets) else { return false };
+    let texte = texte.strip_prefix('\u{FEFF}').unwrap_or(texte);
+    !texte.contains('\0')
+        && texte.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).all(|l| l == "[[stockage]]" || l.contains('='))
+}
+
+/// Signe de dommage réel : un octet nul, ou une ligne utile (ni vide, ni commentaire, ni section) sans `=`. Plus tolérant que
+/// `octets_valides` : un fichier non-UTF-8 aux lignes valides (ANSI du Bloc-notes) n'est pas abîmé, il se lit en lossy ; seul un
+/// vrai dommage déclenche la restauration (sinon on écraserait un fichier retouché à la main).
+fn porte_un_dommage(octets: &[u8]) -> bool {
+    if octets.contains(&0) {
+        return true;
+    }
+    let texte = String::from_utf8_lossy(octets);
+    let texte = texte.strip_prefix('\u{FEFF}').unwrap_or(&texte);
+    texte.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).any(|l| !(l.starts_with('[') || l.contains('=')))
+}
+
+/// Une copie `reglages.dernier-bon.toml` du fichier qu'on vient de lire sans erreur, une fois par lancement : de quoi
+/// revenir en arrière si un enregistrement ou un import le corrompt (QRC4-b). Rend vrai si la copie a été écrite.
+fn garder_dernier_bon(chemin: &std::path::Path, octets: &[u8]) -> bool {
+    if octets.iter().all(u8::is_ascii_whitespace) || !octets_valides(octets) {
+        return false;
+    }
+    let copie = chemin.with_file_name("reglages.dernier-bon.toml");
+    if std::fs::read(&copie).is_ok_and(|c| c == octets) {
+        return false;
+    }
+    crate::atomique::ecrire_journalise(&copie, octets, "reglages");
+    true
+}
+
+/// Fichier lisible mais abîmé (octets étrangers, tronqué) : remet `reglages.dernier-bon.toml` à sa place et rend ses octets
+/// (S3-13). L'original abîmé n'est jamais écrasé : il est d'abord copié à côté sous `reglages.abime[-N].toml` ; si cette copie
+/// échoue, on ne restaure rien. `None` : le fichier n'est pas abîmé, ou aucune copie bonne n'existe, ou la restauration a échoué.
+fn restaurer_dernier_bon(chemin: &std::path::Path, octets: &[u8]) -> Option<Vec<u8>> {
+    if !porte_un_dommage(octets) {
+        return None;
+    }
+    let bon = std::fs::read(chemin.with_file_name("reglages.dernier-bon.toml")).ok()?;
+    if bon.iter().all(u8::is_ascii_whitespace) || !octets_valides(&bon) {
+        return None;
+    }
+    // Premier nom libre : une restauration précédente a pu laisser son propre original abîmé, qu'on ne remplace pas.
+    // Une copie abîmée au même contenu existe déjà (relance après une restauration dont l'écriture finale a échoué) : on la
+    // réutilise au lieu d'empiler des doublons.
+    let mut copie = chemin.with_file_name("reglages.abime.toml");
+    let mut n = 2;
+    let mut deja_copie = false;
+    while copie.exists() {
+        if std::fs::read(&copie).is_ok_and(|c| c == octets) {
+            deja_copie = true;
+            break;
+        }
+        copie = chemin.with_file_name(format!("reglages.abime-{n}.toml"));
+        n += 1;
+    }
+    if !deja_copie {
+        crate::atomique::ecrire(&copie, octets).ok()?;
+    }
+    crate::atomique::ecrire(chemin, &bon).ok()?;
+    Some(bon)
+}
+
+/// Date du dernier départ automatique d'un déclencheur, relue sur le disque (un autre SpaceFiles a pu partir depuis notre
+/// démarrage) ; à défaut, la copie en mémoire
+pub fn declencheur_depart_relu() -> u64 {
+    relire().map_or_else(|| actuels().declencheur_depart, |r| r.declencheur_depart)
+}
+
+/// Relu sur le disque par le résident (une fenêtre a pu changer le réglage depuis son démarrage)
+pub fn historique_espace_relu() -> bool {
+    relire().map_or_else(|| actuels().historique_espace, |r| r.historique_espace)
+}
+
+/// Lit le fichier de réglages : `Some` s'il est lisible. Absent : `None` sans trace ; illisible : `None`, l'écriture est
+/// bloquée (`LECTURE_ILLISIBLE`) et l'erreur journalisée.
 fn relire() -> Option<Reglages> {
-    let octets = std::fs::read(chemin_fichier()?).ok()?;
-    // Lossy : un fichier retouché à la main en ANSI ne doit pas être pris pour un fichier vide,
-    // puis écrasé par les valeurs par défaut au prochain enregistrement
-    Some(lire(&String::from_utf8_lossy(&octets)))
+    // N52 : en secours le fichier n'est pas lu (les valeurs par défaut servent en mémoire)
+    if crate::secours::actif() {
+        return None;
+    }
+    static COPIE_FAITE: AtomicBool = AtomicBool::new(false);
+    let c = chemin_fichier()?;
+    match lire_octets(&c, 4, 50) {
+        Lecture::Lu(mut o) => {
+            LECTURE_ILLISIBLE.store(false, Ordering::Relaxed);
+            if let Some(bon) = restaurer_dernier_bon(&c, &o) {
+                crate::journal::ecrire(crate::journal::Niveau::Avert, "reglages", "fichier de réglages abîmé : dernière copie bonne restaurée, l'original est gardé sous reglages.abime*.toml");
+                o = bon;
+            }
+            if !COPIE_FAITE.swap(true, Ordering::Relaxed) {
+                garder_dernier_bon(&c, &o);
+            }
+            // Lossy : un fichier retouché à la main en ANSI ne doit pas être pris pour un fichier vide,
+            // puis écrasé par les valeurs par défaut au prochain enregistrement
+            Some(lire(&String::from_utf8_lossy(&o)))
+        }
+        Lecture::Absent => {
+            LECTURE_ILLISIBLE.store(false, Ordering::Relaxed);
+            None
+        }
+        Lecture::Illisible(e) => {
+            if !LECTURE_ILLISIBLE.swap(true, Ordering::Relaxed) {
+                crate::journal::ecrire(crate::journal::Niveau::Erreur, "reglages", &format!("fichier de réglages illisible ({e}) : réglages non enregistrés tant qu'il ne se relit pas"));
+            }
+            None
+        }
+    }
 }
 
 fn charger() -> Reglages {
+    // `relire` a fixé `LECTURE_ILLISIBLE` : illisible, les défauts servent en mémoire mais n'écrasent rien
     let r = relire().unwrap_or_default();
     appliquer(&r);
     r
+}
+
+/// Pour le test de `secours` (drapeau levé) : rien n'est relu, rien n'est écrit dans `fichier`
+#[cfg(test)]
+pub(crate) fn verifier_secours(fichier: &std::path::Path) {
+    assert!(relire().is_none());
+    enregistrer_dans(fichier, &Reglages::default(), false);
 }
 
 /// Nom du fichier écrit par l'export
@@ -851,10 +1171,17 @@ pub fn exporter(dossier: &std::path::Path) -> Result<std::path::PathBuf, String>
 
 /// Remplace les réglages par ceux du fichier (écrit par l'export). Un fichier sans aucune ligne `clé = valeur` est refusé.
 pub fn importer(fichier: &std::path::Path) -> Result<(), String> {
+    if crate::secours::actif() {
+        return Err("IMPORT IMPOSSIBLE EN DÉMARRAGE DE SECOURS : FERMEZ PUIS ROUVREZ".into());
+    }
     let octets = std::fs::read(fichier).map_err(|e| format!("LECTURE IMPOSSIBLE : {e}"))?;
     let texte = String::from_utf8_lossy(&octets);
     if !texte.lines().any(|l| l.contains('=') && !l.trim_start().starts_with('#')) {
-        return Err("CE FICHIER N'EST PAS UN FICHIER DE REGLAGES".into());
+        return Err("CE FICHIER N'EST PAS UN FICHIER DE RÉGLAGES".into());
+    }
+    // Les réglages actuels sont mis de côté avant d'être remplacés : l'import se défait (QRC4-b)
+    if let Some(c) = chemin_fichier() {
+        copie_avant_import(&c)?;
     }
     let neuf = lire(&texte);
     *REGLAGES.lock().unwrap_or_else(|e| e.into_inner()) = Some(neuf.clone());
@@ -863,16 +1190,96 @@ pub fn importer(fichier: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Copie le fichier de réglages actuel dans `reglages.avant-import.toml` (écrasée à chaque import). Absent : rien à garder.
+/// Illisible : refus, car l'import l'écraserait sans qu'on ait pu le sauvegarder. Lisible : l'écriture est de nouveau permise.
+fn copie_avant_import(chemin: &std::path::Path) -> Result<(), String> {
+    match lire_octets(chemin, 4, 50) {
+        Lecture::Absent => {
+            LECTURE_ILLISIBLE.store(false, Ordering::Relaxed);
+            Ok(())
+        }
+        Lecture::Lu(o) => {
+            crate::atomique::ecrire(&chemin.with_file_name("reglages.avant-import.toml"), &o).map_err(|e| format!("COPIE DES RÉGLAGES ACTUELS IMPOSSIBLE : {e}"))?;
+            LECTURE_ILLISIBLE.store(false, Ordering::Relaxed);
+            Ok(())
+        }
+        Lecture::Illisible(_) => Err("RÉGLAGES ACTUELS ILLISIBLES POUR L'INSTANT : IMPORT REFUSÉ, RÉESSAYEZ".into()),
+    }
+}
+
+/// Dossiers fréquents : au plus ce nombre d'entrées gardées
+pub const FREQUENTS_MAX: usize = 200;
+/// Total des visites au-delà duquel tous les comptes sont divisés par deux (les vieilles habitudes s'effacent)
+pub const FREQUENTS_TOTAL: u32 = 2000;
+
+fn frequent_lu(x: &str) -> Option<(u32, &str)> {
+    let (n, d) = x.split_once('\t')?;
+    Some((n.parse().ok()?, d)).filter(|(n, d)| *n > 0 && !d.is_empty())
+}
+
+/// Une visite de plus pour ce dossier (navigation réelle). Le dossier visité passe en tête (à compte égal, le plus récent gagne) ;
+/// au-delà de `FREQUENTS_TOTAL` visites tout est divisé par deux (les comptes tombés à zéro disparaissent) ; au-delà de
+/// `FREQUENTS_MAX` entrées, les moins visitées partent.
+pub fn compter_visite(liste: &mut Vec<String>, dossier: &str) {
+    let mut v: Vec<(u32, String)> = liste.iter().filter_map(|x| frequent_lu(x)).map(|(n, d)| (n, d.to_string())).collect();
+    let avant = v.iter().position(|(_, d)| d.eq_ignore_ascii_case(dossier)).map_or(0, |i| v.remove(i).0);
+    v.insert(0, (avant.saturating_add(1), dossier.to_string()));
+    if v.iter().map(|x| x.0).sum::<u32>() > FREQUENTS_TOTAL {
+        v.iter_mut().for_each(|x| x.0 /= 2);
+        // La visite qui vient d'avoir lieu ne s'efface pas elle-même
+        v[0].0 = v[0].0.max(1);
+        v.retain(|x| x.0 > 0);
+    }
+    while v.len() > FREQUENTS_MAX {
+        // Le moins visité, et parmi eux le plus ancien (le plus loin dans la liste)
+        let Some(min) = v.iter().map(|x| x.0).min() else { break };
+        if let Some(i) = v.iter().rposition(|x| x.0 == min) {
+            v.remove(i);
+        }
+    }
+    *liste = v.into_iter().map(|(n, d)| format!("{n}\t{d}")).collect();
+}
+
+/// Compte la visite seulement si « Mémoriser les dossiers fréquents » est activé : coupé, rien n'est enregistré
+pub fn noter_visite(r: &mut Reglages, dossier: &str) {
+    if r.memoriser_frequents {
+        compter_visite(&mut r.frequents, dossier);
+    }
+}
+
+/// Les `n` dossiers les plus visités qui existent encore (`existe` : le test d'existence, appelé de proche en proche seulement
+/// jusqu'à en avoir `n`), du plus visité au moins visité ; à compte égal, le plus récemment visité d'abord.
+pub fn frequents_visibles(liste: &[String], existe: impl Fn(&str) -> bool, n: usize) -> Vec<String> {
+    let mut v: Vec<(u32, &str)> = liste.iter().filter_map(|x| frequent_lu(x)).collect();
+    // Tri stable : l'ordre de la liste (le plus récent d'abord) départage les égalités
+    v.sort_by(|a, b| b.0.cmp(&a.0));
+    v.into_iter().map(|x| x.1).filter(|d| existe(d)).take(n).map(str::to_string).collect()
+}
+
 pub fn reinitialiser() {
     modifier(|r| {
         let ancien = std::mem::take(r);
         // Les stockages, épingles, balises et récents restent : on ne perd pas ses données en remettant l'apparence à zéro
-        *r = Reglages { stockages: ancien.stockages, epingles: ancien.epingles, balises: ancien.balises, recents: ancien.recents, tris: ancien.tris, vues: ancien.vues, dispositions: ancien.dispositions, groupes: ancien.groupes, membres: ancien.membres, regroupements: ancien.regroupements, sessions: ancien.sessions, regles: ancien.regles, sauvegarde_dest: ancien.sauvegarde_dest, sauvegarde: ancien.sauvegarde, reprises: ancien.reprises, non_fiables: ancien.non_fiables, notes: ancien.notes, glyphes: ancien.glyphes, experimental: ancien.experimental, profil: ancien.profil, ..Reglages::default() };
+        *r = Reglages { stockages: ancien.stockages, epingles: ancien.epingles, balises: ancien.balises, recents: ancien.recents, tris: ancien.tris, vues: ancien.vues, dispositions: ancien.dispositions, groupes: ancien.groupes, membres: ancien.membres, regroupements: ancien.regroupements, sessions: ancien.sessions, regles: ancien.regles, sauvegarde_dest: ancien.sauvegarde_dest, sauvegarde: ancien.sauvegarde, reprises: ancien.reprises, frequents: ancien.frequents, non_fiables: ancien.non_fiables, notes: ancien.notes, glyphes: ancien.glyphes, experimental: ancien.experimental, profil: ancien.profil, visite_vue: ancien.visite_vue, ..Reglages::default() };
     });
 }
 
 fn enregistrer(r: &Reglages) {
     let Some(c) = chemin_fichier() else { return };
+    enregistrer_dans(&c, r, LECTURE_ILLISIBLE.load(Ordering::Relaxed));
+}
+
+/// Écrit `r` dans `c`. `illisible` : le fichier n'a pas pu être lu, `r` ne vient donc peut-être pas de lui ; on n'écrit pas
+/// (QRC4/6-a), le vrai fichier reste intact.
+fn enregistrer_dans(c: &std::path::Path, r: &Reglages, illisible: bool) {
+    // N52 : ni écrit ; les réglages du disque sont gardés tels quels
+    if crate::secours::actif() {
+        return;
+    }
+    if illisible {
+        crate::journal::ecrire(crate::journal::Niveau::Erreur, "reglages", "fichier de réglages illisible : changement gardé en mémoire, non enregistré");
+        return;
+    }
     // Un fichier écrit par une version plus récente n'est jamais écrasé : il contient peut-être des clés que cette
     // version ne sait pas relire, donc les réécrire les ferait disparaître
     let existant = std::fs::read_to_string(&c).ok();
@@ -933,7 +1340,7 @@ fn texte_toml(s: &str) -> String {
     r
 }
 
-fn ecrire(r: &Reglages) -> String {
+pub(crate) fn ecrire(r: &Reglages) -> String {
     let mut s = String::from("# Réglages de SpaceFiles (modifiables ici ou avec Ctrl+, dans l'application)\n\n");
     s += &format!("format = {FORMAT}\n");
     s += &format!("depart = {}\n", texte_toml(r.depart.cle()));
@@ -953,6 +1360,15 @@ fn ecrire(r: &Reglages) -> String {
     s += &format!("ranger_auto = {}\n", r.ranger_auto);
     s += &format!("copie_verifiee = {}\n", r.copie_verifiee);
     s += &format!("telechargements_navigateur = {}\n", r.telechargements_navigateur);
+    s += &format!("regle_installateurs = {}\n", r.regle_installateurs);
+    s += &format!("regle_installateurs_jours = {}\n", r.regle_installateurs_jours);
+    s += &format!("regle_anciens = {}\n", r.regle_anciens);
+    s += &format!("regle_anciens_jours = {}\n", r.regle_anciens_jours);
+    s += &format!("regle_doublons = {}\n", r.regle_doublons);
+    s += &format!("regle_doublons_dossier = {}\n", texte_toml(&r.regle_doublons_dossier));
+    s += &format!("regle_caches = {}\n", r.regle_caches);
+    s += &format!("declencheur_seuil = {}\ndeclencheur_seuil_pct = {}\ndeclencheur_planning = {}\ndeclencheur_derniere = {}\n", r.declencheur_seuil, r.declencheur_seuil_pct, r.declencheur_planning, r.declencheur_derniere);
+    s += &format!("declencheur_inactivite = {}\ncaches_auto = {}\ndeclencheur_depart = {}\n", r.declencheur_inactivite, r.caches_auto, r.declencheur_depart);
     s += &format!("colonnes = {}\n", r.colonnes);
     s += &format!("etat_cloud = {}\n", r.etat_cloud);
     s += &format!("taille_lignes = {}\n", r.taille_lignes);
@@ -972,6 +1388,8 @@ fn ecrire(r: &Reglages) -> String {
     s += &format!("retenir_recents = {}\n", r.retenir_recents);
     s += &format!("limite_reseau_mo = {}\n", r.limite_reseau_mo);
     s += &format!("chronologie = {}\n", r.chronologie);
+    s += &format!("historique_espace = {}\n", r.historique_espace);
+    s += &format!("visite_vue = {}\n", r.visite_vue);
     s += &format!("poids_sonore = {}\n", r.poids_sonore);
     s += "\n# Fonctions expérimentales : SFTP, WebDAV, sauvegarde NAS, MTP (peu testées)\n";
     s += &format!("experimental = {}\n", r.experimental);
@@ -997,6 +1415,8 @@ fn ecrire(r: &Reglages) -> String {
     s += &format!("sauvegarde = [{}]\n", liste(&r.sauvegarde));
     s += &format!("raccourcis = [{}]\n", liste(&r.raccourcis));
     s += &format!("reprises = [{}]\n", liste(&r.reprises));
+    s += &format!("frequents = [{}]\n", liste(&r.frequents));
+    s += &format!("memoriser_frequents = {}\n", r.memoriser_frequents);
     s += &format!("non_fiables = [{}]\n", liste(&r.non_fiables));
     s += "\n# Recherche : dossiers et disques exclus de l'index\n";
     s += &format!("exclus = [{}]\n", liste(&r.exclus));
@@ -1076,6 +1496,8 @@ fn lire(texte: &str) -> Reglages {
     // première clé (ou un `[[stockage]]` en tête) était ignorée et revenait à sa valeur par défaut
     let texte = texte.strip_prefix('\u{FEFF}').unwrap_or(texte);
     let mut r = Reglages::default();
+    // Un fichier qui existe est celui d'un utilisateur déjà là : pas de visite, sauf si le fichier dit le contraire
+    r.visite_vue = true;
     let mut stockage: Option<Stockage> = None;
     let mut cle_experimental = false;
     for ligne in texte.lines() {
@@ -1115,6 +1537,8 @@ fn lire(texte: &str) -> Reglages {
             ("un_clic", Valeur::Bool(b)) => r.un_clic = b,
             ("ressort_ms", Valeur::Nombre(n)) => r.ressort_ms = n.clamp(0, 5000) as u32,
             ("nettoyage_jours", Valeur::Nombre(n)) => r.nettoyage_jours = n.clamp(0, 3650) as u32,
+            ("terminal_notif_secondes", Valeur::Nombre(n)) => r.terminal_notif_secondes = n.clamp(0, 86_400) as u32,
+            ("disque_alerte_pourcent", Valeur::Nombre(n)) => r.disque_alerte_pourcent = n.clamp(0, 100) as u32,
             ("nettoyer_copies", Valeur::Bool(b)) => r.nettoyer_copies = b,
             ("arbre", Valeur::Bool(b)) => r.arbre = b,
             // Alt+Espace n'est plus géré par SpaceFiles : la clé d'un ancien fichier est lue puis oubliée, jamais réécrite
@@ -1124,11 +1548,29 @@ fn lire(texte: &str) -> Reglages {
             ("copie_verifiee", Valeur::Bool(b)) => r.copie_verifiee = b,
             // Une valeur qui n'est pas un booléen tombe dans `_` : le défaut (vrai) reste
             ("telechargements_navigateur", Valeur::Bool(b)) => r.telechargements_navigateur = b,
+            // Page AUTOMATIQUE : une valeur du mauvais type tombe dans `_` et laisse le défaut ; les jours restent entre 1 et 3650
+            ("regle_installateurs", Valeur::Bool(b)) => r.regle_installateurs = b,
+            ("regle_installateurs_jours", Valeur::Nombre(n)) => r.regle_installateurs_jours = n.clamp(1, 3650) as u32,
+            ("regle_anciens", Valeur::Bool(b)) => r.regle_anciens = b,
+            ("regle_anciens_jours", Valeur::Nombre(n)) => r.regle_anciens_jours = n.clamp(1, 3650) as u32,
+            ("regle_doublons", Valeur::Bool(b)) => r.regle_doublons = b,
+            ("regle_doublons_dossier", Valeur::Texte(t)) => r.regle_doublons_dossier = t,
+            ("regle_caches", Valeur::Bool(b)) => r.regle_caches = b,
+            // Déclencheurs (S4) : une valeur du mauvais type laisse le défaut (désactivé) ; le seuil reste entre 50 et 99 %
+            ("declencheur_seuil", Valeur::Bool(b)) => r.declencheur_seuil = b,
+            ("declencheur_seuil_pct", Valeur::Nombre(n)) => r.declencheur_seuil_pct = n.clamp(50, 99) as u32,
+            ("declencheur_planning", Valeur::Nombre(n)) => r.declencheur_planning = n.clamp(0, 3) as u32,
+            ("declencheur_derniere", Valeur::Nombre(n)) => r.declencheur_derniere = n.max(0) as u64,
+            ("declencheur_depart", Valeur::Nombre(n)) => r.declencheur_depart = n.max(0) as u64,
+            ("declencheur_inactivite", Valeur::Bool(b)) => r.declencheur_inactivite = b,
+            ("caches_auto", Valeur::Bool(b)) => r.caches_auto = b,
             ("regles", Valeur::Liste(l)) => r.regles = l,
             ("sauvegarde_dest", Valeur::Texte(t)) => r.sauvegarde_dest = t,
             ("sauvegarde", Valeur::Liste(l)) => r.sauvegarde = l,
             ("raccourcis", Valeur::Liste(l)) => r.raccourcis = l,
             ("reprises", Valeur::Liste(l)) => r.reprises = l,
+            ("frequents", Valeur::Liste(l)) => r.frequents = l,
+            ("memoriser_frequents", Valeur::Bool(b)) => r.memoriser_frequents = b,
             ("non_fiables", Valeur::Liste(l)) => r.non_fiables = l,
             ("colonnes", Valeur::Nombre(n)) => r.colonnes = n.clamp(0, 2047) as u32,
             ("taille_lignes", Valeur::Nombre(n)) => r.taille_lignes = n.clamp(0, 1) as u32,
@@ -1149,6 +1591,8 @@ fn lire(texte: &str) -> Reglages {
             ("retenir_recents", Valeur::Bool(b)) => r.retenir_recents = b,
             ("limite_reseau_mo", Valeur::Nombre(n)) => r.limite_reseau_mo = n.clamp(0, 10_000) as u32,
             ("chronologie", Valeur::Bool(b)) => r.chronologie = b,
+            ("historique_espace", Valeur::Bool(b)) => r.historique_espace = b,
+            ("visite_vue", Valeur::Bool(b)) => r.visite_vue = b,
             ("exclus", Valeur::Liste(l)) => r.exclus = l,
             ("notes", Valeur::Liste(l)) => r.notes = l,
             ("glyphes", Valeur::Liste(l)) => r.glyphes = l,
@@ -1187,6 +1631,237 @@ fn lire(texte: &str) -> Reglages {
 
 #[cfg(test)]
 mod tests {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    #[test]
+    fn les_visites_se_comptent_et_le_plus_recent_departage() {
+        let mut l: Vec<String> = Vec::new();
+        for d in [r"C:\A", r"C:\B", r"c:\a"] {
+            super::compter_visite(&mut l, d);
+        }
+        assert_eq!(l, vec!["2\tc:\\a".to_string(), "1\tC:\\B".to_string()], "casse ignorée, le visité passe en tête");
+        super::compter_visite(&mut l, r"C:\B");
+        super::compter_visite(&mut l, r"C:\B");
+        let v = super::frequents_visibles(&l, |_| true, 8);
+        assert_eq!(v, vec![r"C:\B".to_string(), r"c:\a".to_string()], "le plus visité d'abord");
+    }
+
+    #[test]
+    fn la_decroissance_divise_par_deux_au_dela_du_total() {
+        let mut l = vec![format!("{}\tC:\\gros", super::FREQUENTS_TOTAL), "1\tC:\\petit".to_string()];
+        super::compter_visite(&mut l, r"C:\nouveau");
+        let somme: u32 = l.iter().filter_map(|x| x.split('\t').next()?.parse::<u32>().ok()).sum();
+        assert!(somme <= super::FREQUENTS_TOTAL / 2 + 2, "tout a été divisé par deux : {l:?}");
+        assert!(l.iter().any(|x| x.starts_with("1000\t")), "{l:?}");
+        assert!(!l.iter().any(|x| x.ends_with("petit")), "un compte tombé à zéro disparaît : {l:?}");
+    }
+
+    #[test]
+    fn la_liste_des_frequents_est_plafonnee_a_200_et_perd_les_moins_visites() {
+        let mut l: Vec<String> = Vec::new();
+        for i in 0..250 {
+            super::compter_visite(&mut l, &format!(r"C:\d{i}"));
+        }
+        assert_eq!(l.len(), super::FREQUENTS_MAX);
+        // Trois visites de plus : ce dossier ne doit pas être celui qui part
+        let mut l2 = l.clone();
+        for _ in 0..3 {
+            super::compter_visite(&mut l2, r"C:\d100");
+        }
+        super::compter_visite(&mut l2, r"C:\autre");
+        assert_eq!(l2.len(), super::FREQUENTS_MAX);
+        assert!(l2.iter().any(|x| x.ends_with(r"C:\d100")));
+        assert!(l2.iter().any(|x| x.ends_with(r"C:\autre")), "la dernière visite reste");
+    }
+
+    #[test]
+    fn un_dossier_disparu_est_ignore_a_l_affichage_et_on_en_garde_huit() {
+        let l: Vec<String> = (1..=12).map(|i| format!("{i}\tC:\\d{i}")).collect();
+        let v = super::frequents_visibles(&l, |d| d != r"C:\d12", 8);
+        assert_eq!(v.len(), 8);
+        assert_eq!(v[0], r"C:\d11", "le plus visité absent est sauté, le suivant le remplace");
+        assert!(!v.iter().any(|d| d == r"C:\d12"));
+        // Une ligne illisible ne casse rien
+        assert!(super::frequents_visibles(&["n'importe quoi".to_string(), "0\tC:\\x".to_string()], |_| true, 8).is_empty());
+    }
+
+    #[test]
+    fn reglage_coupe_rien_n_est_enregistre() {
+        let mut r = super::Reglages::default();
+        assert!(r.memoriser_frequents, "activé par défaut");
+        super::noter_visite(&mut r, r"C:\A");
+        assert_eq!(r.frequents.len(), 1);
+        r.memoriser_frequents = false;
+        super::noter_visite(&mut r, r"C:\B");
+        assert_eq!(r.frequents, vec!["1\tC:\\A".to_string()], "coupé : rien de nouveau");
+    }
+
+    #[test]
+    fn les_epingles_se_comparent_sans_antislash_final_ni_slash() {
+        let c = super::cle_epingle;
+        assert_eq!(c(r"C:\D"), c(r"C:\D\"));
+        assert_eq!(c(r"C:\D"), c("c:/d"));
+        assert_eq!(c(r"C:\"), r"c:\", "la racine garde son antislash");
+        assert_ne!(c(r"C:\D"), c(r"C:\E"));
+        assert_eq!(c("?ext:PDF"), "?ext:pdf");
+    }
+
+    #[test]
+    fn un_dossier_a_accent_se_retrouve_malgre_la_casse() {
+        // Même règle à l'écriture (minuscules Unicode) et à la lecture : une seule entrée de tri par dossier (QFN8-l)
+        assert!(super::meme_chemin(r"C:\Données\Été", r"c:\données\été"));
+        assert!(super::meme_chemin(r"C:\Docs", r"c:\docs"));
+        assert!(!super::meme_chemin(r"C:\Docs", r"C:\Doc"));
+    }
+
+    fn dossier_essai(nom: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("ne-reglages-{nom}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// S3-13 : un fichier abîmé est copié à côté puis remplacé par la dernière copie bonne ; un fichier sain n'est pas touché
+    #[test]
+    fn un_fichier_abime_est_remplace_par_la_derniere_copie_bonne() {
+        use super::restaurer_dernier_bon;
+        let d = dossier_essai("restaure");
+        let f = d.join("reglages.toml");
+        let bon = b"format = 1\ntheme = 2\n";
+        std::fs::write(d.join("reglages.dernier-bon.toml"), bon).unwrap();
+        // Sain : rien à faire
+        assert!(restaurer_dernier_bon(&f, bon).is_none());
+        // Abîmé (octet nul au milieu) : restauré, original conservé à côté
+        let abime = b"format = 1\n\0\0\xFF garbage\n";
+        std::fs::write(&f, abime).unwrap();
+        assert_eq!(restaurer_dernier_bon(&f, abime).as_deref(), Some(&bon[..]));
+        assert_eq!(std::fs::read(&f).unwrap(), bon);
+        assert_eq!(std::fs::read(d.join("reglages.abime.toml")).unwrap(), abime);
+        // Deuxième accident : l'ancienne copie abîmée n'est pas écrasée
+        let abime2 = b"\xFF\xFE autre dommage\n";
+        std::fs::write(&f, abime2).unwrap();
+        assert!(restaurer_dernier_bon(&f, abime2).is_some());
+        assert_eq!(std::fs::read(d.join("reglages.abime.toml")).unwrap(), abime);
+        assert_eq!(std::fs::read(d.join("reglages.abime-2.toml")).unwrap(), abime2);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Un fichier ANSI (Bloc-notes) aux lignes valides n'est pas abîmé : pas de restauration, il se lit en lossy
+    #[test]
+    fn un_fichier_ansi_aux_lignes_valides_n_est_pas_restaure() {
+        let d = dossier_essai("restaure-ansi");
+        let f = d.join("reglages.toml");
+        std::fs::write(d.join("reglages.dernier-bon.toml"), b"format = 1\n").unwrap();
+        let ansi = b"# r\xE9glages\nformat = 1\nnom = \"caf\xE9\"\n";
+        std::fs::write(&f, ansi).unwrap();
+        assert!(super::restaurer_dernier_bon(&f, ansi).is_none());
+        assert_eq!(std::fs::read(&f).unwrap(), ansi);
+        assert!(!d.join("reglages.abime.toml").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Une ligne sans `=` (texte tronqué ou étranger) est un dommage réel, même en UTF-8 valide
+    #[test]
+    fn une_ligne_sans_egal_est_un_dommage() {
+        assert!(super::porte_un_dommage(b"format = 1\nn'importe quoi\n"));
+        assert!(!super::porte_un_dommage(b"format = 1\n[[stockage]]\n# note\n\n"));
+    }
+
+    /// Même contenu abîmé déjà copié : pas de doublon `reglages.abime-N.toml`
+    #[test]
+    fn la_copie_abimee_n_est_pas_dupliquee() {
+        let d = dossier_essai("restaure-doublon");
+        let f = d.join("reglages.toml");
+        std::fs::write(d.join("reglages.dernier-bon.toml"), b"format = 1\n").unwrap();
+        let abime = b"\0\0 abime\n";
+        std::fs::write(d.join("reglages.abime.toml"), abime).unwrap();
+        std::fs::write(&f, abime).unwrap();
+        assert!(super::restaurer_dernier_bon(&f, abime).is_some());
+        assert!(!d.join("reglages.abime-2.toml").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// S3-13 : sans copie bonne, le fichier abîmé reste tel quel (aucune perte)
+    #[test]
+    fn sans_copie_bonne_le_fichier_abime_reste() {
+        let d = dossier_essai("restaure-sans");
+        let f = d.join("reglages.toml");
+        let abime = b"\0\0 abime\n";
+        std::fs::write(&f, abime).unwrap();
+        assert!(super::restaurer_dernier_bon(&f, abime).is_none());
+        assert_eq!(std::fs::read(&f).unwrap(), abime);
+        // Une copie « bonne » elle-même abîmée n'est pas utilisée
+        std::fs::write(d.join("reglages.dernier-bon.toml"), b"\0\0").unwrap();
+        assert!(super::restaurer_dernier_bon(&f, abime).is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn lecture_distingue_absent_lu_et_illisible() {
+        use super::{lire_octets, Lecture};
+        let d = dossier_essai("lecture");
+        let f = d.join("reglages.toml");
+        assert!(matches!(lire_octets(&f, 2, 1), Lecture::Absent), "un fichier absent n'est pas une erreur de lecture");
+        std::fs::write(&f, "format = 1\n").unwrap();
+        assert!(matches!(lire_octets(&f, 2, 1), Lecture::Lu(o) if o == b"format = 1\n"));
+        // Verrouillé en exclusivité (aucun partage) : la lecture échoue après les essais, ce n'est PAS « absent »
+        let _verrou = std::fs::OpenOptions::new().read(true).share_mode(0).open(&f).unwrap();
+        assert!(matches!(lire_octets(&f, 3, 1), Lecture::Illisible(_)));
+        drop(_verrou);
+        assert!(matches!(lire_octets(&f, 1, 1), Lecture::Lu(_)), "le verrou levé, la lecture réussit de nouveau");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn un_fichier_illisible_n_est_pas_ecrase_par_les_valeurs_par_defaut() {
+        let d = dossier_essai("illisible");
+        let f = d.join("reglages.toml");
+        let vrai = "format = 1\nsons = false\n";
+        std::fs::write(&f, vrai).unwrap();
+        // Illisible : l'enregistrement est refusé et le fichier reste tel quel
+        super::enregistrer_dans(&f, &super::Reglages::default(), true);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), vrai);
+        // Lisible : l'enregistrement a lieu
+        super::enregistrer_dans(&f, &super::Reglages::default(), false);
+        assert_ne!(std::fs::read_to_string(&f).unwrap(), vrai);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn copie_dernier_bon_une_fois_par_contenu_et_jamais_pour_un_fichier_vide() {
+        let d = dossier_essai("dernier-bon");
+        let f = d.join("reglages.toml");
+        let copie = d.join("reglages.dernier-bon.toml");
+        assert!(!super::garder_dernier_bon(&f, b"  \r\n"), "rien de bon à garder dans un fichier vide");
+        assert!(!copie.exists());
+        assert!(!super::garder_dernier_bon(&f, b"\xFF\xFE\x00garbage"), "des octets étrangers ne sont pas une bonne copie");
+        assert!(!super::garder_dernier_bon(&f, b"format = 1\nn'importe quoi sans egal\n"), "une ligne qui n'est pas clé = valeur");
+        assert!(!copie.exists());
+        assert!(super::garder_dernier_bon(&f, b"format = 1\n"));
+        assert_eq!(std::fs::read(&copie).unwrap(), b"format = 1\n");
+        assert!(!super::garder_dernier_bon(&f, b"format = 1\n"), "même contenu : pas de réécriture");
+        assert!(super::garder_dernier_bon(&f, b"format = 1\nsons = false\n"));
+        assert_eq!(std::fs::read(&copie).unwrap(), b"format = 1\nsons = false\n");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn l_import_met_de_cote_les_reglages_actuels() {
+        let d = dossier_essai("avant-import");
+        let f = d.join("reglages.toml");
+        // Absent : rien à garder, pas d'erreur
+        assert!(super::copie_avant_import(&f).is_ok());
+        assert!(!d.join("reglages.avant-import.toml").exists());
+        std::fs::write(&f, "format = 1\nsons = false\n").unwrap();
+        super::copie_avant_import(&f).unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("reglages.avant-import.toml")).unwrap(), "format = 1\nsons = false\n");
+        // Illisible : refus (on ne remplace pas ce qu'on n'a pas pu sauvegarder)
+        let _verrou = std::fs::OpenOptions::new().read(true).share_mode(0).open(&f).unwrap();
+        assert!(super::copie_avant_import(&f).unwrap_err().contains("REFUSÉ"));
+        drop(_verrou);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn profil_aller_retour_et_defaut() {
         use crate::profil::Profil;
@@ -1195,6 +1870,22 @@ mod tests {
         r.profil = Profil::Simple;
         assert_eq!(super::lire(&super::ecrire(&r)).profil, Profil::Simple);
         assert_eq!(super::lire("").profil, Profil::Expert);
+    }
+
+    #[test]
+    fn espace_de_travail_vues_et_renommage() {
+        use super::{champ_de_session, onglets_de_session, renommer_session, vue_de_session};
+        use crate::app::Affichage;
+        let ligne = "A|C:\\a|C:\\b|@vues=20|@apercu=1|@actif=1";
+        assert_eq!(onglets_de_session(ligne), vec!["C:\\a", "C:\\b"]);
+        assert_eq!((vue_de_session(ligne, 0), vue_de_session(ligne, 1), vue_de_session(ligne, 2)), (Some(Affichage::Colonnes), Some(Affichage::Liste), None));
+        assert_eq!(champ_de_session(ligne, "apercu"), Some("1"));
+        assert_eq!(vue_de_session("A|C:\\a|@vues=9", 0), None);
+        let mut s = vec![ligne.to_string(), "B|C:\\c".to_string()];
+        assert!(!renommer_session(&mut s, "A", "B") && !renommer_session(&mut s, "absent", "C"));
+        assert_eq!(s[0], ligne, "un nom pris ne change rien");
+        assert!(renommer_session(&mut s, "A", "Z z"));
+        assert_eq!(s[0], "Z z|C:\\a|C:\\b|@vues=20|@apercu=1|@actif=1");
     }
 
     #[test]
@@ -1208,6 +1899,18 @@ mod tests {
         assert_eq!(champ_de_session(neuve, "actif"), Some("1"));
         assert_eq!(champ_de_session(neuve, "face"), Some("D:\\x"));
         assert_eq!(champ_de_session(neuve, "autre"), None);
+    }
+
+    /// QC6-03 : la session distante éteint les animations, jamais l'inverse ; une session locale laisse Windows décider
+    #[test]
+    fn session_distante_coupe_les_animations() {
+        assert!(effets_systeme_permis(true, false));
+        assert!(!effets_systeme_permis(true, true), "distante : coupé");
+        assert!(!effets_systeme_permis(false, false), "Windows les coupe : coupé");
+        assert!(!effets_systeme_permis(false, true));
+        // Branchée sur la précédence existante : un local actif et Windows actif, mais distante, donne « coupé »
+        assert!(!animations_actives_avec(true, effets_systeme_permis(true, true), None));
+        assert!(animations_actives_avec(true, effets_systeme_permis(true, false), None));
     }
 
     /// Toutes les combinaisons local x Windows x partagé : seul un `Reduced` partagé éteint de plus, `Full` n'allume rien
@@ -1336,6 +2039,24 @@ sons = false
 
     use super::*;
 
+    /// Les raccourcis écrits avant l'accentuation (ENTREE, ECHAP) restent compris ; le nom de la commande ne bouge pas
+    #[test]
+    fn touche_de_raccourci_ancienne_forme_normalisee() {
+        assert_eq!(touche_normalisee("ctrl+entree"), "CTRL+ENTRÉE");
+        assert_eq!(touche_normalisee(concat!(" EC", "HAP ")), "ÉCHAP");
+        assert_eq!(touche_normalisee("CTRL+ALT+ENTRÉE"), "CTRL+ALT+ENTRÉE");
+        assert_eq!(touche_normalisee("CTRL+K"), "CTRL+K");
+        assert_eq!(touche_normalisee("F5"), "F5");
+    }
+
+    #[test]
+    fn les_epingles_suivent_un_renommage() {
+        let ep = vec![r"C:\Projets".to_string(), r"C:\Projets\sous".to_string(), r"D:\autre".to_string(), "?rapport".to_string(), r"C:\ProjetsX".to_string()];
+        let v = epingles_suivies(&ep, &[(r"c:\projets".to_string(), r"C:\Travaux".to_string())]).unwrap();
+        assert_eq!(v, vec![r"C:\Travaux", r"C:\Travaux\sous", r"D:\autre", "?rapport", r"C:\ProjetsX"]);
+        assert!(epingles_suivies(&ep, &[(r"E:\rien".to_string(), r"E:\autre".to_string())]).is_none());
+    }
+
     #[test]
     fn dossiers_non_fiables() {
         let l = vec![r"C:\Telechargements\suspect\".to_string()];
@@ -1375,6 +2096,8 @@ sons = false
         r.epingles = vec![r"C:\projets".into()];
         r.vues = vec![r"G|C:\photos".into()];
         r.reprises = vec!["C:\\projets\tplan.md".into()];
+        r.frequents = vec!["3\tC:\\projets".into()];
+        r.memoriser_frequents = false;
         r.balises = vec![r"r|C:\a b\c.txt".into()];
         r.stockages.push(Stockage { nom: "ZIMA".into(), sorte: Sorte::Zima, adresse: r"\\10.0.1.5".into(), utilisateur: "nico".into() });
         r.stockages.push(Stockage { nom: "DRIVE".into(), sorte: Sorte::Dossier, adresse: r"G:\Mon Drive".into(), utilisateur: String::new() });
@@ -1386,6 +2109,8 @@ sons = false
         assert_eq!(relu.dernier, r.dernier);
         assert_eq!(relu.epingles, r.epingles);
         assert_eq!(relu.reprises, r.reprises);
+        assert_eq!(relu.frequents, r.frequents);
+        assert!(!relu.memoriser_frequents);
         assert_eq!(relu.vues, r.vues);
         assert_eq!(relu.balises, r.balises);
         assert_eq!(relu.stockages, r.stockages);
@@ -1446,6 +2171,80 @@ sons = false
         assert_eq!(r.depart, Depart::Personnel);
         assert!(r.sons);
         assert!(r.stockages.is_empty());
+    }
+
+    /// S3 : défauts du brief, ancien fichier sans les clés, valeurs absurdes bornées, aller-retour
+    #[test]
+    fn regles_automatiques_lecture_tolerante_et_aller_retour() {
+        let d = Reglages::default();
+        assert_eq!((d.regle_installateurs, d.regle_installateurs_jours), (true, 14));
+        assert_eq!((d.regle_anciens, d.regle_anciens_jours), (false, 60));
+        assert_eq!((d.regle_doublons, d.regle_doublons_dossier.as_str(), d.regle_caches), (true, "", true));
+        let vide = lire("sons = true\n");
+        assert_eq!((vide.regle_installateurs_jours, vide.regle_anciens, vide.regle_anciens_jours), (14, false, 60), "ancien fichier : défauts");
+        let absurde = lire("regle_installateurs_jours = 0\nregle_anciens_jours = 99999999\nregle_anciens = \"oui\"\nregle_caches = 3\n");
+        assert_eq!((absurde.regle_installateurs_jours, absurde.regle_anciens_jours), (1, 3650));
+        assert!(!absurde.regle_anciens, "texte au lieu d'un booléen : défaut");
+        assert!(absurde.regle_caches, "nombre au lieu d'un booléen : défaut");
+        let mut r = Reglages::default();
+        r.regle_anciens = true;
+        r.regle_anciens_jours = 90;
+        r.regle_installateurs = false;
+        r.regle_doublons_dossier = r"D:\Photos classées".into();
+        let relu = lire(&ecrire(&r));
+        assert_eq!((relu.regle_anciens, relu.regle_anciens_jours, relu.regle_installateurs), (true, 90, false));
+        assert_eq!(relu.regle_doublons_dossier, r"D:\Photos classées");
+    }
+
+    /// S4 : tout désactivé au départ, ancien fichier sans les clés, valeurs absurdes bornées, aller-retour
+    #[test]
+    fn declencheurs_defauts_surs_lecture_tolerante_et_aller_retour() {
+        let d = Reglages::default();
+        assert_eq!((d.declencheur_seuil, d.declencheur_seuil_pct, d.declencheur_planning, d.declencheur_inactivite, d.caches_auto), (false, 90, 0, false, false));
+        let vide = lire("sons = true
+");
+        assert_eq!((vide.declencheur_seuil, vide.declencheur_planning, vide.declencheur_derniere, vide.caches_auto), (false, 0, 0, false));
+        let absurde = lire("declencheur_seuil_pct = 5
+declencheur_planning = 9
+declencheur_seuil = \"oui\"
+caches_auto = 1
+declencheur_derniere = -4
+");
+        assert_eq!((absurde.declencheur_seuil_pct, absurde.declencheur_planning, absurde.declencheur_derniere), (50, 3, 0));
+        assert!(!absurde.declencheur_seuil && !absurde.caches_auto, "mauvais type : défaut désactivé");
+        let mut r = Reglages::default();
+        r.declencheur_seuil = true;
+        r.declencheur_seuil_pct = 85;
+        r.declencheur_planning = 2;
+        r.declencheur_derniere = 1_764_000_000;
+        r.declencheur_inactivite = true;
+        r.caches_auto = true;
+        r.declencheur_depart = 1_764_100_000;
+        let relu = lire(&ecrire(&r));
+        assert_eq!(relu.declencheur_depart, 1_764_100_000, "le dernier départ automatique survit à un redémarrage");
+        assert_eq!((relu.declencheur_seuil, relu.declencheur_seuil_pct, relu.declencheur_planning, relu.declencheur_derniere, relu.declencheur_inactivite, relu.caches_auto), (true, 85, 2, 1_764_000_000, true, true));
+    }
+
+    /// F2 : la visite n'est due qu'à un profil sans réglages ; un fichier d'avant la visite n'y a pas droit
+    #[test]
+    fn visite_vue_fichier_absent_ancien_ou_neuf() {
+        assert!(!Reglages::default().visite_vue, "aucun fichier : la visite est due");
+        assert!(lire("").visite_vue && lire("sons = true\n").visite_vue, "un fichier existant sans la clé : utilisateur existant");
+        // Le résident d'un profil neuf écrit ses réglages avant toute fenêtre : la visite reste due
+        assert!(!lire(&ecrire(&Reglages::default())).visite_vue);
+        let mut r = Reglages::default();
+        r.visite_vue = true;
+        assert!(lire(&ecrire(&r)).visite_vue);
+    }
+
+    /// `historique_espace` : vrai par défaut (clé absente ou illisible), aller-retour quand il est coupé
+    #[test]
+    fn historique_espace_lecture_et_aller_retour() {
+        assert!(Reglages::default().historique_espace && lire("").historique_espace);
+        assert!(lire("historique_espace = 3\n").historique_espace, "mauvais type : défaut");
+        let mut r = Reglages::default();
+        r.historique_espace = false;
+        assert!(!lire(&ecrire(&r)).historique_espace);
     }
 
     /// `telechargements_navigateur` : vrai par défaut, absent ou illisible = vrai, aller-retour dans les deux sens

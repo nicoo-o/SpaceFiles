@@ -19,8 +19,6 @@
 //! jeux de caractères DEC (`ESC ( 0`) ; pas de reflux du texte au changement de largeur (les lignes sont rognées ou
 //! complétées) ; pas de DECCOLM, de mode ligne seule ni de défilement par colonnes ; sixel et DCS ignorés.
 
-// Consommé par la session (T2) et le rendu (T3) ; retirer cette ligne quand ils existeront.
-#![allow(dead_code)]
 
 use std::collections::VecDeque;
 
@@ -188,6 +186,7 @@ fn queue_utf8_incomplete(b: &[u8]) -> usize {
 }
 
 impl Terminal {
+    #[cfg(test)]
     pub fn new(colonnes: usize, lignes: usize) -> Terminal {
         Terminal::avec_historique(colonnes, lignes, HISTORIQUE_DEFAUT)
     }
@@ -236,10 +235,12 @@ impl Terminal {
     }
 
     /// Compteur qui change à chaque `ecrire` ou `redimensionner` : le rendu ne redessine que s'il a bougé.
+    #[cfg(test)]
     pub fn generation(&self) -> u64 {
         self.etat.generation
     }
 
+    #[cfg(test)]
     pub fn cellule(&self, colonne: usize, ligne: usize) -> Option<&Cellule> {
         self.etat.ecran.get(ligne)?.get(colonne)
     }
@@ -254,6 +255,7 @@ impl Terminal {
     }
 
     /// Texte de tout l'écran, une ligne par `\n`, sans les lignes vides de fin.
+    #[cfg(test)]
     pub fn texte_ecran(&self) -> String {
         let mut lignes: Vec<String> = (0..self.etat.lignes).map(|l| self.texte_ligne(l)).collect();
         while lignes.last().is_some_and(|l| l.is_empty()) {
@@ -273,6 +275,7 @@ impl Terminal {
         self.etat.historique.get(indice).map(|l| l.as_slice())
     }
 
+    #[cfg(test)]
     pub fn texte_historique(&self, indice: usize) -> Option<String> {
         self.ligne_historique(indice).map(texte_de)
     }
@@ -304,6 +307,7 @@ impl Terminal {
         self.etat.principal.is_some()
     }
 
+    #[cfg(test)]
     pub fn titre(&self) -> &str {
         &self.etat.titre
     }
@@ -322,6 +326,11 @@ impl Terminal {
         &self.etat.marques
     }
 
+    /// Total des marques reçues (les plus anciennes sortent de `marques()` au-delà du plafond) : sert à ne lire que les nouvelles.
+    pub fn marques_recues(&self) -> u64 {
+        self.etat.marques_recues
+    }
+
     /// Octets que le shell attend en retour (réponse à `ESC[6n`, à `ESC[c`…) : à écrire dans le tube d'entrée.
     pub fn prendre_reponses(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.etat.reponses)
@@ -333,7 +342,7 @@ impl Terminal {
     }
 }
 
-fn texte_de(ligne: &[Cellule]) -> String {
+pub(crate) fn texte_de(ligne: &[Cellule]) -> String {
     let mut s: String = ligne.iter().filter(|c| c.largeur != 0).map(|c| c.c).collect();
     let fin = s.trim_end_matches(' ').len();
     s.truncate(fin);
@@ -381,6 +390,8 @@ struct Etat {
     /// Nombre d'annonces de dossier reçues (une par invite) : un dossier inchangé compte quand même, c'est le signe qu'une invite vient de s'afficher
     annonces_dossier: u64,
     marques: Vec<Marque>,
+    /// Marques reçues depuis l'ouverture, plafond compris : les blocs de commandes ne traitent que les nouvelles.
+    marques_recues: u64,
     reponses: Vec<u8>,
     cloches: u32,
     generation: u64,
@@ -442,6 +453,7 @@ impl Etat {
             dossier: None,
             annonces_dossier: 0,
             marques: Vec::new(),
+            marques_recues: 0,
             reponses: Vec::new(),
             cloches: 0,
             generation: 0,
@@ -454,10 +466,6 @@ impl Etat {
 
     fn vide_ligne(&self) -> Vec<Cellule> {
         ligne_vide(self.cols, self.attr.bg)
-    }
-
-    fn cellule_mut(&mut self, lig: usize, col: usize) -> Option<&mut Cellule> {
-        self.ecran.get_mut(lig)?.get_mut(col)
     }
 
     fn ligne_absolue(&self) -> u64 {
@@ -1291,6 +1299,7 @@ impl Perform for Etat {
                             .and_then(|s| s.parse::<i32>().ok());
                         let ligne = self.ligne_absolue();
                         self.marques.push(Marque { genre, ligne, code: if genre == 'D' { code } else { None } });
+                        self.marques_recues += 1;
                         if self.marques.len() > MARQUES_MAX {
                             let trop = self.marques.len() - MARQUES_MAX;
                             self.marques.drain(..trop);

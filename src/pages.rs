@@ -63,11 +63,21 @@ pub fn lire_texte(chemin: &str, max: usize) -> Option<String> {
     decoder(&buf)
 }
 
+/// Texte d'un contenu UTF-16 annoncé par son BOM : `FF FE` petit-boutiste (.reg, journaux Windows) ou `FE FF`
+/// gros-boutiste (QFN8-h : ce dernier tombait dans le test « binaire » à cause de ses octets nuls et restait muet).
+pub fn utf16_avec_bom(buf: &[u8]) -> Option<String> {
+    let (reste, petit) = match buf {
+        [0xFF, 0xFE, r @ ..] => (r, true),
+        [0xFE, 0xFF, r @ ..] => (r, false),
+        _ => return None,
+    };
+    let u: Vec<u16> = reste.as_chunks::<2>().0.iter().map(|c| if petit { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();
+    Some(String::from_utf16_lossy(&u))
+}
+
 fn decoder(buf: &[u8]) -> Option<String> {
-    // UTF-16 (fichiers .reg, journaux Windows)
-    if buf.starts_with(&[0xFF, 0xFE]) {
-        let u: Vec<u16> = buf[2..].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        return Some(String::from_utf16_lossy(&u));
+    if let Some(t) = utf16_avec_bom(buf) {
+        return Some(t);
     }
     let b = buf.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(buf);
     let tete = &b[..b.len().min(2000)];
@@ -591,6 +601,8 @@ mod tests {
         let compresse: Vec<u8> = (1..200u8).filter(|c| !matches!(c, 9 | 10 | 12 | 13 | 27)).take(150).collect();
         assert!(decoder(&compresse).is_none(), "octets de contrôle en nombre");
         assert_eq!(decoder(&[0xFF, 0xFE, b'a', 0, b'b', 0]).as_deref(), Some("ab"));
+        // UTF-16 gros-boutiste (QFN8-h) : ses octets nuls ne doivent pas le faire passer pour un binaire
+        assert_eq!(decoder(&[0xFE, 0xFF, 0, b'a', 0, b'b', 0x00, 0xE9]).as_deref(), Some("abé"));
     }
 
     #[test]

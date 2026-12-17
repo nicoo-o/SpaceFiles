@@ -49,18 +49,24 @@ fn guillemets(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+/// Options de sftp.exe : ConnectTimeout borne la connexion, ServerAlive* coupe une session dont le serveur ne répond
+/// plus (sinon `wait_with_output` attendrait indéfiniment un NAS éteint en cours de transfert : 15 s x 3 = 45 s au plus)
+fn options_connexion() -> [&'static str; 10] {
+    ["-b", "-", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"]
+}
+
 /// Lance sftp.exe en mode lot avec ce script ; renvoie sa sortie
 fn executer(hote: &str, script: &str) -> Result<String, String> {
     let exe = format!("{}\\System32\\OpenSSH\\sftp.exe", std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into()));
     if !std::path::Path::new(&exe).exists() {
-        return Err("CLIENT OPENSSH ABSENT · PARAMETRES > SYSTEME > FONCTIONNALITES FACULTATIVES".into());
+        return Err("CLIENT OPENSSH ABSENT · PARAMÈTRES > SYSTÈME > FONCTIONNALITÉS FACULTATIVES".into());
     }
     let (cible, port) = match hote.rsplit_once(':') {
         Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() => (h, Some(p)),
         _ => (hote, None),
     };
     let mut c = Command::new(exe);
-    c.args(["-b", "-", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]);
+    c.args(options_connexion());
     if let Some(p) = port {
         c.args(["-P", p]);
     }
@@ -73,7 +79,7 @@ fn executer(hote: &str, script: &str) -> Result<String, String> {
     if !sortie.status.success() {
         let err = String::from_utf8_lossy(&sortie.stderr).to_lowercase();
         return Err(if err.contains("permission denied") {
-            "CLE SSH REFUSEE · AJOUTEZ VOTRE CLE PUBLIQUE AU SERVEUR (SSH-KEYGEN, PUIS AUTHORIZED_KEYS)".into()
+            "CLÉ SSH REFUSÉE · AJOUTEZ VOTRE CLÉ PUBLIQUE AU SERVEUR (SSH-KEYGEN, PUIS AUTHORIZED_KEYS)".into()
         } else if err.contains("host key verification failed") || err.contains("no matching host key") {
             "SERVEUR INCONNU · CONNECTEZ-VOUS UNE FOIS AVEC SSH DANS UN TERMINAL POUR L'ACCEPTER".into()
         } else if err.contains("could not resolve") || err.contains("timed out") || err.contains("connection refused") {
@@ -165,6 +171,13 @@ pub fn dossier_temporaire(hote: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sftp_coupe_une_session_dont_le_serveur_ne_repond_plus() {
+        let o = options_connexion();
+        assert!(o.contains(&"ServerAliveInterval=15") && o.contains(&"ServerAliveCountMax=3"));
+        assert!(o.contains(&"BatchMode=yes") && o.contains(&"ConnectTimeout=10"));
+    }
 
     #[test]
     fn adresses() {

@@ -7,51 +7,40 @@
 <h3 align="center">L'explorateur de fichiers pour Windows 11 qui se lit d'un coup d'œil.</h3>
 
 <p align="center">
-  Double panneau. Palette de commandes. Vraie annulation. Look matrice de points.<br>
-  <sub>Rust, Win32 natif, Direct2D · pas de framework d'interface · pas de télémétrie · 4,4 Mo</sub>
+  Double panneau. Palette de commandes. Vraie annulation. Nettoyage du disque. Look matrice de points.<br>
+  <sub>Rust, Win32 natif, Direct2D · pas de framework d'interface · pas de télémétrie · gratuit et open source</sub>
 </p>
 
 <p align="center">
-  <a href="https://github.com/nicoo-o/SpaceFiles/releases/latest"><img src="https://img.shields.io/badge/%E2%96%B6%20T%C3%89L%C3%89CHARGER-v0.1.0%20pr%C3%A9--version-ffffff?style=for-the-badge&labelColor=d71921&color=111111" alt="Télécharger la v0.1.0"></a>
-  &nbsp;
-  <a href="#le-compiler-soi-même"><img src="https://img.shields.io/badge/COMPILER%20SOI--M%C3%8AME-cargo-111111?style=for-the-badge" alt="Compiler soi-même"></a>
+  <a href="https://github.com/nicoo-o/SpaceFiles/releases/latest/download/SpaceFiles-Setup.exe"><img src="https://img.shields.io/badge/%E2%AC%87%20T%C3%89L%C3%89CHARGER%20POUR%20WINDOWS%2011-Setup.exe-111111?style=for-the-badge&labelColor=d71921" alt="Télécharger SpaceFiles-Setup.exe" height="44"></a>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Windows-11-0078d4?style=flat-square&logo=windows11&logoColor=white" alt="Windows 11">
+  <sub><a href="https://github.com/nicoo-o/SpaceFiles/releases/latest">Tous les fichiers, zip portable, empreintes</a></sub>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/github/v/release/nicoo-o/SpaceFiles?style=flat-square&color=111111&label=version" alt="Dernière version">
+  <img src="https://img.shields.io/badge/Windows-11-555555?style=flat-square" alt="Windows 11">
   <img src="https://img.shields.io/badge/Rust-2021-b7410e?style=flat-square&logo=rust&logoColor=white" alt="Rust">
-  <img src="https://img.shields.io/badge/tests-692%20r%C3%A9ussis-2ea043?style=flat-square" alt="692 tests réussis">
-  <img src="https://img.shields.io/badge/exe-4,43%20Mo-555555?style=flat-square" alt="exe 4,43 Mo">
-  <img src="https://img.shields.io/badge/r%C3%A9sident-16%20Mo-555555?style=flat-square" alt="résident 16 Mo">
   <img src="https://img.shields.io/badge/t%C3%A9l%C3%A9m%C3%A9trie-aucune-2ea043?style=flat-square" alt="Aucune télémétrie">
   <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MIT-555555?style=flat-square" alt="MIT"></a>
 </p>
 
 <p align="center">
-  <a href="#pourquoi-ça-existe">Pourquoi</a> ·
-  <a href="#ce-que-vous-obtenez">Fonctions</a> ·
-  <a href="#voir">Captures</a> ·
-  <a href="#face-à-lexplorateur-windows">Face à l'Explorateur</a> ·
-  <a href="#peut-on-faire-confiance-à-un-exe-non-signé">Confiance</a> ·
-  <a href="#le-compiler-soi-même">Compiler</a> ·
-  <a href="#limites-connues">Limites</a>
-</p>
-
-<p align="center">
   <img src="docs/readme/demo.gif" alt="Tour : liste, grille, double panneau, palette, coup d'œil" width="880"><br>
-  <sub>L'appli réelle, filmée sur un dossier de démonstration : liste, grille, double panneau, palette (<kbd>Ctrl</kbd>+<kbd>K</kbd>), coup d'œil (<kbd>Espace</kbd>).</sub>
+  <sub>L'appli réelle, sur un dossier de démonstration : liste, grille, double panneau, palette (<kbd>Ctrl</kbd>+<kbd>K</kbd>), coup d'œil (<kbd>Espace</kbd>). Filmée en v0.1.0.</sub>
 </p>
 
 ---
 
-## Pourquoi ça existe
+## Installer en trois étapes
 
-> L'Explorateur de Windows est fait pour tout le monde. SpaceFiles est fait pour une personne qui veut circuler
-> au clavier, voir deux endroits à la fois, annuler une erreur, et que le tout ressemble à un téléphone Nothing.
+1. **Télécharger** [`SpaceFiles-Setup.exe`](https://github.com/nicoo-o/SpaceFiles/releases/latest/download/SpaceFiles-Setup.exe).
+2. **Double-cliquer dessus.** Windows dira *« Windows a protégé votre PC »*, parce que l'appli n'est pas signée : cliquer sur **Informations complémentaires**, puis **Exécuter quand même**. ([Pourquoi, et comment vérifier le fichier](#peut-on-lui-faire-confiance-))
+3. **Cliquer sur Suivant.** SpaceFiles est dans le menu Démarrer. Quand une nouvelle version sort, elle vous le demande avant de télécharger quoi que ce soit.
 
-Une fenêtre sans bordure, fond noir, une seule police en matrice de points (Doto), des menus qui crient poliment
-en majuscules. C'est l'explorateur de fichiers de la [suite Space](https://github.com/nicoo-o) : de petites
-applications Windows natives et privées qui travaillent ensemble. Il s'appelait *Nothing Explorer* jusqu'en novembre 2026.
+> Sans installer ? Prenez `SpaceFiles-v…-portable.zip` dans les [releases](https://github.com/nicoo-o/SpaceFiles/releases/latest), décompressez, lancez `spacefiles.exe`.
 
 ## Ce que vous obtenez
 
@@ -60,19 +49,19 @@ applications Windows natives et privées qui travaillent ensemble. Il s'appelait
 <td width="33%" valign="top">
 
 **🪟 Double panneau**<br>
-<kbd>F6</kbd> coupe la fenêtre. Comparer deux dossiers, les synchroniser avec <kbd>Ctrl</kbd>+<kbd>Maj</kbd>+<kbd>F6</kbd>, copier les écarts en Markdown.
+<kbd>F6</kbd> coupe la fenêtre. Comparer deux dossiers, les synchroniser, copier les écarts en Markdown.
 
 </td>
 <td width="33%" valign="top">
 
 **⌨️ Palette de commandes**<br>
-<kbd>Ctrl</kbd>+<kbd>K</kbd> et on tape. Chaque commande à une frappe. Chemin modifiable avec <kbd>Ctrl</kbd>+<kbd>L</kbd>.
+<kbd>Ctrl</kbd>+<kbd>K</kbd> et on tape. Chaque commande à une frappe.
 
 </td>
 <td width="33%" valign="top">
 
 **👁 Coup d'œil**<br>
-<kbd>Espace</kbd> sur un fichier l'affiche. Sur un dossier, calcule sa taille. Plus un volet d'aperçu.
+<kbd>Espace</kbd> sur un fichier l'affiche : images, documents, code, médias. Sur un dossier, calcule sa taille.
 
 </td>
 </tr>
@@ -80,13 +69,33 @@ applications Windows natives et privées qui travaillent ensemble. Il s'appelait
 <td valign="top">
 
 **↩️ Vraie annulation**<br>
-Copier, déplacer et mettre à la corbeille passent par `IFileOperation` de Windows : <kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd>, 50 niveaux. File d'opérations avec pause et reprise.
+Copier, déplacer et mettre à la corbeille passent par `IFileOperation` de Windows : <kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd>. File d'opérations avec pause et reprise.
 
 </td>
 <td valign="top">
 
 **🔎 Recherche**<br>
-Taper pour filtrer, <kbd>Ctrl</kbd>+<kbd>F</kbd> pour chercher en dessous. Index maison : 2,5 millions d'éléments en environ 4 min 30 s, 110 Mo.
+Taper pour filtrer, <kbd>Ctrl</kbd>+<kbd>F</kbd> pour chercher en dessous. Index maison avec filtres : `ext:` `taille>` `modif:` `contenu:`.
+
+</td>
+<td valign="top">
+
+**💽 Où est passée ma place ?**<br>
+Dossiers par taille, carte du disque, nettoyage sans risque, programmes installés, applis au démarrage, mémoire. Rien n'est effacé sans demander.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+**💻 Terminal intégré**<br>
+Un terminal dans la même fenêtre, dans le dossier que vous regardez, avec complétion par <kbd>Tab</kbd>.
+
+</td>
+<td valign="top">
+
+**🧰 Corvées de fichiers**<br>
+Renommage en lot par expressions régulières, recherche de doublons, archives, SHA-256, étiquettes et épingles.
 
 </td>
 <td valign="top">
@@ -98,138 +107,111 @@ Liste, grille, colonnes Miller. Sombre, clair ou auto. Le mouvement réduit coup
 </tr>
 </table>
 
-<details>
-<summary><b>Plus de détails</b> (onglets, étiquettes, renommage, téléchargements, le Pixel)</summary>
-
-- **Onglets** : <kbd>Ctrl</kbd>+<kbd>T</kbd> / <kbd>W</kbd> / <kbd>Tab</kbd> ; sessions enregistrées 2 s après tout changement et rouvertes après un plantage.
-- **Filtres de l'index** : `ext:` `taille>` `modif:` `dossier:` `dans:` `contenu:`.
-- **Renommage en lot** par expressions régulières, étiquettes (<kbd>Ctrl</kbd>+<kbd>1</kbd>/<kbd>2</kbd>/<kbd>3</kbd>), épingles, SHA-256, archives.
-- **Vue des conflits** côte à côte, et une jauge de 16 barres qui se termine par `ANNULER · CTRL Z`.
-- **Téléchargements du navigateur** surveillés : les `.crdownload` et `.part` partiels ont leur pastille, les finis une marque `NOUVEAU`.
-- **Pixel** : deux barres dans la barre d'état. Elles changent de couleur avec l'heure et ferment les yeux la nuit. Pas une mascotte : un voyant.
-- <kbd>Win</kbd>+<kbd>E</kbd> ouvre SpaceFiles quand le petit processus résident tourne.
-
-</details>
-
 ## Voir
 
+<table>
+<tr><td width="50%"><img src="docs/readme/vitrine-sombre-liste.png" alt="Vue liste, sombre" width="100%"></td><td width="50%"><img src="docs/readme/vitrine-sombre-grille.png" alt="Vue grille, sombre" width="100%"></td></tr>
+<tr><td width="50%"><img src="docs/readme/vitrine-sombre-double.png" alt="Double panneau, sombre" width="100%"></td><td width="50%"><img src="docs/readme/vitrine-sombre-palette.png" alt="Palette de commandes, sombre" width="100%"></td></tr>
+</table>
+
+<details>
+<summary><b>Le thème clair</b></summary>
+<br>
 <table>
 <tr><td width="50%"><img src="docs/readme/vitrine-clair-liste.png" alt="Vue liste, clair" width="100%"></td><td width="50%"><img src="docs/readme/vitrine-clair-grille.png" alt="Vue grille, clair" width="100%"></td></tr>
 <tr><td width="50%"><img src="docs/readme/vitrine-clair-double.png" alt="Double panneau, clair" width="100%"></td><td width="50%"><img src="docs/readme/vitrine-clair-apercu.png" alt="Coup d'œil sur une image, clair" width="100%"></td></tr>
 </table>
-<p align="center"><sub>Le thème clair, sur un dossier de démonstration aux fichiers inventés.</sub></p>
+</details>
+
+## Les touches à connaître
+
+| Touches | Effet |
+|---|---|
+| <kbd>Ctrl</kbd>+<kbd>K</kbd> | Palette de commandes : si vous n'en retenez qu'une, c'est celle-ci |
+| <kbd>Espace</kbd> | Coup d'œil |
+| <kbd>F6</kbd> | Double panneau |
+| <kbd>Ctrl</kbd>+<kbd>L</kbd> | Taper un chemin |
+| <kbd>Ctrl</kbd>+<kbd>T</kbd> | Nouvel onglet |
+| <kbd>Ctrl</kbd>+<kbd>Z</kbd> | Annuler une copie, un déplacement, une mise à la corbeille |
+| <kbd>Win</kbd>+<kbd>E</kbd> | Ouvrir SpaceFiles (une fois activé dans les réglages) |
 
 ## Face à l'Explorateur Windows
 
-Pas un verdict : une liste de ce qui diffère. L'Explorateur de Windows est mieux intégré au shell, au nuage et à
-tous les autres programmes ; SpaceFiles ne cherche pas à le remplacer.
+Pas un verdict : une liste de ce qui diffère. L'Explorateur de Windows est mieux intégré au shell et au nuage.
 
 | | Explorateur (Windows 11) | SpaceFiles |
 |---|---|---|
-| Double panneau | non | **oui** (<kbd>F6</kbd>), avec comparaison de dossiers |
+| Double panneau | non | **oui**, avec comparaison de dossiers |
 | Colonnes Miller | non | **oui** |
-| Palette de commandes | non | **oui** (<kbd>Ctrl</kbd>+<kbd>K</kbd>) |
-| Recherche | index Windows Search | index maison, avec filtres |
-| Interface | système | matrice de points, une police, sombre et clair |
+| Palette de commandes | non | **oui** |
+| Terminal intégré | non (ouvre une autre appli) | **oui** |
+| Carte de l'espace disque | non | **oui** |
 | Langue | celle de votre système | français seulement |
 | Signé par Microsoft | **oui** | non |
 
-## Télécharger
-
-**[▶ Dernière version](https://github.com/nicoo-o/SpaceFiles/releases/latest)** : `SpaceFiles-v0.1.0-portable.zip` et
-`SHA256SUMS.txt`. Décompresser, lancer `spacefiles.exe`. Windows 11. Première pré-version : non signée, sans mise à
-jour automatique.
-
-## Peut-on faire confiance à un exe non signé ?
+## Peut-on lui faire confiance ?
 
 On vous demande de lancer un programme venu d'un inconnu. Voici ce qui est vrai, et comment le vérifier.
 
 <details>
 <summary><b>Ouvrir la liste</b></summary>
 
-- **Windows vous avertira.** L'exe n'a pas de certificat de signature de code (il est payant ; voir
-  [`docs/release/signature-et-mises-a-jour.md`](docs/release/signature-et-mises-a-jour.md)). SmartScreen affiche
-  « Windows a protégé votre PC » : cliquer sur **Informations complémentaires**, puis **Exécuter quand même**. Si
-  Smart App Control est actif, il peut refuser le fichier net ; c'est la règle de Windows, pas quelque chose à contourner ici.
-- **Vérifier le fichier.** La release porte `SHA256SUMS.txt`. Dans PowerShell :
-  `Get-FileHash .\SpaceFiles-v0.1.0-portable.zip -Algorithm SHA256` doit afficher la même empreinte.
-- **Aucune télémétrie, aucun compte, aucune recherche de mise à jour.** La seule connexion sortante du code est un
-  test d'accessibilité sur le port 445 d'un stockage réseau que vous avez configuré vous-même.
-- **Ce qu'il écrit.** Réglages et caches dans `%APPDATA%\SpaceFiles` et `%LOCALAPPDATA%\SpaceFiles`. Dans le code
-  source, la seule écriture dans le registre est le réglage facultatif « explorateur par défaut »
-  (<kbd>Win</kbd>+<kbd>E</kbd>) ; le zip n'a pas d'installeur.
-- **Lire le code.** Il est entièrement ici, sous licence MIT. Windows 10 n'a pas été testé.
+- **Windows vous avertira.** Il n'y a pas de certificat de signature de code (il est payant ; voir
+  [`docs/release/signature-et-mises-a-jour.md`](docs/release/signature-et-mises-a-jour.md)). Si Smart App Control est
+  actif, il peut refuser le fichier net ; c'est la règle de Windows, pas quelque chose à contourner ici.
+- **Fabriqué à la vue de tous.** Les fichiers d'une release sont compilés par GitHub depuis ce code source, par
+  [ce workflow](.github/workflows/release.yml). Son journal se lit dans l'onglet *Actions*.
+- **Vérifier le fichier.** Chaque release porte `SHA256SUMS.txt`. Dans PowerShell,
+  `Get-FileHash .\SpaceFiles-Setup.exe -Algorithm SHA256` doit afficher l'empreinte qui y est écrite.
+- **Aucune télémétrie, aucun compte.** La version installée demande à GitHub une fois par jour si une version est sortie
+  (un bouton arrête cela) ; le zip portable ne le fait pas.
+- **Ce qu'il écrit.** Réglages et caches dans `%APPDATA%\SpaceFiles` et `%LOCALAPPDATA%\SpaceFiles` ; l'installeur ajoute
+  un raccourci, une entrée de démarrage et une entrée de désinstallation. Détails dans [`docs/installation.md`](docs/installation.md).
+- **Désinstaller** depuis les paramètres de Windows comme n'importe quelle appli. Vos données sont gardées sauf demande contraire.
 
 </details>
 
-## Mesuré, pas affirmé
+## En chiffres
 
-| Quoi | Mesuré | Note |
-|---|---|---|
-| Exécutable | **4,43 Mo** (4 433 920 octets) | build release, LTO, `panic = abort`, police Doto embarquée (+0,46 Mo), 14 novembre 2026 |
-| Processus résident | **16 Mo** de working set | la part qui reste en mémoire pour <kbd>Win</kbd>+<kbd>E</kbd> |
-| Dossier de 200 000 entrées | listé en **0,9 s**, 195 Mo | une seule mesure, pas une moyenne |
-| Index de 2,5 millions d'éléments | ~4 min 30 s, 110 Mo | exploration à basse priorité |
-| Tests | **692 réussis**, 0 échec, 8 ignorés | `cargo test`, 14 novembre 2026 |
-| Dépendances directes | 4 crates (30 au total) | `windows`, `windows-core`, `regex`, `webview2-com` |
+| Quoi | Valeur |
+|---|---|
+| Toute l'appli | un seul exécutable d'environ **6 Mo** (6 187 520 octets sur le build de l'auteur, 17 décembre 2026) |
+| L'installeur | environ **4 Mo** |
+| Tests automatiques | **2 048** (`cargo test` sur le PC de l'auteur, décembre 2026) |
+| Dossier de 200 000 entrées | listé en **0,9 s** (une seule mesure, novembre 2026) |
+| Index de 2,5 millions d'éléments | environ 4 min 30 s, 110 Mo (novembre 2026) |
 
 ## Dans la suite Space
 
-<details>
-<summary><b>Comment les applications se parlent</b></summary>
+- **SpaceFiles** : vos fichiers. Vous y êtes.
+- [**SpaceNotch**](https://github.com/nicoo-o/SpaceNotch) : la Dynamic Island de Windows 11.
+- [**SpaceHub**](https://github.com/nicoo-o/SpaceHub) : le point de rencontre de la suite.
 
-SpaceFiles dialogue avec les autres applications Space par des tubes nommés réservés à l'utilisateur courant
-(`Eco.<app>.<utilisateur>`, lignes JSON), un manifeste et un fichier de réglages partagé. Aucun port en écoute, aucun compte.
-
-- [**SpaceHub**](https://github.com/nicoo-o/SpaceHub) : le point de rencontre de la suite. Il liste les applications,
-  leurs versions et leur santé, et porte les réglages de thème et de mouvement que SpaceFiles suit.
-- [**SpaceNotch**](https://github.com/nicoo-o/SpaceNotch) : la Dynamic Island de Windows 11. Il peut demander des
-  recherches de fichiers à SpaceFiles, et SpaceFiles lui envoie l'avancement de ses opérations.
-  <kbd>Alt</kbd>+<kbd>Espace</kbd> appartient à SpaceNotch ; c'est pourquoi la palette ici est <kbd>Ctrl</kbd>+<kbd>K</kbd>.
-- Le contrat est écrit dans [`docs/ecosystem/protocol.md`](docs/ecosystem/protocol.md). Le Hub n'est jamais
-  obligatoire, et aucune application n'en lance une autre pour fonctionner.
-
-</details>
+Elles se parlent par des tubes nommés réservés à votre compte, et aucune n'a besoin des autres
+([protocole](docs/ecosystem/protocol.md)).
 
 ## Le compiler soi-même
 
-Windows 11 et une chaîne Rust. Rien d'autre à installer.
+Windows 11 et une chaîne Rust.
 
 ```powershell
-cargo build --release      # target\release\spacefiles.exe
-cargo test                 # environ une demi-minute
-./installer.ps1            # copie l'exe dans %LOCALAPPDATA%\Programs\SpaceFiles, raccourci et icône
+cargo build --release                        # target\release\spacefiles.exe
+cargo test                                   # les tests
+./tools/installeur/construire.ps1            # dist\SpaceFiles-Setup-<version>.exe (demande Inno Setup 6.7)
 ```
-
-Lire [`docs/installation.md`](docs/installation.md) avant de lancer l'installeur : il explique ce qui est écrit
-et comment `desinstaller.ps1` l'enlève (vos données sont gardées sauf demande contraire).
 
 ## Limites connues
 
-- **Pré-version, pas de binaire signé, pas de mise à jour automatique.** L'exe déclenche SmartScreen. WebView2 est facultatif (aperçu HTML seulement).
-- **Le zip est portable : pas d'installeur.** `installer.ps1` ne marche que depuis les sources (raccourci, processus résident, <kbd>Win</kbd>+<kbd>E</kbd>).
-- **Français seulement.** Interface, commentaires et documentation sont en français.
-- SFTP, WebDAV, sauvegarde NAS et MTP sont gelés derrière un réglage `experimental`, désactivé pour un nouveau profil.
-- Non couvert par les vérifications automatiques : tout ce qui demande une vraie souris (survol, menu clic droit, lasso), un second écran à autre DPI, le plein écran.
-- La liste complète, sans l'adoucir, est à la fin de [`CHANGELOG.md`](CHANGELOG.md).
-
-<details>
-<summary><b>Ce que SpaceFiles ne fera pas</b></summary>
-
-- **Pas de compte, pas de service distant** : ni Drive, Dropbox ou iCloud, ni fichier envoyé à un modèle.
-- **Pas de télémétrie, pas de recommandations personnalisées** : le volet « recommandé » de l'Explorateur n'est pas un objectif.
-- **Pas de mise à jour automatique en arrière-plan** : le binaire se remplace à la main.
-- **Pas de moteur d'archives maison** : `tar.exe` couvre zip, tar et 7z dans les deux sens.
-- **Pas de marché d'extensions, pas d'application mobile** : un auteur, un binaire.
-
-</details>
+- Pas signé, donc SmartScreen avertit. Testé sur Windows 11 seulement.
+- Français seulement : interface, commentaires et documentation.
+- SFTP, WebDAV, sauvegarde NAS et MTP sont derrière un réglage `experimental`, désactivé par défaut.
+- WebView2 ne sert qu'à une chose, l'aperçu HTML, et il est facultatif.
+- Les tests automatiques ne couvrent pas ce qui demande une vraie souris, un second écran ou le plein écran.
+- Historique et limites plus anciennes : [`CHANGELOG.md`](CHANGELOG.md).
 
 ## À propos
 
 Fait par une personne, avec beaucoup d'aide d'agents de code ; [`AGENTS.md`](AGENTS.md) est leur règlement, et une
-visite du code correcte pour les humains aussi. Le titre en points est généré par
-[`tools/readme/titre.mjs`](tools/readme/titre.mjs).
-
-[MIT](LICENSE). Les polices de `assets/fonts` gardent leurs propres licences.
+visite du code correcte pour les humains aussi. [MIT](LICENSE). Les polices de `assets/fonts` gardent leurs propres licences.
 
 <p align="center"><sub>Si ce genre d'outil vous plaît, une ⭐ aide les autres à le trouver.</sub></p>

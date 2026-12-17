@@ -1,0 +1,14 @@
+# S5-03 : politique de dependances (cargo-deny). Licences permissives seulement ; les avis de securite, les crates
+# interdites et les sources inconnues sont verifies aussi. Lancer : cargo deny check licenses advisories bans sources
+[licenses]
+allow = ["MIT", "Apache-2.0", "Unicode-3.0", "Unlicense"]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

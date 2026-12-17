@@ -18,6 +18,10 @@ param(
   [string]$DossierEpingles = (Join-Path $env:APPDATA "Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"),
   [string]$DossierDonnees = $env:APPDATA,
   [string]$DossierDonneesLocales = $env:LOCALAPPDATA,
+  # Racine de LocalDumps (HKLM, ecrite par « Activer les rapports de plantage », src/plantages.rs) : parametrable pour les essais
+  [string]$RacineMachine = "HKLM:\SOFTWARE",
+  # Essais seulement : force « avec » / « sans » droits administrateur (sinon : mesure reelle)
+  [ValidateSet("", "oui", "non")][string]$ForcerElevation = "",
   [int]$DelaiFermeture = 5
 )
 $ErrorActionPreference = 'Stop'
@@ -31,6 +35,7 @@ $dossierAncien = Join-Path (Split-Path $DossierInstall) "NothingExplorer"
 $exeAncien = Join-Path $dossierAncien "nothing-explorer.exe"
 $run = "$RacineRegistre\Microsoft\Windows\CurrentVersion\Run"
 $classesDossier = "Folder", "Directory", "Drive"
+$cleDesinstall = "$RacineRegistre\Microsoft\Windows\CurrentVersion\Uninstall\SpaceFiles"
 $ancienWinE = "$RacineRegistre\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}"
 
 # ── Outils ──
@@ -284,6 +289,64 @@ if (Test-Path -LiteralPath $DossierEpingles) {
       Ajouter "fichier" "épingle de la barre des tâches $($f.FullName)" @{ Chemin = $f.FullName } {
         param($d) Test-Path -LiteralPath $d.Chemin
       } { param($d) Retirer-Chemin $d.Chemin $false }
+    } elseif ($f.BaseName -match '(?i)spacefiles|nothing') {
+      # S7-15 : une épingle qui porte notre nom mais vise autre chose n'est pas à nous : on le dit au lieu de se taire
+      [void]$laisses.Add("épingle de la barre des tâches $($f.FullName) (vise $cible : pas à nous)")
+    }
+  }
+}
+
+# 7b. S7-14 : entree « Applications installees » (HKCU), seulement si elle designe notre dossier d'installation
+$locUninstall = Lire-Valeur $cleDesinstall "InstallLocation"
+if ((Test-Path -LiteralPath $cleDesinstall) -and -not ($locUninstall -and (Normaliser $locUninstall) -eq (Normaliser $DossierInstall))) {
+  [void]$laisses.Add("clé $cleDesinstall (son InstallLocation n'est pas $DossierInstall : pas à nous)")
+} else {
+  Ajouter "registre" "clé $cleDesinstall (Applications installées)" @{ Cle = $cleDesinstall } {
+    param($d) Test-Path -LiteralPath $d.Cle
+  } { param($d) Retirer-Chemin $d.Cle $true }
+}
+
+# 7c. S7-08 : minidumps de Windows Error Reporting (src/plantages.rs). La cle est dans HKLM : la retirer exige
+# l'administrateur. Elle n'est a nous que si son DumpFolder est celui que ecrit SpaceFiles. Sans elevation, on ne touche
+# a rien : « LAISSÉ » avec la commande exacte. La cle parente LocalDumps n'est retiree que si SpaceFiles l'a creee
+# (valeur-marque SpaceFilesCreeParent) et si elle est vide ensuite.
+$parentDumps = "$RacineMachine\Microsoft\Windows\Windows Error Reporting\LocalDumps"
+$cleDumps = "$parentDumps\spacefiles.exe"
+$dossierDumps = '%LOCALAPPDATA%\SpaceFiles\plantages'
+function Lire-Valeur-Brute([string]$cle, [string]$nom) {
+  $k = Get-Item -LiteralPath $cle -ErrorAction SilentlyContinue
+  if ($null -eq $k) { return $null }
+  try { return $k.GetValue($nom, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) } finally { $k.Close() }
+}
+function Est-Administrateur {
+  if ($ForcerElevation -eq "oui") { return $true }
+  if ($ForcerElevation -eq "non") { return $false }
+  ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+if (Test-Path -LiteralPath $cleDumps) {
+  $dumpsNous = ([string](Lire-Valeur-Brute $cleDumps "DumpFolder")) -ieq $dossierDumps
+  if (-not $dumpsNous) {
+    [void]$laisses.Add("clé $cleDumps (son DumpFolder n'est pas celui de SpaceFiles : pas à nous)")
+  } elseif (-not (Est-Administrateur)) {
+    $cmdDumps = "Remove-Item -LiteralPath '$cleDumps' -Recurse -Force"
+    # Si SpaceFiles a créé le parent (marque), la commande le retire aussi, mais seulement s'il ne contient plus rien
+    if (Valeur-Existe $cleDumps "SpaceFilesCreeParent") {
+      $cmdDumps += "; if ((@(Get-ChildItem -LiteralPath '$parentDumps').Count -eq 0) -and ((Get-Item -LiteralPath '$parentDumps').ValueCount -eq 0)) { Remove-Item -LiteralPath '$parentDumps' -Force }"
+    }
+    [void]$laisses.Add("clé $cleDumps (rapports de plantage : exige l'administrateur). Pour la retirer, dans PowerShell lancé en administrateur : $cmdDumps")
+  } else {
+    Ajouter "registre" "clé $cleDumps (rapports de plantage)" @{ Cle = $cleDumps; Parent = $parentDumps } {
+      param($d) Test-Path -LiteralPath $d.Cle
+    } {
+      param($d)
+      $marque = Valeur-Existe $d.Cle "SpaceFilesCreeParent"
+      Remove-Item -LiteralPath $d.Cle -Recurse -Force -ErrorAction Stop
+      if ($marque -and (Test-Path -LiteralPath $d.Parent)) {
+        $pk = Get-Item -LiteralPath $d.Parent
+        $vide = ($pk.SubKeyCount -eq 0) -and ($pk.ValueCount -eq 0)
+        $pk.Close()
+        if ($vide) { Remove-Item -LiteralPath $d.Parent -Force -ErrorAction Stop }
+      }
     }
   }
 }
@@ -293,7 +356,7 @@ if (Test-Path -LiteralPath $DossierInstall) {
   $etrangers = @()
   foreach ($f in @(Get-ChildItem -LiteralPath $DossierInstall -Force)) {
     $n = $f.Name.ToLowerInvariant()
-    if (-not $f.PSIsContainer -and ($n -eq "spacefiles.exe" -or $n -like "spacefiles.old*.exe" -or $n -like "spacefiles*.ico" -or $n -like "nothing-explorer*.ico")) {
+    if (-not $f.PSIsContainer -and ($n -eq "spacefiles.exe" -or $n -like "spacefiles.old*.exe" -or $n -like "spacefiles*.ico" -or $n -like "nothing-explorer*.ico" -or $n -in @("third-party.md", "desinstaller.ps1", "miseajour.ps1", "spacefiles-doto.ttf", "license", "ofl-jetbrainsmono.txt", "ofl-doto.txt"))) {
       Ajouter "fichier" "fichier $($f.FullName)" @{ Chemin = $f.FullName } {
         param($d) Test-Path -LiteralPath $d.Chemin
       } { param($d) Retirer-Chemin $d.Chemin $false }
@@ -336,6 +399,13 @@ foreach ($pere in $DossierDonnees, $DossierDonneesLocales) {
     }
   }
 }
+
+# 11. Manifeste d'écosystème de SpaceFiles (QIN-04) : la seule trace laissée côté SpaceNotch et Hub, qui croiraient
+# sinon SpaceFiles encore installé. Seulement ce fichier : jamais shared.json ni les manifestes des autres applications.
+$manifesteEco = Join-Path $DossierDonneesLocales "Eco\apps\spacefiles.json"
+Ajouter "fichier" "manifeste d'écosystème $manifesteEco" @{ Chemin = $manifesteEco } {
+  param($d) Test-Path -LiteralPath $d.Chemin
+} { param($d) Retirer-Chemin $d.Chemin $false }
 
 # ── Affichage du plan ──
 

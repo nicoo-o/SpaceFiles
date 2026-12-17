@@ -77,12 +77,24 @@ pub fn vider(hwnd: HWND) -> bool {
 // Lu dans les fichiers `$I` de `X:\$Recycle.Bin\<SID>` (nom d'origine, taille, date de suppression) sans passer par
 // les objets du Shell ; le contenu lui-même est le fichier `$R` voisin, que l'on ouvre, copie ou prévisualise tel quel.
 
-/// Chemin d'origine (minuscules) → (fichier `$R`, fichier `$I`)
-static REELS: Mutex<Option<std::collections::HashMap<String, (String, String)>>> = Mutex::new(None);
+/// Un élément de la Corbeille : fichier `$R`, fichier `$I`, date de suppression (FILETIME)
+type Reel = (String, String, u64);
+
+/// Chemin d'origine (minuscules) → éléments supprimés de ce chemin, du plus ancien au plus récent. Plusieurs éléments peuvent
+/// partager une origine (supprimer `a.txt`, en recréer un, le supprimer encore) : une simple table les écrasait (QRC5-b).
+type Table = std::collections::HashMap<String, Vec<Reel>>;
+static REELS: Mutex<Option<Table>> = Mutex::new(None);
+
+/// Ajoute un élément à la table en gardant l'ordre par date de suppression
+fn inscrire(table: &mut Table, origine: &str, reel: Reel) {
+    let v = table.entry(origine.to_lowercase()).or_default();
+    v.push(reel);
+    crate::tri::trier_par_cle(v, |r| r.2);
+}
 
 /// Lit un fichier `$I` : taille, date de suppression (FILETIME), chemin d'origine. Versions 1 (Windows 7 à 8) et 2 (10 et 11).
 pub fn analyser_i(o: &[u8]) -> Option<(u64, u64, String)> {
-    let u64_ = |i: usize| o.get(i..i + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
+    let u64_ = |i: usize| o.get(i..i + 8).and_then(|b| <[u8; 8]>::try_from(b).ok()).map(u64::from_le_bytes);
     let (version, taille, date) = (u64_(0)?, u64_(8)?, u64_(16)?);
     let texte = match version {
         1 => o.get(24..)?,
@@ -102,24 +114,45 @@ pub fn lire() -> Vec<crate::dossier::Entree> {
     // Un fil par disque présent : chercher les 26 lettres l'une après l'autre prenait 0,6 s
     let presents = unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() };
     let parts: Vec<_> = std::thread::scope(|s| {
-        let fils: Vec<_> = ('A'..='Z').filter(|l| presents & (1 << (*l as u8 - b'A')) != 0).map(|l| s.spawn(move || lire_disque(l))).collect();
+        // Les lecteurs réseau sont écartés : un lecteur mappé mort bloque `read_dir` pendant des dizaines de secondes
+        // et `scope` attend tous les fils (QX2-c) ; Windows ne tient pas de Corbeille par utilisateur sur un partage
+        let fils: Vec<_> = ('A'..='Z')
+            .filter(|l| presents & (1 << (*l as u8 - b'A')) != 0 && lecteur_a_lire(*l))
+            .map(|l| s.spawn(move || lire_disque(l)))
+            .collect();
         fils.into_iter().filter_map(|f| f.join().ok()).collect()
     });
-    let mut reels = std::collections::HashMap::new();
+    let mut reels = Table::new();
     let mut v = Vec::new();
     for (e, r) in parts {
         v.extend(e);
-        reels.extend(r);
+        for (cle, elements) in r {
+            for el in elements {
+                inscrire(&mut reels, &cle, el);
+            }
+        }
     }
     *REELS.lock().unwrap_or_else(|e| e.into_inner()) = Some(reels);
     v
 }
 
-type Lu = (Vec<crate::dossier::Entree>, std::collections::HashMap<String, (String, String)>);
+/// Vrai si le type de lecteur (`GetDriveTypeW`) peut porter une Corbeille lue sans risque de blocage réseau
+pub fn type_de_lecteur_lisible(genre: u32) -> bool {
+    // Valeurs de GetDriveTypeW : 2 amovible, 3 fixe, 4 réseau, 5 CD (la constante demande une fonctionnalité de plus du crate)
+    genre == 3 || genre == 2
+}
+
+/// `GetDriveTypeW` ne touche pas le réseau : il répond tout de suite, même pour un lecteur mappé mort
+fn lecteur_a_lire(lettre: char) -> bool {
+    let racine = windows::core::HSTRING::from(format!(r"{lettre}:\"));
+    type_de_lecteur_lisible(unsafe { windows::Win32::Storage::FileSystem::GetDriveTypeW(&racine) })
+}
+
+type Lu = (Vec<crate::dossier::Entree>, Table);
 
 /// Corbeille d'un disque
 fn lire_disque(lettre: char) -> Lu {
-    let mut reels = std::collections::HashMap::new();
+    let mut reels = Table::new();
     let mut v = Vec::new();
     {
         let racine = format!(r"{lettre}:\$Recycle.Bin");
@@ -137,8 +170,9 @@ fn lire_disque(lettre: char) -> Lu {
                 let Some((parent, nom)) = origine.rsplit_once('\\') else { continue };
                 let mut e = crate::dossier::entree_fichier(nom, if meta.is_dir() { 0 } else { taille }, date, meta.is_dir());
                 e.ajout = date;
+                e.nuage = crate::dossier::nuage_de_attributs(std::os::windows::fs::MetadataExt::file_attributes(&meta));
                 e.parent = Some(std::sync::Arc::from(parent));
-                reels.insert(origine.to_lowercase(), (chemin_r.to_string_lossy().into_owned(), chemin_i.to_string_lossy().into_owned()));
+                inscrire(&mut reels, &origine, (chemin_r.to_string_lossy().into_owned(), chemin_i.to_string_lossy().into_owned(), date));
                 v.push(e);
             }
         }
@@ -148,26 +182,38 @@ fn lire_disque(lettre: char) -> Lu {
 
 /// Le fichier réel (`$R…`) derrière un élément affiché de la Corbeille
 pub fn reel(origine: &str) -> Option<String> {
-    REELS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&origine.to_lowercase()).map(|x| x.0.clone())
+    REELS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&origine.to_lowercase())?.last().map(|x| x.0.clone())
 }
 
 /// Remet un élément à son emplacement d'origine ; refuse d'écraser quoi que ce soit
 pub fn restaurer(origine: &str) -> Result<(), String> {
-    let (r, i) = REELS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&origine.to_lowercase()).cloned()).ok_or("ELEMENT INTROUVABLE DANS LA CORBEILLE")?;
-    if std::path::Path::new(origine).exists() {
-        return Err(format!("{origine} EXISTE DEJA : RIEN N'EST ECRASE"));
+    // Le plus récemment supprimé d'abord ; les plus anciens restent dans la table pour une restauration suivante (QRC5-b)
+    let (r, i, _) = REELS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&origine.to_lowercase())?.last().cloned()).ok_or("ÉLÉMENT INTROUVABLE DANS LA CORBEILLE")?;
+    // `existe` voit aussi un lien pendant et ne confond pas `a ` avec `a` ; `deplacer_entre_volumes` ne remplace jamais une
+    // cible apparue entre-temps (`fs::rename` l'écrasait : QS3-a) et sait déplacer un dossier d'un disque à l'autre (QFIO3-b)
+    if crate::operations::existe(origine) {
+        return Err(format!("{origine} EXISTE DÉJÀ : RIEN N'EST ÉCRASÉ"));
     }
     if let Some(p) = std::path::Path::new(origine).parent() {
-        std::fs::create_dir_all(p).map_err(|e| format!("DOSSIER D'ORIGINE INACCESSIBLE : {e}"))?;
+        std::fs::create_dir_all(crate::operations::avec_prefixe_long(&p.to_string_lossy())).map_err(|e| format!("DOSSIER D'ORIGINE INACCESSIBLE : {}", crate::operations::message_io(&e)))?;
     }
-    std::fs::rename(&r, origine).map_err(|e| format!("RESTAURATION IMPOSSIBLE : {e}"))?;
-    let _ = std::fs::remove_file(i);
+    crate::operations::deplacer_entre_volumes(&r, origine).map_err(|e| format!("RESTAURATION IMPOSSIBLE : {}", crate::operations::message_io(&e)))?;
+    let _ = std::fs::remove_file(&i);
+    if let Some(v) = REELS.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.get_mut(&origine.to_lowercase())) {
+        v.retain(|x| x.1 != i);
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corbeille_ignore_les_lecteurs_reseau() {
+        assert!(type_de_lecteur_lisible(3) && type_de_lecteur_lisible(2));
+        assert!(!type_de_lecteur_lisible(4) && !type_de_lecteur_lisible(5) && !type_de_lecteur_lisible(0));
+    }
 
     #[test]
     fn restauration_sans_ecraser() {
@@ -178,7 +224,7 @@ mod tests {
         std::fs::write(&r, "contenu").unwrap();
         std::fs::write(&i, "meta").unwrap();
         let (o, cle) = (origine.to_string_lossy().into_owned(), origine.to_string_lossy().to_lowercase());
-        let enregistrer = || REELS.lock().unwrap().get_or_insert_with(Default::default).insert(cle.clone(), (r.to_string_lossy().into_owned(), i.to_string_lossy().into_owned()));
+        let enregistrer = || inscrire(REELS.lock().unwrap().get_or_insert_with(Default::default), &cle, (r.to_string_lossy().into_owned(), i.to_string_lossy().into_owned(), 1));
         enregistrer();
         restaurer(&o).unwrap();
         assert_eq!(std::fs::read_to_string(&origine).unwrap(), "contenu");
@@ -186,9 +232,19 @@ mod tests {
         // Un second élément du même nom ne remplace pas le premier
         std::fs::write(&r, "autre").unwrap();
         enregistrer();
-        assert!(restaurer(&o).unwrap_err().contains("EXISTE DEJA"));
+        assert!(restaurer(&o).unwrap_err().contains("EXISTE DÉJÀ"));
         assert_eq!(std::fs::read_to_string(&origine).unwrap(), "contenu");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn deux_elements_de_meme_origine_restent_atteignables() {
+        let mut t = Table::new();
+        inscrire(&mut t, "C:/X/A.txt", ("r2".into(), "i2".into(), 20));
+        inscrire(&mut t, "c:/x/a.TXT", ("r1".into(), "i1".into(), 10));
+        let v = &t["c:/x/a.txt"];
+        // Les deux sont gardés, du plus ancien au plus récent : le dernier est celui que `restaurer` prend d'abord
+        assert_eq!(v.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["r1", "r2"]);
     }
 
     #[test]

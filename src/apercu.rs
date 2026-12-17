@@ -147,7 +147,17 @@ pub fn charger_galerie(hwnd: HWND, numero: u64, chemin: String, ext: String, pag
     GALERIE.1.notify_one();
     FIL.call_once(|| {
         std::thread::spawn(|| unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::mpsc::{channel, RecvTimeoutError};
+            use std::sync::Arc;
+            use std::time::{Duration, Instant};
+            // Ce fil ne décode plus : il confie chaque demande à un fil de travail et l'attend au plus `DELAI`. Un chemin
+            // réseau coupé ou un décodeur bloqué gelait toute la galerie (QFN8-f) ; le fil bloqué est maintenant abandonné
+            // (il finit seul, ou jamais), et la demande suivante part sur un fil neuf.
+            const DELAI: Duration = Duration::from_secs(20);
+            // Au-delà, les nouvelles demandes sont refusées tout de suite : on n'empile pas des fils sur un disque mort
+            const ABANDONNES_MAX: usize = 4;
+            static ABANDONNES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let mut cache: CachePages = None;
             loop {
                 let demande = {
@@ -158,7 +168,60 @@ pub fn charger_galerie(hwnd: HWND, numero: u64, chemin: String, ext: String, pag
                     g.take()
                 };
                 let Some((fenetre, numero, chemin, ext, page, echelle)) = demande else { continue };
-                let s = image_galerie(&chemin, &ext, page, echelle, &mut cache);
+                let s = if ABANDONNES.load(Ordering::Acquire) >= ABANDONNES_MAX {
+                    SortieGalerie::une(None)
+                } else {
+                    let (tx, rx) = channel::<(SortieGalerie, CachePages)>();
+                    // Qui passe le premier de `fini` (le travailleur en terminant, ou nous en abandonnant) décide : le
+                    // second sait alors si l'autre est déjà passé, d'où un compteur d'abandons sans fuite ni double retrait
+                    let fini = Arc::new(AtomicBool::new(false));
+                    let fini_fil = fini.clone();
+                    let cache_fil = cache.take();
+                    let (c, e) = (chemin.clone(), ext.clone());
+                    let lance = std::thread::Builder::new().name("galerie-travail".into()).spawn(move || {
+                        // Ce corps hérite du bloc `unsafe` du fil : COM en STA propre à ce fil, libéré en sortant ; aucun objet
+                        // COM ne survit à `image_galerie`
+                        let r = {
+                            let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
+                            let mut cache = cache_fil;
+                            let s = image_galerie(&c, &e, page, echelle, &mut cache);
+                            if com {
+                                CoUninitialize();
+                            }
+                            (s, cache)
+                        };
+                        let _ = tx.send(r);
+                        if fini_fil.swap(true, Ordering::AcqRel) {
+                            ABANDONNES.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    });
+                    if lance.is_err() {
+                        SortieGalerie::une(None)
+                    } else {
+                        let debut = Instant::now();
+                        loop {
+                            match rx.recv_timeout(Duration::from_millis(100)) {
+                                Ok((s, c)) => {
+                                    cache = c;
+                                    break s;
+                                }
+                                Err(RecvTimeoutError::Disconnected) => break SortieGalerie::une(None),
+                                Err(RecvTimeoutError::Timeout) => {
+                                    let depassee = GALERIE.0.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+                                    if debut.elapsed() >= DELAI || depassee {
+                                        // Le travailleur n'a peut-être fini qu'à l'instant : on le sait par `fini`
+                                        if !fini.swap(true, Ordering::AcqRel) {
+                                            ABANDONNES.fetch_add(1, Ordering::AcqRel);
+                                            // Cache perdu avec lui. Demande dépassée : sa réponse sera ignorée (numéro périmé) ;
+                                            // délai écoulé : « sans image » plutôt qu'une attente sans fin
+                                            break SortieGalerie::une(None);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
                 let p = Box::into_raw(Box::new(PageGalerie { numero, page: s.page, pages: s.pages, nature: s.nature, image: s.image, echelle }));
                 if PostMessageW(HWND(fenetre as *mut _), WM_GALERIE, WPARAM(0), LPARAM(p as isize)).is_err() {
                     drop(Box::from_raw(p));
@@ -233,7 +296,7 @@ unsafe fn image_galerie(chemin: &str, ext: &str, page: u32, echelle: u32, cache:
     }
     if let Some((t, n)) = pages::hexa(chemin, page) {
         if let Some(img) = texte_image(&t, echelle) {
-            return SortieGalerie { image: Some(encrer(img)), page: page.min(n - 1), pages: n, nature: "OCTETS (HEXADECIMAL)" };
+            return SortieGalerie { image: Some(encrer(img)), page: page.min(n - 1), pages: n, nature: "OCTETS (HEXADÉCIMAL)" };
         }
     }
     SortieGalerie::une(None)
@@ -243,7 +306,10 @@ unsafe fn image_galerie(chemin: &str, ext: &str, page: u32, echelle: u32, cache:
 unsafe fn page_de_texte(chemin: &str, ext: &str, page: u32, echelle: u32, cache: &mut CachePages) -> Option<SortieGalerie> {
     let cle = format!("{chemin}|{}", modifie(chemin));
     if cache.as_ref().is_none_or(|(k, _, _)| *k != cle) {
-        let (v, nature) = pages::pages_de(chemin, ext)?;
+        let (v, nature) = match crate::tableau::lire(chemin, ext) {
+            Some(t) => (t.pages(), "TABLEAU"),
+            None => pages::pages_de(chemin, ext)?,
+        };
         *cache = Some((cle, std::sync::Arc::new(v), nature));
     }
     let (_, v, nature) = cache.as_ref()?;
@@ -314,22 +380,40 @@ unsafe fn texte_image(texte: &str, echelle: u32) -> Option<Image> {
 /// (en défilant vite, ce qui est à l'écran passe avant ce qui l'a quitté)
 pub struct Vignettes {
     file: std::sync::Arc<(std::sync::Mutex<Vec<String>>, std::sync::Condvar)>,
+    /// Levé à la destruction : sans lui, les deux fils attendaient la condition pour toujours (un couple de fils perdu
+    /// par fenêtre qui ferme, QFN8-g)
+    arret: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for Vignettes {
+    fn drop(&mut self) {
+        self.arret.store(true, std::sync::atomic::Ordering::Release);
+        // Le verrou est pris le temps de la notification : un fil entre `while` et `wait` ne peut pas la manquer
+        let _g = self.file.0.lock().unwrap_or_else(|e| e.into_inner());
+        self.file.1.notify_all();
+    }
 }
 
 impl Vignettes {
     pub fn nouveau(hwnd: HWND) -> Self {
+        use std::sync::atomic::Ordering;
         let file = std::sync::Arc::new((std::sync::Mutex::new(Vec::<String>::new()), std::sync::Condvar::new()));
+        let arret = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let fenetre = hwnd.0 as isize;
         for _ in 0..2 {
             let file = file.clone();
+            let arret = arret.clone();
             std::thread::spawn(move || unsafe {
                 let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
                 loop {
                     let chemin = {
                         let (m, cv) = &*file;
                         let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
-                        while g.is_empty() {
+                        while g.is_empty() && !arret.load(Ordering::Acquire) {
                             g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if arret.load(Ordering::Acquire) {
+                            break;
                         }
                         g.pop().unwrap_or_default()
                     };
@@ -339,9 +423,10 @@ impl Vignettes {
                         drop(Box::from_raw(p));
                     }
                 }
+                CoUninitialize();
             });
         }
-        Self { file }
+        Self { file, arret }
     }
 
     /// Ajoute des demandes ; renvoie celles qui ont été oubliées (à redemander si elles reviennent à l'écran)
@@ -394,6 +479,9 @@ pub enum Teinte {
     Gras,
     Lien,
     Discret,
+    /// Marques de mise en page, sans couleur : tableau (pas de retour à la ligne), fin d'un journal (calé en bas)
+    Tableau,
+    Fin,
 }
 
 /// Extensions lues comme du texte
@@ -425,7 +513,7 @@ unsafe fn preparer(numero: u64, chemin: &str, e: Option<&Entree>) -> Apercu {
     let mut a = Apercu { numero, nom, icone: e.map_or(Icone::Dossier, icones::pour), image: None, texte: None, numeroter: false, infos: Vec::new(), teintes: Vec::new() };
     // Lire un fichier pour l'aperçu fait travailler des modules du Shell et des décodeurs : pas dans un dossier non fiable
     if crate::reglages::non_fiable(if e.is_some() { dossier::dossier_de(chemin) } else { chemin }) {
-        a.infos.push(("DOSSIER".into(), "NON FIABLE · APERCU COUPE".into()));
+        a.infos.push(("DOSSIER".into(), "NON FIABLE · APERÇU COUPÉ".into()));
         if let Some(e) = e {
             a.infos.push(("TYPE".into(), icones::nom_type(e).to_string()));
         }
@@ -439,9 +527,13 @@ unsafe fn preparer(numero: u64, chemin: &str, e: Option<&Entree>) -> Apercu {
     };
     a.infos.push(("TYPE".into(), icones::nom_type(e).to_string()));
     match &e.genre {
-        Genre::Disque { libre, total, .. } => {
+        Genre::Disque { indispo: true, .. } => a.infos.push(("ÉTAT".into(), "INDISPONIBLE".into())),
+        Genre::Disque { libre, total, fs, .. } => {
             a.infos.push(("LIBRE".into(), systeme::taille(*libre)));
             a.infos.push(("TOTAL".into(), systeme::taille(*total)));
+            if !fs.is_empty() {
+                a.infos.push(("SYSTÈME".into(), fs.to_uppercase()));
+            }
         }
         Genre::Dossier => infos_dossier(&mut a, chemin),
         Genre::Fichier => {
@@ -480,16 +572,32 @@ unsafe fn preparer(numero: u64, chemin: &str, e: Option<&Entree>) -> Apercu {
             if matches!(e.ext.as_str(), "TTF" | "OTF" | "TTC") && !en_ligne {
                 police(&mut a, chemin);
             }
-            if a.image.is_none() {
+            // Fichier en ligne seulement : ni miniature ni propriétés, les gestionnaires du Shell (Office, PDF) peuvent le
+            // télécharger en entier pour les lire (QFS6-c)
+            if a.image.is_none() && !en_ligne {
                 a.image = miniature(chemin, 520);
             }
             // Archive : son contenu, lu par tar.exe. Une archive tar compressée se lit en entier pour être listée : bornée en taille.
             let tar_compresse = matches!(e.ext.as_str(), "TAR" | "GZ" | "TGZ" | "BZ2" | "TBZ2" | "XZ" | "TXZ" | "ZST");
             if crate::archive::est_archive(&e.ext) && !en_ligne && (!tar_compresse || e.taille <= 200 << 20) {
                 contenu_archive(&mut a, chemin);
+            } else if crate::archive::est_archive(&e.ext) && !en_ligne {
+                // Sans cette ligne la carte restait muette : on dit pourquoi le contenu n'est pas listé (QFN8-h)
+                a.infos.push(("CONTENU".into(), "ARCHIVE > 200 MO · NON LISTE".into()));
             }
             // Fichier seulement en ligne : le lire le téléchargerait, on s'en abstient
-            if a.image.is_none() && TEXTE.contains(&e.ext.as_str()) && !en_ligne {
+            // CSV et JSON tabulaires : en tableau (N27), l'en-tête en couleur
+            // Un fichier en ligne seulement n'est pas ouvert : le lire le téléchargerait
+            if let Some(t) = (!en_ligne && (a.image.is_none() || e.ext == "CSV")).then(|| crate::tableau::lire(chemin, &e.ext)).flatten() {
+                let texte = t.en_texte(0, 60);
+                let entete = texte.lines().next().map_or(0, |l| l.encode_utf16().count() as u32);
+                a.infos.push(("TABLEAU".into(), t.resume()));
+                a.teintes = vec![(0, entete, Teinte::MotCle), (0, 0, Teinte::Tableau)];
+                a.texte = Some(texte);
+                a.image = None;
+                a.numeroter = false;
+            }
+            if a.image.is_none() && a.texte.is_none() && TEXTE.contains(&e.ext.as_str()) && !en_ligne {
                 a.texte = debut_texte(chemin);
                 a.numeroter = e.ext != "MD";
                 if let Some(t) = &a.texte {
@@ -504,7 +612,14 @@ unsafe fn preparer(numero: u64, chemin: &str, e: Option<&Entree>) -> Apercu {
                     }
                 }
             }
-            proprietes(&mut a, chemin);
+            // Fichier de texte qu'on ne peut pas ouvrir (verrou exclusif d'un autre programme, droits) : dire pourquoi la carte
+            // est vide plutôt que de la laisser muette (QFN8-h)
+            if !en_ligne && a.image.is_none() && a.texte.is_none() && TEXTE.contains(&e.ext.as_str()) && std::fs::File::open(chemin).is_err() {
+                a.infos.push(("CONTENU".into(), "FICHIER VERROUILLÉ OU ILLISIBLE".into()));
+            }
+            if !en_ligne {
+                proprietes(&mut a, chemin);
+            }
         }
     }
     a
@@ -540,7 +655,7 @@ fn court(chemin: &str) -> String {
 /// Nom de famille (nameID 1) d'une police TrueType / OpenType, lu dans sa table `name`. Première police d'une collection .ttc.
 fn famille_police(o: &[u8]) -> Option<String> {
     let u16_ = |i: usize| o.get(i..i + 2).map(|b| u16::from_be_bytes([b[0], b[1]]) as usize);
-    let u32_ = |i: usize| o.get(i..i + 4).map(|b| u32::from_be_bytes(b.try_into().unwrap()) as usize);
+    let u32_ = |i: usize| o.get(i..i + 4).and_then(|b| <[u8; 4]>::try_from(b).ok()).map(|b| u32::from_be_bytes(b) as usize);
     let debut = if o.get(..4)? == b"ttcf" { u32_(12)? } else { 0 };
     let tables = u16_(debut + 4)?;
     let table = (0..tables).map(|k| debut + 12 + 16 * k).find(|&e| o.get(e..e + 4) == Some(b"name"))?;
@@ -634,9 +749,12 @@ pub(crate) fn image_de_bitmap(bitmap: &windows::Graphics::Imaging::SoftwareBitma
     if l == 0 || h == 0 {
         return None;
     }
-    let tampon = Buffer::Create(l * h * 4).ok()?;
+    // Pas de `overflow-checks` en release : un produit u32 qui déborde (page PDF géante) donnerait un tampon trop petit
+    // sans bruit. On calcule en u64 et on refuse ce qu'un `Buffer` (u32) ou la mémoire ne peuvent porter (QFN8-i).
+    let octets = u32::try_from(u64::from(l) * u64::from(h) * 4).ok()?;
+    let tampon = Buffer::Create(octets).ok()?;
     image.CopyToBuffer(&tampon).ok()?;
-    let mut pixels = vec![0u8; (l * h * 4) as usize];
+    let mut pixels = vec![0u8; octets as usize];
     DataReader::FromBuffer(&tampon).ok()?.ReadBytes(&mut pixels).ok()?;
     Some(Image { largeur: l, hauteur: h, pixels })
 }
@@ -911,10 +1029,9 @@ fn debut_texte(chemin: &str) -> Option<String> {
     let mut buf = vec![0u8; 6000];
     let n = f.read(&mut buf).ok()?;
     buf.truncate(n);
-    // UTF-16 (fichiers .reg, journaux Windows)
-    let texte = if buf.starts_with(&[0xFF, 0xFE]) {
-        let u: Vec<u16> = buf[2..].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        String::from_utf16_lossy(&u)
+    // UTF-16 petit ou gros-boutiste (fichiers .reg, journaux Windows)
+    let texte = if let Some(t) = pages::utf16_avec_bom(&buf) {
+        t
     } else {
         let b = buf.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&buf);
         if b.iter().take(2000).filter(|&&c| c == 0).count() > 4 {
@@ -998,7 +1115,7 @@ unsafe fn proprietes(a: &mut Apercu, chemin: &str) {
     if let Ok(d) = item.GetUInt64(&PKEY_Media_Duration) {
         if d > 0 {
             let s = d / 10_000_000;
-            a.infos.push(("DUREE".into(), if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }));
+            a.infos.push(("DURÉE".into(), if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }));
         }
     }
 }
@@ -1226,7 +1343,7 @@ startxref
         let c = fichier_test("inconnu.xyz", &octets);
         let s = unsafe { super::image_galerie(&c, "XYZ", 0, 1, &mut None) };
         assert!(s.image.is_some());
-        assert_eq!(s.nature, "OCTETS (HEXADECIMAL)");
+        assert_eq!(s.nature, "OCTETS (HEXADÉCIMAL)");
         assert_eq!(s.pages, 5, "2000 octets = 5 pages de 416 octets");
         // Un fichier texte sans extension connue s'affiche comme du texte, pas en hexadécimal
         let c = fichier_test("notes.zzz", "bonjour\nle monde\n".as_bytes());

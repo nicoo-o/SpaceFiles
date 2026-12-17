@@ -81,9 +81,16 @@ pub fn etat_ouverture(ecoule: u64) -> EtatFenetre {
 
 /// Fermeture, `ecoule` ms après son début : sens inverse, sans dépassement ; `replay` de la maquette, 240 ms en
 /// `cubic-bezier(.4, 0, 1, 1)` (part doucement, finit vite)
+#[cfg(test)]
 pub fn etat_fermeture(ecoule: u64) -> EtatFenetre {
+    etat_fermeture_depuis(ecoule, 1.0)
+}
+
+/// Fermeture qui part de l'avancement `p0` de l'ouverture (1 : fenêtre posée). Une fermeture demandée en pleine ouverture repart
+/// de l'état déjà atteint au lieu de sauter à l'état normal : même courbe et même durée, seule l'amplitude change.
+pub fn etat_fermeture_depuis(ecoule: u64, p0: f32) -> EtatFenetre {
     let x = (ecoule as f32 / FERMETURE_MS as f32).clamp(0.0, 1.0);
-    EtatFenetre::depuis(1.0 - ease_in(x))
+    EtatFenetre::depuis(p0 * (1.0 - ease_in(x)))
 }
 
 /// État à dessiner : `None` = fenêtre normale. `animer` faux (mouvement réduit) : toujours `None`, ouverture et fermeture
@@ -93,10 +100,28 @@ pub fn etat_fenetre(ouverture: Option<u64>, fermeture: Option<u64>, maintenant: 
         return None;
     }
     if let Some(debut) = fermeture {
-        return Some(etat_fermeture(maintenant.saturating_sub(debut)));
+        // Fermeture demandée pendant l'ouverture : elle part de l'état d'ouverture atteint à cet instant
+        let p0 = match ouverture {
+            Some(o) if o <= debut && debut - o < OUVERTURE_MS => ressort((debut - o) as f32 / OUVERTURE_MS as f32),
+            _ => 1.0,
+        };
+        return Some(etat_fermeture_depuis(maintenant.saturating_sub(debut), p0));
     }
     let ecoule = maintenant.saturating_sub(ouverture?);
     (ecoule < OUVERTURE_MS).then(|| etat_ouverture(ecoule))
+}
+
+/// État à dessiner à une image : comme `etat_fenetre`, mais avant le tout premier dessin (`attend`, `ouverture` encore vide) la
+/// fenêtre est cachée. Une fermeture demandée à ce moment part de cet état caché (`p0` = 0) : sans cela `etat_fenetre` la croyait
+/// posée (`p0` = 1) et la fenêtre se montrait pleine un instant avant de disparaître.
+pub fn etat_fenetre_au_dessin(attend: bool, ouverture: Option<u64>, fermeture: Option<u64>, maintenant: u64, animer: bool) -> Option<EtatFenetre> {
+    if attend && animer {
+        return Some(match fermeture {
+            None => etat_ouverture(0),
+            Some(debut) => etat_fermeture_depuis(maintenant.saturating_sub(debut), 0.0),
+        });
+    }
+    etat_fenetre(ouverture, fermeture, maintenant, animer)
 }
 
 /// La fermeture a fini de se jouer : la fenêtre peut se détruire
@@ -235,6 +260,10 @@ struct Deplacement {
     dy: f32,
     debut: u64,
     nouveau: bool,
+    /// Opacité et échelle de départ d'une entrée « nouvelle » : (0, .9) à son arrivée, ou l'état déjà atteint si un autre
+    /// changement interrompt son fondu (elle ne saute pas à 1)
+    op0: f32,
+    ech0: f32,
 }
 
 impl Deplacement {
@@ -248,7 +277,7 @@ impl Deplacement {
         }
         let r = ressort(t.saturating_sub(self.debut) as f32 / self.duree() as f32);
         if self.nouveau {
-            Decalage { dx: 0.0, dy: 0.0, echelle: FLIP_ECHELLE_DEPART + (1.0 - FLIP_ECHELLE_DEPART) * r, opacite: r.clamp(0.0, 1.0) }
+            Decalage { dx: self.dx * (1.0 - r), dy: self.dy * (1.0 - r), echelle: self.ech0 + (1.0 - self.ech0) * r, opacite: (self.op0 + (1.0 - self.op0) * r).clamp(0.0, 1.0) }
         } else {
             Decalage { dx: self.dx * (1.0 - r), dy: self.dy * (1.0 - r), echelle: 1.0, opacite: 1.0 }
         }
@@ -341,12 +370,21 @@ impl Flip {
                 match self.derniere.get(k) {
                     Some(&(ox, oy)) => {
                         let (dx, dy) = (ox - p.0, oy - p.1);
-                        if dx.abs() >= 0.5 || dy.abs() >= 0.5 {
-                            neuf.insert(k.clone(), Deplacement { dx, dy, debut: t, nouveau: false });
+                        // Fondu d'entrée « nouvelle » encore en cours : le nouveau mouvement en part (pas de saut à l'opacité 1)
+                        let reprise = self
+                            .en_cours
+                            .get(k)
+                            .filter(|m| m.nouveau && t < m.debut + m.duree())
+                            .map(|m| m.decalage(t))
+                            .filter(|d| (d.opacite - 1.0).abs() >= 1e-3 || (d.echelle - 1.0).abs() >= 1e-3);
+                        if let Some(d) = reprise {
+                            neuf.insert(k.clone(), Deplacement { dx, dy, debut: t, nouveau: true, op0: d.opacite, ech0: d.echelle });
+                        } else if dx.abs() >= 0.5 || dy.abs() >= 0.5 {
+                            neuf.insert(k.clone(), Deplacement { dx, dy, debut: t, nouveau: false, op0: 1.0, ech0: 1.0 });
                         }
                     }
                     None => {
-                        neuf.insert(k.clone(), Deplacement { dx: 0.0, dy: 0.0, debut: t, nouveau: true });
+                        neuf.insert(k.clone(), Deplacement { dx: 0.0, dy: 0.0, debut: t, nouveau: true, op0: 0.0, ech0: FLIP_ECHELLE_DEPART });
                     }
                 }
             }
@@ -415,6 +453,26 @@ pub const PAGE_FERMETURE_MS: u64 = 160;
 /// Second panneau (F6) : translateX 30 px et fondu, 420 ms au ressort
 pub const SECOND_PANNEAU_MS: u64 = 420;
 pub const SECOND_PANNEAU_DECALAGE: f32 = 30.0;
+/// Sortie du second panneau : même durée que la fermeture de la fenêtre. La valeur redescend depuis l'état du moment (une
+/// réouverture en route repart de là, sans saut).
+pub const SECOND_PANNEAU_SORTIE_MS: u64 = FERMETURE_MS;
+
+/// Faut-il jouer la sortie du second panneau fermé ? Non en mouvement réduit (ou fenêtre réduite) : il disparaît tout de suite
+pub fn sortie_second_voulue(animer: bool) -> bool {
+    animer
+}
+
+/// Côté du panneau qui joue l'animation d'arrivée ou de sortie (vrai : celui de droite). À l'ouverture c'est le panneau de droite ;
+/// à la fermeture c'est le panneau qui part, l'autre que celui qui a le focus : celui de droite si le focus est à gauche, celui
+/// de gauche si le focus est à droite (F6 depuis le panneau de droite). Sans cela les panneaux changeaient de côté pendant la sortie.
+pub fn second_anime_a_droite(sortie: bool, focus_droite: bool) -> bool {
+    !sortie || !focus_droite
+}
+
+/// La sortie du second panneau fermé à l'heure `debut` se joue encore à l'heure `t` (le panneau reste alors dessiné)
+pub fn sortie_second_en_cours(debut: u64, t: u64) -> bool {
+    t < debut + SECOND_PANNEAU_SORTIE_MS
+}
 /// Éléments qui apparaissent en glissant (menu contextuel 260 ms, renommage par lot et formulaire 420 ms, palette 480 ms) :
 /// leur numéro dans `Mouvements::apparus`
 pub const APPARU_MENU: usize = 0;
@@ -582,6 +640,17 @@ impl Survols {
     }
 }
 
+/// Deux plans sont-ils le même reflet d'une image à l'autre ? Par la cible logique quand les deux en ont une (une ligne qui défile
+/// change de rectangle mais pas de cible : son halo la suit au lieu de s'éteindre à l'ancienne place et d'en créer un autre) ;
+/// les bords gauche et droit doivent rester les mêmes, sinon la même cible dans l'autre panneau passerait pour la même. Sans
+/// cible (reflet tardif : menu, conflits, pastilles), le rectangle fait foi comme avant.
+fn meme_reflet(a: &Plan, b: &Plan) -> bool {
+    match (a.cible, b.cible) {
+        (Some(x), Some(y)) => x == y && a.zone.left == b.zone.left && a.zone.right == b.zone.right,
+        _ => a.zone == b.zone,
+    }
+}
+
 /// Reflet qui suit le curseur, avec ses fondus : le reflet courant monte à 1 en 180 ms, ceux qu'on vient de quitter descendent à
 /// 0 à leur dernière place (le centre ne bouge plus) avant de disparaître.
 pub struct Reflets {
@@ -600,7 +669,7 @@ impl Reflets {
             return courant.map(|(p, c)| vec![(p, c, 1.0)]).unwrap_or_default();
         }
         for v in self.vus.iter_mut() {
-            let ici = courant.as_ref().is_some_and(|(p, _)| p.zone == v.0.zone);
+            let ici = courant.as_ref().is_some_and(|(p, _)| meme_reflet(p, &v.0));
             if ici {
                 if let Some((p, c)) = courant {
                     v.0 = p;
@@ -610,7 +679,7 @@ impl Reflets {
             v.2.viser(f32::from(ici), t, REFLET_MS, false);
         }
         if let Some((p, c)) = courant {
-            if !self.vus.iter().any(|v| v.0.zone == p.zone) {
+            if !self.vus.iter().any(|v| meme_reflet(&p, &v.0)) {
                 let mut g = Glisse::avec(Courbe::Ease);
                 g.viser(0.0, t, 0, true);
                 g.viser(1.0, t, REFLET_MS, false);
@@ -696,37 +765,57 @@ pub struct EtatPage {
 }
 
 /// Ouverture, `ecoule` ms après son début : fondu et échelle .97 → 1 au ressort, 380 ms
+#[cfg(test)]
 pub fn etat_page_ouverture(ecoule: u64) -> Option<EtatPage> {
+    etat_page_ouverture_depuis(ecoule, (0.0, 0.97))
+}
+
+/// Ouverture qui part de `(opacité, échelle)` : (0, .97) depuis la page fermée, l'état atteint si elle interrompt une fermeture
+pub fn etat_page_ouverture_depuis(ecoule: u64, (o0, e0): (f32, f32)) -> Option<EtatPage> {
     if ecoule >= PAGE_OUVERTURE_MS {
         return None;
     }
     let p = ressort(ecoule as f32 / PAGE_OUVERTURE_MS as f32);
-    Some(EtatPage { opacite: p.clamp(0.0, 1.0), echelle: 0.97 + 0.03 * p })
+    Some(EtatPage { opacite: (o0 + (1.0 - o0) * p).clamp(0.0, 1.0), echelle: e0 + (1.0 - e0) * p })
 }
 
 /// Fermeture : opacité 1 → 0 et échelle 1 → .98, 160 ms, linéaire
+#[cfg(test)]
 pub fn etat_page_fermeture(ecoule: u64) -> Option<EtatPage> {
+    etat_page_fermeture_depuis(ecoule, (1.0, 1.0))
+}
+
+/// Fermeture qui part de `(opacité, échelle)` : (1, 1) depuis la page posée, l'état atteint si elle interrompt une ouverture
+pub fn etat_page_fermeture_depuis(ecoule: u64, (o0, e0): (f32, f32)) -> Option<EtatPage> {
     if ecoule >= PAGE_FERMETURE_MS {
         return None;
     }
     let x = ecoule as f32 / PAGE_FERMETURE_MS as f32;
-    Some(EtatPage { opacite: 1.0 - x, echelle: 1.0 - 0.02 * x })
+    Some(EtatPage { opacite: o0 * (1.0 - x), echelle: e0 + (0.98 - e0) * x })
 }
 
 /// Où en est la page des Réglages : ouverte ou non au dernier dessin, et depuis quand elle a changé
 pub struct PageAnim {
     ouverte: bool,
     debut: Option<u64>,
+    /// (opacité, échelle) au moment du dernier changement : le mouvement suivant en part, même s'il interrompt l'autre
+    depart: (f32, f32),
 }
 
 impl PageAnim {
     pub fn nouveau() -> PageAnim {
-        PageAnim { ouverte: false, debut: None }
+        PageAnim { ouverte: false, debut: None, depart: (0.0, 0.97) }
     }
 
     /// Une image : la page est affichée (ou non). Un changement démarre le mouvement ; mouvement réduit : aucun.
     pub fn maj(&mut self, ouverte: bool, t: u64, animer: bool) {
         if ouverte != self.ouverte {
+            // Un changement en route repart de l'état affiché à cet instant (pas de saut d'opacité) ; au repos, de l'état du repos
+            self.depart = match self.etat(t) {
+                Some((_, e)) => (e.opacite, e.echelle),
+                None if ouverte => (0.0, 0.97),
+                None => (1.0, 1.0),
+            };
             self.ouverte = ouverte;
             self.debut = animer.then_some(t);
         }
@@ -745,9 +834,9 @@ impl PageAnim {
         let debut = self.debut?;
         let ecoule = t.saturating_sub(debut);
         if self.ouverte {
-            etat_page_ouverture(ecoule).map(|e| (true, e))
+            etat_page_ouverture_depuis(ecoule, self.depart).map(|e| (true, e))
         } else {
-            etat_page_fermeture(ecoule).map(|e| (false, e))
+            etat_page_fermeture_depuis(ecoule, self.depart).map(|e| (false, e))
         }
     }
 
@@ -1203,6 +1292,17 @@ pub struct Morph {
     ferme: Option<u64>,
     source: [f32; 4],
     cible: [f32; 4],
+    /// Départ du mouvement en cours : rectangle, opacité du voile et du contenu au moment où il a commencé. Une ouverture ou une
+    /// fermeture qui en interrompt une autre repart de l'état affiché (pas de saut) ; au repos, du départ habituel.
+    ouv_depart: [f32; 4],
+    ouv_voile: f32,
+    /// Voile au départ de la phase du contenu : 1 en ouverture normale (le voile est déjà plein), l'opacité du moment quand une
+    /// réouverture reprend en pleine fermeture au stade du contenu (sinon il sautait à 1 pendant l'effacement du contenu)
+    ouv_voile_contenu: f32,
+    ouv_contenu: f32,
+    ferme_depart: [f32; 4],
+    ferme_voile: f32,
+    ferme_contenu: f32,
 }
 
 /// Ce que le dessin doit montrer d'un cadre qui se déploie
@@ -1224,45 +1324,118 @@ fn melanger_rect(a: [f32; 4], b: [f32; 4], k: f32) -> [f32; 4] {
 
 impl Morph {
     pub fn nouveau() -> Morph {
-        Morph { present: false, debut: None, ferme: None, source: [0.0; 4], cible: [0.0; 4] }
+        Morph {
+            present: false,
+            debut: None,
+            ferme: None,
+            source: [0.0; 4],
+            cible: [0.0; 4],
+            ouv_depart: [0.0; 4],
+            ouv_voile: 0.0,
+            ouv_voile_contenu: 1.0,
+            ouv_contenu: 0.0,
+            ferme_depart: [0.0; 4],
+            ferme_voile: 1.0,
+            ferme_contenu: 0.0,
+        }
+    }
+
+    /// Ce qui est affiché à l'heure `t` (sans rien modifier) : l'ouverture ou la fermeture en cours, ou le repos
+    fn etat(&self, t: u64) -> EtatMorph {
+        if self.present {
+            let Some(debut) = self.debut else { return EtatMorph { cadre: None, contenu: 1.0, voile: 1.0, visible: true } };
+            let e = t.saturating_sub(debut);
+            if e < MORPH_OUVERTURE_MS {
+                let p = ressort(e as f32 / MORPH_OUVERTURE_MS as f32);
+                return EtatMorph { cadre: Some(melanger_rect(self.ouv_depart, self.cible, p)), contenu: 0.0, voile: melanger(self.ouv_voile, 1.0, p).clamp(0.0, 1.0), visible: true };
+            }
+            if e >= MORPH_OUVERTURE_MS + MORPH_CONTENU_MS {
+                return EtatMorph { cadre: None, contenu: 1.0, voile: 1.0, visible: true };
+            }
+            let k = ease((e - MORPH_OUVERTURE_MS) as f32 / MORPH_CONTENU_MS as f32);
+            return EtatMorph { cadre: None, contenu: melanger(self.ouv_contenu, 1.0, k).clamp(0.0, 1.0), voile: melanger(self.ouv_voile_contenu, 1.0, k).clamp(0.0, 1.0), visible: true };
+        }
+        match self.ferme {
+            Some(debut) if t.saturating_sub(debut) < MORPH_FERMETURE_MS => {
+                let p = ease_standard(t.saturating_sub(debut) as f32 / MORPH_FERMETURE_MS as f32);
+                let voile = (self.ferme_voile * (1.0 - p)).clamp(0.0, 1.0);
+                if self.ferme_contenu > 0.0 {
+                    // Interrompue pendant l'apparition du contenu : il s'efface depuis son opacité du moment
+                    EtatMorph { cadre: None, contenu: (self.ferme_contenu * (1.0 - p)).clamp(0.0, 1.0), voile, visible: true }
+                } else {
+                    EtatMorph { cadre: Some(melanger_rect(self.ferme_depart, self.source, p)), contenu: 0.0, voile, visible: true }
+                }
+            }
+            _ => EtatMorph { cadre: None, contenu: 0.0, voile: 0.0, visible: false },
+        }
     }
 
     /// Une image. `present` : le cadre est affiché. `source` : rectangle d'origine (relu seulement à l'apparition) ; `cible` : sa place.
-    /// Mouvement réduit : apparition et disparition instantanées.
+    /// Mouvement réduit : apparition et disparition instantanées. Une réouverture pendant la fermeture, ou une fermeture pendant
+    /// l'ouverture, part de l'état affiché à cet instant.
     pub fn maj(&mut self, present: bool, source: [f32; 4], cible: [f32; 4], t: u64, animer: bool) -> EtatMorph {
+        // Ouverture finie : le repos
+        if self.present && self.debut.is_some_and(|d| t.saturating_sub(d) >= MORPH_OUVERTURE_MS + MORPH_CONTENU_MS) {
+            self.debut = None;
+        }
         if present && !self.present {
+            let avant = self.etat(t);
             self.source = source;
-            self.debut = animer.then_some(t);
             self.ferme = None;
+            if !animer {
+                self.debut = None;
+            } else if let (true, Some(r)) = (avant.visible, avant.cadre) {
+                self.ouv_depart = r;
+                self.ouv_voile = avant.voile;
+                self.ouv_voile_contenu = 1.0;
+                self.ouv_contenu = 0.0;
+                self.debut = Some(t);
+            } else if avant.visible {
+                // Fermeture au stade du contenu : on reprend à la phase du contenu, depuis son opacité du moment
+                self.ouv_depart = cible;
+                self.ouv_voile = avant.voile;
+                self.ouv_voile_contenu = avant.voile;
+                self.ouv_contenu = avant.contenu;
+                self.debut = Some(t.saturating_sub(MORPH_OUVERTURE_MS));
+            } else {
+                self.ouv_depart = source;
+                self.ouv_voile = 0.0;
+                self.ouv_voile_contenu = 1.0;
+                self.ouv_contenu = 0.0;
+                self.debut = Some(t);
+            }
         } else if !present && self.present {
-            self.ferme = animer.then_some(t);
+            if animer {
+                let en_route = self.debut.is_some();
+                let avant = self.etat(t);
+                match avant.cadre {
+                    Some(r) if en_route => {
+                        self.ferme_depart = r;
+                        self.ferme_contenu = 0.0;
+                    }
+                    _ if en_route => {
+                        self.ferme_depart = self.cible;
+                        self.ferme_contenu = avant.contenu;
+                    }
+                    _ => {
+                        self.ferme_depart = self.cible;
+                        self.ferme_contenu = 0.0;
+                    }
+                }
+                self.ferme_voile = avant.voile;
+                self.ferme = Some(t);
+            } else {
+                self.ferme = None;
+            }
             self.debut = None;
         }
         self.present = present;
         if present {
             self.cible = cible;
-            let Some(debut) = self.debut else { return EtatMorph { cadre: None, contenu: 1.0, voile: 1.0, visible: true } };
-            let e = t.saturating_sub(debut);
-            if e < MORPH_OUVERTURE_MS {
-                let p = ressort(e as f32 / MORPH_OUVERTURE_MS as f32);
-                return EtatMorph { cadre: Some(melanger_rect(self.source, cible, p)), contenu: 0.0, voile: p.clamp(0.0, 1.0), visible: true };
-            }
-            if e >= MORPH_OUVERTURE_MS + MORPH_CONTENU_MS {
-                self.debut = None;
-                return EtatMorph { cadre: None, contenu: 1.0, voile: 1.0, visible: true };
-            }
-            return EtatMorph { cadre: None, contenu: ease((e - MORPH_OUVERTURE_MS) as f32 / MORPH_CONTENU_MS as f32), voile: 1.0, visible: true };
+        } else if self.ferme.is_some_and(|d| t.saturating_sub(d) >= MORPH_FERMETURE_MS) {
+            self.ferme = None;
         }
-        match self.ferme {
-            Some(debut) if t.saturating_sub(debut) < MORPH_FERMETURE_MS => {
-                let p = ease_standard(t.saturating_sub(debut) as f32 / MORPH_FERMETURE_MS as f32);
-                EtatMorph { cadre: Some(melanger_rect(self.cible, self.source, p)), contenu: 0.0, voile: 1.0 - p, visible: true }
-            }
-            _ => {
-                self.ferme = None;
-                EtatMorph { cadre: None, contenu: 0.0, voile: 0.0, visible: false }
-            }
-        }
+        self.etat(t)
     }
 
     pub fn en_cours(&self, t: u64) -> bool {
@@ -1301,7 +1474,9 @@ pub struct VueYeux {
     /// Yeux contents de la palette (`.pe.hp`) : 0 normaux, 1 à 5 DIP de haut (`transition: height .25s`)
     pub contents: f32,
     /// Couleur de départ, couleur d'arrivée et avancement du fondu de l'une à l'autre
-    pub teinte_avant: Teinte,
+    /// Couleur de départ : poids de chaque teinte (rang de `Teinte::rang`, somme 1). Un changement de teinte pendant un fondu part
+    /// du mélange atteint, qui n'est pas une teinte seule.
+    pub depart: [f32; Teinte::NOMBRE],
     pub teinte: Teinte,
     pub fondu: f32,
 }
@@ -1315,7 +1490,7 @@ pub struct Yeux {
     fondu: Glisse,
     /// Lot 15A : yeux contents de la palette (une commande part)
     contents: Glisse,
-    avant: Teinte,
+    depart: [f32; Teinte::NOMBRE],
     teinte: Teinte,
     vu: bool,
     /// Début du clignement en cours (heure de l'horloge de `maintenant_ms`) et s'il est celui, court, de la palette (`peb`, 280 ms)
@@ -1330,7 +1505,7 @@ impl Yeux {
             nuit: Glisse::avec(Courbe::Ease),
             fondu: Glisse::avec(Courbe::Ease),
             contents: Glisse::avec(Courbe::Ease),
-            avant: Teinte::Cyan,
+            depart: Teinte::Cyan.poids(),
             teinte: Teinte::Cyan,
             vu: false,
             clignement: None,
@@ -1369,11 +1544,16 @@ impl Yeux {
         self.nuit.viser(f32::from(nuit), t, YEUX_HAUTEUR_MS, !animer);
         if !self.vu {
             self.vu = true;
-            self.avant = teinte;
+            self.depart = teinte.poids();
             self.teinte = teinte;
             self.fondu.viser(1.0, t, 0, true);
         } else if teinte != self.teinte {
-            self.avant = self.teinte;
+            // La couleur affichée à cet instant (mélange en cours compris) devient le départ du nouveau fondu
+            let k = self.fondu.valeur(t).clamp(0.0, 1.0);
+            let arrivee = self.teinte.poids();
+            for (d, a) in self.depart.iter_mut().zip(arrivee) {
+                *d += (a - *d) * k;
+            }
             self.teinte = teinte;
             self.fondu = Glisse::avec(Courbe::Ease);
             self.fondu.viser(0.0, t, 0, true);
@@ -1394,7 +1574,7 @@ impl Yeux {
             aplatie: self.nuit.valeur(t).clamp(0.0, 1.0),
             clignement,
             contents: self.contents.valeur(t).clamp(0.0, 1.0),
-            teinte_avant: self.avant,
+            depart: self.depart,
             teinte: self.teinte,
             fondu: self.fondu.valeur(t).clamp(0.0, 1.0),
         }
@@ -1868,9 +2048,10 @@ impl Mouvements {
         if present {
             self.second.viser(1.0, t, SECOND_PANNEAU_MS, !animer);
         } else {
-            self.second.viser(0.0, t, 0, true);
+            self.second.viser(0.0, t, SECOND_PANNEAU_SORTIE_MS, !animer);
         }
-        self.second.valeur(t)
+        // Le ressort qui redescend passe un peu sous 0 : le panneau ne recule pas au-delà de son état caché
+        self.second.valeur(t).max(0.0)
     }
 }
 
@@ -1947,7 +2128,22 @@ mod tests {
         assert_eq!(etat_fenetre(Some(0), None, OUVERTURE_MS, true), None, "ouverture finie : plus d'état à dessiner");
         assert_eq!(etat_fenetre(None, None, 5, true), None);
         // La fermeture l'emporte sur une ouverture qui n'aurait pas fini
-        assert_eq!(etat_fenetre(Some(0), Some(100), 100, true), Some(etat_fermeture(0)));
+        // Fermeture demandée en pleine ouverture : elle part de l'état d'ouverture atteint (voir `fermeture_en_pleine_ouverture_sans_saut`)
+        assert_eq!(etat_fenetre(Some(0), Some(100), 100, true), Some(etat_fermeture_depuis(0, ressort(100.0 / OUVERTURE_MS as f32))));
+        assert_eq!(etat_fenetre(Some(0), Some(OUVERTURE_MS), OUVERTURE_MS, true), Some(etat_fermeture(0)), "ouverture finie : départ de l'état normal");
+    }
+
+    #[test]
+    fn fermeture_avant_le_premier_dessin_part_de_la_fenetre_cachee() {
+        // Avant le premier dessin (`attend`), une fermeture demandée ne montre jamais la fenêtre pleine
+        let ferme = etat_fenetre_au_dessin(true, None, Some(100), 100, true).unwrap();
+        assert_eq!(ferme.opacite, 0.0, "cachée à l'instant de la demande, pas posée");
+        assert_eq!(etat_fenetre_au_dessin(true, None, Some(100), 100 + FERMETURE_MS, true).unwrap().opacite, 0.0);
+        // Sans fermeture : l'état d'ouverture du départ ; fenêtre déjà ouverte : fermeture depuis l'état normal (inchangé)
+        assert_eq!(etat_fenetre_au_dessin(true, None, None, 5, true), Some(etat_ouverture(0)));
+        assert_eq!(etat_fenetre_au_dessin(false, None, Some(100), 100, true).unwrap().opacite, 1.0);
+        // Mouvement réduit : jamais d'état
+        assert_eq!(etat_fenetre_au_dessin(true, None, Some(100), 100, false), None);
     }
 
     #[test]
@@ -2418,6 +2614,27 @@ mod tests {
         assert_eq!(r.nombre(), 1);
     }
 
+    /// S6-24 : une ligne qui défile change de rectangle mais pas de cible : un seul reflet, qui la suit
+    #[test]
+    fn reflet_d_une_ligne_qui_defile_garde_sa_cle() {
+        use crate::reflet::planifier;
+        use crate::rendu::rect;
+        let plan = |haut: f32, cible: Cible| Plan { cible: Some(cible), ..planifier(rect(100.0, haut, 120.0, 36.0), 8.0, false, Some((150.0, haut + 10.0)), true).unwrap() };
+        let mut r = Reflets::nouveau();
+        r.maj(Some((plan(100.0, Cible::Ligne(3)), None)), 0, true);
+        let v = r.maj(Some((plan(80.0, Cible::Ligne(3)), None)), 20, true);
+        assert_eq!(v.len(), 1, "pas de halo laissé à l'ancienne place");
+        assert_eq!(v[0].0.zone.top, 80.0, "le halo suit la ligne");
+        // Une autre cible : un second reflet apparaît, le premier s'éteint
+        let v = r.maj(Some((plan(80.0, Cible::Ligne(4)), None)), 40, true);
+        assert_eq!(v.len(), 2);
+        // Sans cible (reflet tardif) : le rectangle fait foi
+        let mut t = Reflets::nouveau();
+        let sans = |haut: f32| Plan { cible: None, ..plan(haut, Cible::Ligne(0)) };
+        t.maj(Some((sans(100.0), None)), 0, true);
+        assert_eq!(t.maj(Some((sans(80.0), None)), 20, true).len(), 2);
+    }
+
     #[test]
     fn reflet_en_mouvement_reduit_sans_fondu() {
         use crate::reflet::planifier;
@@ -2579,9 +2796,12 @@ mod tests {
         assert!(milieu > 0.3, "{milieu}");
         assert_eq!(m.second_panneau(true, 1000 + SECOND_PANNEAU_MS, true), 1.0);
         assert!(!m.en_cours(1000 + SECOND_PANNEAU_MS));
-        // Fermé puis rouvert : il repart de zéro ; mouvement réduit : en place tout de suite
+        // Fermé puis rouvert : il sort en 240 ms puis repart de zéro ; mouvement réduit : en place tout de suite
         m.second_panneau(false, 3000, true);
-        assert_eq!(m.second_panneau(true, 3001, true), 0.0);
+        assert!(m.en_cours(3100), "la sortie se joue");
+        assert_eq!(m.second_panneau(false, 3000 + SECOND_PANNEAU_SORTIE_MS, true), 0.0);
+        assert!(!m.en_cours(3000 + SECOND_PANNEAU_SORTIE_MS));
+        assert_eq!(m.second_panneau(true, 4000, true), 0.0);
         let mut r = Mouvements::nouveau();
         r.second_panneau(false, 0, false);
         assert_eq!(r.second_panneau(true, 10, false), 1.0);
@@ -3083,7 +3303,7 @@ mod tests {
         let mut y = Yeux::nouveau();
         y.maj((0.0, 0.0), false, Teinte::Cyan, 0, true);
         let v = y.maj((0.0, 0.0), true, Teinte::Blanc, 1000, true);
-        assert_eq!((v.aplatie, v.teinte_avant, v.teinte, v.fondu), (0.0, Teinte::Cyan, Teinte::Blanc, 0.0));
+        assert_eq!((v.aplatie, v.depart, v.teinte, v.fondu), (0.0, Teinte::Cyan.poids(), Teinte::Blanc, 0.0));
         let milieu = y.maj((0.0, 0.0), true, Teinte::Blanc, 1100, true);
         assert!(milieu.aplatie > 0.0 && milieu.aplatie < 1.0 && milieu.fondu > 0.0 && milieu.fondu < 1.0);
         // Couleur finie à 200 ms, hauteur à 250 ms
@@ -3274,5 +3494,215 @@ mod tests {
         let mut n = Yeux::nouveau();
         n.cligner_palette(100);
         assert_eq!(n.maj((0.0, 0.0), false, Teinte::Cyan, 150, false).clignement, 0.0);
+    }
+
+    // ── S6-23 : une interruption repart de la valeur du moment, sans saut ──
+
+    /// Écart toléré entre la valeur juste avant et juste après une interruption (une milliseconde de mouvement le dépasse à peine)
+    const SAUT_TOLERE: f32 = 0.03;
+
+    #[test]
+    fn page_ouverture_puis_fermeture_sans_saut_d_opacite() {
+        let mut p = PageAnim::nouveau();
+        p.maj(true, 1000, true);
+        let t = 1000 + PAGE_OUVERTURE_MS / 3;
+        let avant = p.etat(t - 1).unwrap().1;
+        p.maj(false, t, true);
+        let apres = p.etat(t).unwrap().1;
+        assert!((apres.opacite - avant.opacite).abs() < SAUT_TOLERE && (apres.echelle - avant.echelle).abs() < SAUT_TOLERE, "{avant:?} -> {apres:?}");
+        assert!(avant.opacite < 0.999 && avant.opacite > 0.0, "interrompue en route : {avant:?}");
+        // La fermeture finit à l'heure et plus rien ne tourne
+        assert!(p.en_cours(t + PAGE_FERMETURE_MS - 1));
+        assert!(!p.en_cours(t + PAGE_FERMETURE_MS) && !p.sortie_voulue(false, t + PAGE_FERMETURE_MS));
+    }
+
+    #[test]
+    fn page_fermeture_puis_reouverture_sans_saut_d_opacite() {
+        let mut p = PageAnim::nouveau();
+        p.maj(true, 0, true);
+        p.maj(false, 5000, true);
+        let t = 5000 + PAGE_FERMETURE_MS / 2;
+        let avant = p.etat(t - 1).unwrap().1;
+        p.maj(true, t, true);
+        let apres = p.etat(t).unwrap().1;
+        assert!((apres.opacite - avant.opacite).abs() < SAUT_TOLERE && (apres.echelle - avant.echelle).abs() < SAUT_TOLERE, "{avant:?} -> {apres:?}");
+        assert!(!p.en_cours(t + PAGE_OUVERTURE_MS), "ouverte : l'animation s'arrête");
+        // Mouvement réduit : toujours court-circuité
+        p.maj(false, t + 1000, false);
+        assert!(p.etat(t + 1001).is_none());
+    }
+
+    #[test]
+    fn fermeture_en_pleine_ouverture_sans_saut() {
+        let debut = 1000;
+        let t = debut + 150;
+        let avant = etat_fenetre(Some(debut), None, t - 1, true).unwrap();
+        let apres = etat_fenetre(Some(debut), Some(t), t, true).unwrap();
+        assert!((apres.opacite - avant.opacite).abs() < SAUT_TOLERE, "{avant:?} -> {apres:?}");
+        assert!((apres.decalage - avant.decalage).abs() < 1.5 && (apres.echelle - avant.echelle).abs() < SAUT_TOLERE, "{avant:?} -> {apres:?}");
+        assert!(avant.opacite < 0.999, "interrompue en route");
+        // Même durée de fermeture, arrivée à l'état caché, puis la fenêtre peut se détruire
+        let fin = etat_fenetre(Some(debut), Some(t), t + FERMETURE_MS, true).unwrap();
+        assert_eq!((fin.opacite, fin.decalage), (0.0, DECALAGE_DEPART));
+        assert!(fermeture_finie(t, t + FERMETURE_MS));
+        // Mouvement réduit : toujours court-circuité
+        assert_eq!(etat_fenetre(Some(debut), Some(t), t, false), None);
+    }
+
+    #[test]
+    fn cadre_replie_puis_reouvert_sans_saut() {
+        let (source, cible) = ([10.0, 20.0, 100.0, 30.0], [200.0, 100.0, 540.0, 280.0]);
+        let mut m = Morph::nouveau();
+        m.maj(true, source, cible, 1000, true);
+        // Fermeture en pleine ouverture (cadre en route) : le cadre et le voile repartent de leur état
+        let t = 1000 + MORPH_OUVERTURE_MS / 3;
+        let avant = m.maj(true, source, cible, t - 1, true);
+        let apres = m.maj(false, source, cible, t, true);
+        let (ra, rb) = (avant.cadre.unwrap(), apres.cadre.unwrap());
+        for i in 0..4 {
+            assert!((ra[i] - rb[i]).abs() < 8.0, "rect {i} : {ra:?} -> {rb:?}");
+        }
+        assert!((avant.voile - apres.voile).abs() < SAUT_TOLERE, "{avant:?} -> {apres:?}");
+        // Réouverture en pleine fermeture : repart du cadre atteint
+        let t2 = t + MORPH_FERMETURE_MS / 2;
+        let av2 = m.maj(false, source, cible, t2 - 1, true);
+        let ap2 = m.maj(true, source, cible, t2, true);
+        let (r1, r2) = (av2.cadre.unwrap(), ap2.cadre.unwrap());
+        for i in 0..4 {
+            assert!((r1[i] - r2[i]).abs() < 8.0, "rect {i} : {r1:?} -> {r2:?}");
+        }
+        assert!((av2.voile - ap2.voile).abs() < SAUT_TOLERE, "{av2:?} -> {ap2:?}");
+        // Elle va au bout : cadre à sa place, contenu à 1, plus de minuterie
+        let fin = m.maj(true, source, cible, t2 + MORPH_OUVERTURE_MS + MORPH_CONTENU_MS, true);
+        assert_eq!((fin.cadre, fin.contenu, fin.voile), (None, 1.0, 1.0));
+        assert!(!m.en_cours(t2 + MORPH_OUVERTURE_MS + MORPH_CONTENU_MS));
+    }
+
+    #[test]
+    fn cadre_ferme_pendant_l_apparition_du_contenu_sans_saut() {
+        let (source, cible) = ([10.0, 20.0, 100.0, 30.0], [200.0, 100.0, 540.0, 280.0]);
+        let mut m = Morph::nouveau();
+        m.maj(true, source, cible, 1000, true);
+        let t = 1000 + MORPH_OUVERTURE_MS + MORPH_CONTENU_MS / 2;
+        let avant = m.maj(true, source, cible, t - 1, true);
+        assert!(avant.contenu > 0.0 && avant.contenu < 1.0);
+        let apres = m.maj(false, source, cible, t, true);
+        assert!((avant.contenu - apres.contenu).abs() < SAUT_TOLERE, "le contenu ne tombe pas à 0 d'un coup : {avant:?} -> {apres:?}");
+        // Réouverture pendant ce fondu : le contenu repart de son opacité
+        let t2 = t + MORPH_FERMETURE_MS / 3;
+        let av2 = m.maj(false, source, cible, t2 - 1, true);
+        let ap2 = m.maj(true, source, cible, t2, true);
+        assert!((av2.contenu - ap2.contenu).abs() < SAUT_TOLERE, "{av2:?} -> {ap2:?}");
+        // Le voile aussi : il ne saute pas à 1 pendant que le contenu réapparaît, il y monte avec lui
+        assert!(av2.voile < 1.0 && (av2.voile - ap2.voile).abs() < SAUT_TOLERE, "voile : {av2:?} -> {ap2:?}");
+        let mi = m.maj(true, source, cible, t2 + MORPH_CONTENU_MS / 2, true);
+        assert!(mi.voile > ap2.voile && mi.voile < 1.0, "voile en montée : {ap2:?} -> {mi:?}");
+        let fin = m.maj(true, source, cible, t2 + MORPH_CONTENU_MS, true);
+        assert_eq!((fin.cadre, fin.contenu), (None, 1.0));
+        // Fermeture menée jusqu'au bout : disparu
+        m.maj(false, source, cible, 9000, true);
+        m.maj(false, source, cible, 9000 + MORPH_FERMETURE_MS, true);
+        assert!(!m.en_cours(9000 + MORPH_FERMETURE_MS));
+    }
+
+    #[test]
+    fn flip_entree_nouvelle_interrompue_ne_saute_pas_a_l_opacite_1() {
+        let mut f = Flip::nouveau();
+        f.image(&dossier_a(), 30, 0, &trois(["a", "b", "c"]), 1000, true);
+        // d est nouvelle
+        let mut avec_d = trois(["a", "b", "c"]);
+        avec_d.push(("d".into(), (10.0, 90.0)));
+        f.image(&dossier_a(), 30, 1, &avec_d, 1100, true);
+        let t = 1100 + FLIP_NOUVEAU_MS / 3;
+        let avant = f.image(&dossier_a(), 30, 1, &avec_d, t - 1, true)[3];
+        assert!(avant.opacite > 0.0 && avant.opacite < 0.999, "en route : {avant:?}");
+        // Un autre changement arrive : d ne bouge pas de place mais son fondu doit continuer
+        let apres = f.image(&dossier_a(), 30, 2, &avec_d, t, true)[3];
+        assert!((apres.opacite - avant.opacite).abs() < SAUT_TOLERE && (apres.echelle - avant.echelle).abs() < SAUT_TOLERE, "{avant:?} -> {apres:?}");
+        // Elle atteint 1 et le suivi se vide
+        let fin = f.image(&dossier_a(), 30, 2, &avec_d, t + FLIP_NOUVEAU_MS, true);
+        assert!(fin.iter().all(|d| d.est_aucun()));
+        assert_eq!(f.nombre(), 0);
+        assert!(!f.en_cours(t + FLIP_NOUVEAU_MS));
+    }
+
+    #[test]
+    fn yeux_changement_de_teinte_pendant_un_fondu_part_du_melange() {
+        let mut y = Yeux::nouveau();
+        y.maj((0.0, 0.0), false, Teinte::Cyan, 0, true);
+        y.maj((0.0, 0.0), false, Teinte::Blanc, 1000, true);
+        let t = 1000 + YEUX_COULEUR_MS / 2;
+        let avant = y.maj((0.0, 0.0), false, Teinte::Blanc, t - 1, true);
+        assert!(avant.fondu > 0.0 && avant.fondu < 1.0);
+        // Couleur affichée = mélange du départ et de l'arrivée, en poids par teinte
+        let affichee = |v: &VueYeux| -> [f32; Teinte::NOMBRE] {
+            let a = v.teinte.poids();
+            std::array::from_fn(|i| v.depart[i] + (a[i] - v.depart[i]) * v.fondu)
+        };
+        let apres = y.maj((0.0, 0.0), false, Teinte::Ambre, t, true);
+        assert_eq!(apres.fondu, 0.0);
+        for (a, b) in affichee(&avant).iter().zip(affichee(&apres)) {
+            assert!((a - b).abs() < SAUT_TOLERE, "{avant:?} -> {apres:?}");
+        }
+        assert!(apres.depart[Teinte::Cyan.rang()] > 0.0 && apres.depart[Teinte::Blanc.rang()] > 0.0, "le départ garde le mélange, pas la teinte d'arrivée de l'ancien fondu");
+        assert!((apres.depart.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+        // Fin du fondu : couleur d'arrivée pure, plus de minuterie
+        let fin = y.maj((0.0, 0.0), false, Teinte::Ambre, t + YEUX_COULEUR_MS, true);
+        assert_eq!((fin.teinte, fin.fondu), (Teinte::Ambre, 1.0));
+        assert!(!y.en_cours(t + YEUX_COULEUR_MS));
+        // Mouvement réduit : couleur immédiate
+        let r = y.maj((0.0, 0.0), false, Teinte::Doux, t + 5000, false);
+        assert_eq!((r.teinte, r.fondu), (Teinte::Doux, 1.0));
+    }
+
+    #[test]
+    fn sortie_du_second_panneau_gardee_240_ms_puis_lachee() {
+        assert!(sortie_second_voulue(true) && !sortie_second_voulue(false), "mouvement réduit : fermeture immédiate");
+        assert!(sortie_second_en_cours(1000, 1000));
+        assert!(sortie_second_en_cours(1000, 1000 + SECOND_PANNEAU_SORTIE_MS - 1));
+        assert!(!sortie_second_en_cours(1000, 1000 + SECOND_PANNEAU_SORTIE_MS), "finie : le panneau est lâché, la minuterie peut s'arrêter");
+        // Cohérence avec la valeur animée : à la fin de la sortie, plus rien ne tourne
+        let mut m = Mouvements::nouveau();
+        m.second_panneau(true, 0, true);
+        m.second_panneau(true, SECOND_PANNEAU_MS, true);
+        m.second_panneau(false, 5000, true);
+        assert!(m.en_cours(5000 + SECOND_PANNEAU_SORTIE_MS - 1));
+        assert!(!m.en_cours(5000 + SECOND_PANNEAU_SORTIE_MS));
+    }
+
+    #[test]
+    fn second_panneau_sort_en_240_ms_et_se_rouvre_sans_saut() {
+        let mut m = Mouvements::nouveau();
+        m.second_panneau(true, 0, true);
+        assert_eq!(m.second_panneau(true, SECOND_PANNEAU_MS, true), 1.0);
+        let t = 5000;
+        let avant = m.second_panneau(true, t - 1, true);
+        let debut = m.second_panneau(false, t, true);
+        assert!((debut - avant).abs() < SAUT_TOLERE, "la fermeture ne saute pas à 0 : {avant} -> {debut}");
+        let milieu = m.second_panneau(false, t + SECOND_PANNEAU_SORTIE_MS / 4, true);
+        assert!(milieu > 0.0 && milieu < 1.0, "il sort en glissant : {milieu}");
+        // Rouvert en route : repart de la valeur du moment
+        let t2 = t + SECOND_PANNEAU_SORTIE_MS / 2;
+        let av2 = m.second_panneau(false, t2 - 1, true);
+        let ap2 = m.second_panneau(true, t2, true);
+        assert!((av2 - ap2).abs() < SAUT_TOLERE, "{av2} -> {ap2}");
+        assert_eq!(m.second_panneau(true, t2 + SECOND_PANNEAU_MS, true), 1.0);
+        // Fermé jusqu'au bout : 0 et plus de minuterie ; mouvement réduit : tout de suite
+        m.second_panneau(false, 9000, true);
+        assert_eq!(m.second_panneau(false, 9000 + SECOND_PANNEAU_SORTIE_MS, true), 0.0);
+        assert!(!m.en_cours(9000 + SECOND_PANNEAU_SORTIE_MS));
+        m.second_panneau(true, 20000, false);
+        assert_eq!(m.second_panneau(false, 20001, false), 0.0);
+        assert!(!m.en_cours(20001));
+    }
+
+    #[test]
+    fn le_panneau_qui_sort_glisse_vers_son_propre_bord() {
+        // Ouverture : toujours le panneau de droite, quel que soit le focus
+        assert!(second_anime_a_droite(false, false) && second_anime_a_droite(false, true));
+        // Fermeture, focus à gauche : le panneau de droite part
+        assert!(second_anime_a_droite(true, false));
+        // Fermeture, focus à droite : c'est celui de gauche qui part, le survivant reste à droite sans changer de côté
+        assert!(!second_anime_a_droite(true, true));
     }
 }

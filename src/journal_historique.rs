@@ -102,7 +102,7 @@ pub fn ecrire(entrees: &[Entree]) -> String {
 const FORMAT: u32 = 1;
 
 /// (année, mois, jour, heure, minute) de « AAAA-MM-JJ HH:MM[:SS] »
-fn analyser_date(s: &str) -> Option<(i64, i64, i64, i64, i64)> {
+pub(crate) fn analyser_date(s: &str) -> Option<(i64, i64, i64, i64, i64)> {
     let (date, heure) = s.split_once(' ')?;
     let mut d = date.split('-');
     let (a, m, j) = (d.next()?.parse().ok()?, d.next()?.parse().ok()?, d.next()?.parse().ok()?);
@@ -115,7 +115,7 @@ fn analyser_date(s: &str) -> Option<(i64, i64, i64, i64, i64)> {
 }
 
 /// Numéro du jour (calendrier grégorien) pour comparer des dates sans bibliothèque
-fn jours(a: i64, m: i64, j: i64) -> i64 {
+pub(crate) fn jours(a: i64, m: i64, j: i64) -> i64 {
     let a = if m <= 2 { a - 1 } else { a };
     let ere = a.div_euclid(400);
     let annee_ere = a - ere * 400;
@@ -215,16 +215,80 @@ fn charger(j: &mut Journal) {
     j.precharger(anciennes);
 }
 
-/// Écriture atomique (fichier voisin puis renommage) : un arrêt en cours d'écriture laisse l'ancien contenu
+/// Écriture « la dernière gagne » dans un fil à part (ZR-11). Chaque action réécrit tout le fichier (200 lignes au plus) : sur le
+/// fil d'interface, dans `%APPDATA%` qui peut être un partage, une rafale d'actions (renommage en lot, annulations) l'occupait à
+/// chaque fois. Le texte est fabriqué sous le verrou du journal (cohérent), mais déposé ici : si le fil écrit encore, le dépôt
+/// suivant remplace celui qui attend, car un texte plus récent contient déjà tout l'ancien.
+struct Ecriture {
+    attente: Mutex<Option<(std::path::PathBuf, String)>>,
+    /// Un fil d'écriture tourne. Ne change que sous le verrou d'`attente` : un dépôt ne peut pas tomber entre « file vide » et « fil fini ».
+    actif: std::sync::atomic::AtomicBool,
+}
+
+static ECRITURE: Ecriture = Ecriture { attente: Mutex::new(None), actif: std::sync::atomic::AtomicBool::new(false) };
+
+impl Ecriture {
+    /// Dépose `texte` pour `chemin` ; `ecrire` fait l'écriture réelle (injectée pour tester sans disque)
+    fn deposer(&'static self, chemin: std::path::PathBuf, texte: String, ecrire: fn(&std::path::Path, &str)) {
+        use std::sync::atomic::Ordering;
+        let mut a = self.attente.lock().unwrap_or_else(|e| e.into_inner());
+        *a = Some((chemin, texte));
+        if self.actif.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        drop(a);
+        let lance = std::thread::Builder::new().name("historique-ecriture".into()).spawn(move || loop {
+            let mut a = self.attente.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((c, t)) = a.take() else {
+                self.actif.store(false, Ordering::Release);
+                return;
+            };
+            drop(a);
+            ecrire(&c, &t);
+        });
+        if lance.is_err() {
+            // Pas de fil : on écrit ici plutôt que de perdre l'entrée
+            let mut a = self.attente.lock().unwrap_or_else(|e| e.into_inner());
+            let reprise = a.take();
+            self.actif.store(false, Ordering::Release);
+            drop(a);
+            if let Some((c, t)) = reprise {
+                ecrire(&c, &t);
+            }
+        }
+    }
+
+    /// Attend (2 s au plus) la fin de l'écriture en cours : à la fermeture, pour ne pas perdre la dernière action
+    fn attendre(&self) {
+        let fin = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while self.actif.load(std::sync::atomic::Ordering::Acquire) && std::time::Instant::now() < fin {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
+/// À la fermeture de l'application : laisse finir l'écriture de l'historique commencée en fond
+pub fn attendre_ecriture() {
+    ECRITURE.attendre();
+}
+
+fn ecrire_fichier(p: &std::path::Path, texte: &str) {
+    // Deux processus (le résident et une fenêtre élevée) gardent chacun leur copie : le dernier qui écrit gagne, sans fusion, car les
+    // identifiants des entrées sont propres à chaque processus (ils lient l'entrée à sa pile d'annulation). On ne protège que contre
+    // un fichier d'une version plus récente.
+    if crate::atomique::plus_recent_que_connu(p, FORMAT, "journal_historique") {
+        return;
+    }
+    crate::atomique::ecrire_journalise(p, texte.as_bytes(), "journal_historique");
+}
+
+/// Écriture atomique (`atomique::ecrire`, dans un fil à part) : un arrêt en cours d'écriture laisse l'ancien contenu
 fn sauver(j: &Journal) {
     if cfg!(test) {
         return;
     }
     let Some(p) = chemin_fichier() else { return };
-    if crate::atomique::plus_recent_que_connu(&p, FORMAT, "journal_historique") {
-        return;
-    }
-    crate::atomique::ecrire_journalise(&p, ecrire(j.entrees()).as_bytes(), "journal_historique");
+    ECRITURE.deposer(p, ecrire(j.entrees()), ecrire_fichier);
 }
 
 /// Une action de l'utilisateur vient d'entrer dans l'historique : rend l'identifiant qui la lie à la pile d'annulation
@@ -258,6 +322,24 @@ pub fn instantane() -> Vec<Entree> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Une rafale de dépôts ne fait pas une écriture par dépôt, et la dernière est toujours écrite (ZR-11)
+    #[test]
+    fn l_ecriture_en_fond_garde_toujours_la_derniere() {
+        static E: Ecriture = Ecriture { attente: Mutex::new(None), actif: std::sync::atomic::AtomicBool::new(false) };
+        static ECRITS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        fn lente(_: &std::path::Path, t: &str) {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            ECRITS.lock().unwrap().push(t.to_string());
+        }
+        for i in 0..20 {
+            E.deposer(std::path::PathBuf::from("x"), format!("v{i}"), lente);
+        }
+        E.attendre();
+        let v = ECRITS.lock().unwrap();
+        assert_eq!(v.last().map(String::as_str), Some("v19"), "la dernière version est écrite en dernier");
+        assert!(v.len() < 20, "les versions intermédiaires sont fusionnées : {} écritures", v.len());
+    }
 
     fn e(id: u64, quand: &str, libelle: &str, detail: &str, etat: Etat) -> Entree {
         Entree { id, quand: quand.into(), libelle: libelle.into(), detail: detail.into(), etat }

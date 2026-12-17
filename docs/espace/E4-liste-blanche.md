@@ -65,8 +65,9 @@ Un cache de shaders très gros (plusieurs Go) est anormal : il est signalé à l
 
 ## 5. Hors E4 (volontairement)
 
-- Caches de navigateurs, points de restauration, compression NTFS : E15.
-- Caches d'outils de développement (cargo, npm, pip…), `target`, `node_modules`, WSL / Docker : E13.
+- Caches de navigateurs (Edge, Chrome), d'outils (npm, pip, NuGet http, cargo registry cache et src, Gradle caches) : **entrés dans NETTOYAGE le 23/11/2026**, validés par l'auteur (`nettoyage.rs`, 11 modèles).
+- Points de restauration, composants Windows, Docker, disques virtuels : page OUTILS (`outils.rs`, `admin.rs`), chaque action derrière une carte de confirmation ; décisions de l'auteur du 23/11/2026 : les 4 familles voulues, pas de `/ResetBase`, plafond des points de restauration 5 Go.
+- Compression NTFS, `target`, `node_modules` : toujours hors liste.
 - `C:\Windows\Temp`, Windows Update, hibernation, composants Windows : E10 (administrateur).
 - Téléchargements, Bureau, Documents : jamais proposés.
 

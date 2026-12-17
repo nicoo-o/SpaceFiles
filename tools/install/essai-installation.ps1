@@ -85,6 +85,7 @@ function Nouvel-Environnement {
   foreach ($d in $e.Programs, $e.Menu, $e.Epingles, $e.Ailleurs) { New-Item -ItemType Directory -Force $d | Out-Null }
   # Cles qui existent deja sur toute machine : l'installeur ne les cree pas, le desinstalleur ne les retire jamais
   Cle "$($e.Reg)\Microsoft\Windows\CurrentVersion\Run"
+  Cle "$($e.Reg)\Microsoft\Windows\CurrentVersion\Uninstall"
   foreach ($c in "Folder", "Directory", "Drive") { Cle "$($e.Reg)\Classes\$c\shell" }
   [void]$aNettoyer.Add($e)
   $e
@@ -147,7 +148,7 @@ function Parametres($e, [string[]]$en_plus) {
   @("-RacineRegistre", $e.Reg, "-DossierInstall", $e.Install, "-MenuDemarrer", $e.Menu, "-DossierEpingles", $e.Epingles) + $en_plus
 }
 function Param-Des($e, [string[]]$en_plus) {
-  (Parametres $e @()) + @("-DossierDonnees", $e.Roaming, "-DossierDonneesLocales", $e.Local, "-DelaiFermeture", "1") + $en_plus
+  (Parametres $e @()) + @("-DossierDonnees", $e.Roaming, "-DossierDonneesLocales", $e.Local, "-RacineMachine", "$($e.Reg)\Machine", "-DelaiFermeture", "1") + $en_plus
 }
 
 function Lire-Processus-SpaceFiles {
@@ -169,6 +170,11 @@ try {
   $i = Lancer $installeur (Parametres $e @("-SansLancement"))   # mise a jour = relancer l'installeur
   Verifier ($i.Code -eq 0) "installeur (2e passage) : code $($i.Code)`n$($i.Sortie)"
   Verifier (Test-Path -LiteralPath $e.Exe) "l'installeur n'a pas copie l'exe"
+  # S7-14 : entree « Applications installees » et desinstalleur copie a cote de l'exe
+  $u = Get-ItemProperty -LiteralPath "$($e.Reg)\Microsoft\Windows\CurrentVersion\Uninstall\SpaceFiles" -ErrorAction SilentlyContinue
+  Verifier ($null -ne $u -and $u.DisplayName -eq "SpaceFiles" -and $u.InstallLocation -eq $e.Install -and $u.NoModify -eq 1 -and $u.NoRepair -eq 1 -and $u.DisplayVersion -match '^\d+\.\d+\.\d+') "cle Uninstall absente ou incomplete apres l'installation"
+  Verifier ($null -ne $u -and $u.UninstallString -like "*desinstaller.ps1*") "UninstallString ne lance pas desinstaller.ps1"
+  Verifier (Test-Path -LiteralPath (Join-Path $e.Install "desinstaller.ps1")) "l'installeur n'a pas copie desinstaller.ps1"
   Verifier (Test-Path -LiteralPath (Join-Path $e.Menu "SpaceFiles.lnk")) "l'installeur n'a pas cree le raccourci"
   Verifier ((Get-ItemProperty -LiteralPath "$($e.Reg)\Microsoft\Windows\CurrentVersion\Run").SpaceFilesWinE -eq "`"$($e.Exe)`" --resident") "valeur Run SpaceFilesWinE incorrecte apres l'installation"
   Verifier ((Lire-Defaut "$($e.Reg)\Classes\spacefiles\shell\open\command") -eq "`"$($e.Exe)`" `"%1`"") "protocole spacefiles incorrect"
@@ -316,6 +322,26 @@ try {
   Write-Host $r3.Sortie
   Verifier ($r3.Code -eq 2) "D : code $($r3.Code) au lieu de 2 (annule faute de confirmation)"
   Comparer "D : une desinstallation annulee change l'etat" $sd (Photo $d)
+
+  # ═════ Scenario E : minidumps WER (S7-08), cle LocalDumps factice sous la racine machine factice ═════
+  Write-Host "`n== Scenario E : LocalDumps (parent cree par SpaceFiles), sans puis avec elevation =="
+  $f = Nouvel-Environnement
+  Poser-Etranger $f
+  $parentF = "$($f.Reg)\Machine\Microsoft\Windows\Windows Error Reporting\LocalDumps"
+  Valeur "$parentF\spacefiles.exe" "DumpFolder" '%LOCALAPPDATA%\SpaceFiles\plantages'
+  Valeur "$parentF\spacefiles.exe" "SpaceFilesCreeParent" "1"
+  # Sans elevation : rien n'est retire, la commande proposee retire la sous-cle ET le parent (marque presente)
+  $r4 = Lancer $desinstalleur (Param-Des $f @("-Oui", "-ForcerElevation", "non"))
+  Write-Host $r4.Sortie
+  Verifier ($r4.Code -eq 0) "E (sans elevation) : code $($r4.Code)"
+  Verifier (Test-Path -LiteralPath "$parentF\spacefiles.exe") "E : la cle LocalDumps a ete retiree sans elevation"
+  Verifier (($r4.Sortie -match 'LAISS') -and ($r4.Sortie.Replace("`r`n", "").Replace("`n", "") -match [regex]::Escape("Remove-Item -LiteralPath '$parentF' -Force"))) "E : la commande proposee ne retire pas aussi le parent LocalDumps"
+  # Avec elevation simulee : la sous-cle et le parent vide disparaissent
+  $r5 = Lancer $desinstalleur (Param-Des $f @("-Oui", "-ForcerElevation", "oui"))
+  Write-Host $r5.Sortie
+  Verifier ($r5.Code -eq 0) "E (elevation simulee) : code $($r5.Code)"
+  Verifier (-not (Test-Path -LiteralPath "$parentF\spacefiles.exe")) "E : la cle spacefiles.exe est restee"
+  Verifier (-not (Test-Path -LiteralPath $parentF)) "E : le parent LocalDumps cree par SpaceFiles est reste"
 }
 catch {
   [void]$ecarts.Add("exception : $($_.Exception.Message) ($($_.InvocationInfo.ScriptLineNumber))")

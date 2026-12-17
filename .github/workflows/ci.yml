@@ -11,12 +11,19 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
+      # Des tests relisent les sources : un extrait en CRLF (défaut de Git sous Windows) les fait échouer
+      - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
       - name: Compilation (release)
         run: cargo build --release --locked
       - name: Tests
-        run: cargo test --locked
+        # Le TEMP du serveur est un nom court 8.3 (RUNNER~1), que les portes de chemin du nettoyage refusent
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\essais" | Out-Null
+          $env:TEMP = $env:TMP = "$env:RUNNER_TEMP\essais"
+          cargo test --locked
       - name: Clippy (zéro avertissement)
         run: cargo clippy --release --locked -- -D warnings
 
