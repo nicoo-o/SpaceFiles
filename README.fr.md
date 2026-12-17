@@ -175,7 +175,7 @@ On vous demande de lancer un programme venu d'un inconnu. Voici ce qui est vrai,
 
 | Quoi | Valeur |
 |---|---|
-| Toute l'appli | un seul exécutable d'environ **6 Mo** (6 187 520 octets sur le build de l'auteur, 17 décembre 2026) |
+| Toute l'appli | un seul exécutable d'environ **6 Mo** (6 201 856 octets sur le build de l'auteur, 17 décembre 2026) |
 | L'installeur | environ **4 Mo** |
 | Tests automatiques | **2 048** (`cargo test` sur le PC de l'auteur, décembre 2026) |
 | Dossier de 200 000 entrées | listé en **0,9 s** (une seule mesure, novembre 2026) |

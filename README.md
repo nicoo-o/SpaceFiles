@@ -177,7 +177,7 @@ You are asked to run a program from a stranger. Here is what is true, and how to
 
 | What | Value |
 |---|---|
-| The whole app | one executable of about **6 MB** (6,187,520 bytes on the author's build, 17 December 2026) |
+| The whole app | one executable of about **6 MB** (6,201,856 bytes on the author's build, 17 December 2026) |
 | The installer | about **4 MB** |
 | Automated tests | **2,048** (`cargo test` on the author's PC, December 2026) |
 | Folder of 200,000 entries | listed in **0.9 s** (one single measurement, November 2026) |
