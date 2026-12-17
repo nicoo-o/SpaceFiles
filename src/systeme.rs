@@ -294,7 +294,7 @@ fn lancer_bloquant(chemin: &str) -> Option<isize> {
         r = unsafe { ShellExecuteW(HWND::default(), PCWSTR::null(), PCWSTR(w.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
         if r.0 as isize <= 32 {
             crate::journal::operation("OUVRIR ÉCHEC", &format!("code {} : {chemin}", r.0 as isize));
-            crate::journal::ecrire(crate::journal::Niveau::Erreur, "systeme", &format!("ShellExecute a echoue (code {}) : {}", r.0 as isize, crate::journal::nom_seul(&chemin)));
+            crate::journal::ecrire(crate::journal::Niveau::Erreur, "systeme", &format!("ShellExecute a echoue (code {}) : {}", r.0 as isize, crate::journal::nom_seul(chemin)));
             return Some(r.0 as isize);
         }
     }

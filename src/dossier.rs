@@ -869,7 +869,7 @@ pub(crate) fn plier_avec_origine(s: &str) -> (Vec<char>, Vec<usize>) {
     for (i, c) in s.chars().enumerate() {
         let avant = z.len();
         plier_car(c, &mut z);
-        origine.extend(std::iter::repeat(i).take(z.len() - avant));
+        origine.extend(std::iter::repeat_n(i, z.len() - avant));
     }
     (z, origine)
 }

@@ -1,30 +1,30 @@
-[?9001h[?1004h[?25l[2J[m[H]0;Administrateur : C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe[?25h]133;D;0\]133;A\]9;9;C:\Users\utilisateur\Desktop\projet perso code\nothing-explorer\[31m [34m///nothing-explorer [33mon  main ≢ [31m ?9 ~4[33m
+[?9001h[?1004h[?25l[2J[m[H]0;Administrateur : C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe[?25h]133;D;0\]133;A\]9;9;C:\Users\invit\Desktop\projet perso code\nothing-explorer\[31m [34m///nothing-explorer [33mon  main ≢ [31m ?9 ~4[33m
 13:51:20 [32m❯ ]133;B\[m[?25l[93mecho [37mun
 [?25h[mun
-]133;D;0\]133;A\]9;9;C:\Users\utilisateur\Desktop\projet perso code\nothing-explorer\[31m
+]133;D;0\]133;A\]9;9;C:\Users\invit\Desktop\projet perso code\nothing-explorer\[31m
  [34m///nothing-explorer [33mon  main ≢ [31m ?9 ~4[33m
 13:51:21 [32m❯ ]133;B\[m[?25l[93mcmd [37m/c exit [97m3
-[?25h[m]133;D;3\]133;A\]9;9;C:\Users\utilisateur\Desktop\projet perso code\nothing-explorer\[31m
+[?25h[m]133;D;3\]133;A\]9;9;C:\Users\invit\Desktop\projet perso code\nothing-explorer\[31m
  [34m///nothing-explorer [33mon  main ≢ [31m ?9 ~4[33m
 13:51:23 [32m❯ ]133;B\[m[?25l[93mGet-Item [37mnexistepas
-[?25h[m[38;5;9mGet-Item : Impossible de trouver le chemin d'accès «C:\Users\utilisateur\Desktop\projet perso [m[38;5;9m
+[?25h[m[38;5;9mGet-Item : Impossible de trouver le chemin d'accès «C:\Users\invit\Desktop\projet perso [m[38;5;9m
 code\nothing-explorer\nexistepas», car il n'existe pas.
 Au caractère Ligne:1 : 1
 + Get-Item nexistepas
 + ~~~~~~~~~~~~~~~~~~~
-    + CategoryInfo          : ObjectNotFound: (C:\Users\utilisateur\...orer\nexistepas:String) [Get-Item], ItemNotFoundExcep 
+    + CategoryInfo          : ObjectNotFound: (C:\Users\invit\...orer\nexistepas:String) [Get-Item], ItemNotFoundExcep 
    tion
     + FullyQualifiedErrorId : PathNotFound,Microsoft.PowerShell.Commands.GetItemCommand
  
-[m]133;D;1\]133;A\]9;9;C:\Users\utilisateur\Desktop\projet perso code\nothing-explorer\[31m
+[m]133;D;1\]133;A\]9;9;C:\Users\invit\Desktop\projet perso code\nothing-explorer\[31m
  [34m///nothing-explorer [33mon  main ≢ [31m ?9 ~4[33m
 13:51:24 [32m❯ ]133;B\[m
-]133;D;3\]133;A\]9;9;C:\Users\utilisateur\Desktop\projet perso code\nothing-explorer\[31m
+]133;D;3\]133;A\]9;9;C:\Users\invit\Desktop\projet perso code\nothing-explorer\[31m
  [34m///nothing-explorer [33mon  main ≢ [31m ?9 ~4[33m
 13:51:26 [32m❯ ]133;B\[m[?25l[93mWrite-Output [37mdeux trois[m
 deux
 trois
-[?25h]133;D;0\]133;A\]9;9;C:\Users\utilisateur\Desktop\projet perso code\nothing-explorer\[31m
+[?25h]133;D;0\]133;A\]9;9;C:\Users\invit\Desktop\projet perso code\nothing-explorer\[31m
  [34m///nothing-explorer [33mon  main ≢ [31m ?9 ~4[33m
 13:51:27 [32m❯ ]133;B\[m[?25l[93mcls
 [?25h[?25l[m[31m[H[K[33m
@@ -85,9 +85,9 @@ trois
 [K
 [K
 [K
-[K[H[?25h]133;D;0\]133;A\]9;9;C:\Users\utilisateur\Desktop\projet perso code\nothing-explorer\[31m [34m///nothing-explorer [33mon  main ≢ [31m ?9 ~4[33m
+[K[H[?25h]133;D;0\]133;A\]9;9;C:\Users\invit\Desktop\projet perso code\nothing-explorer\[31m [34m///nothing-explorer [33mon  main ≢ [31m ?9 ~4[33m
 13:51:29 [32m❯ ]133;B\[m[?25l[93mecho [37mquatre[m
 quatre
-[?25h]133;D;0\]133;A\]9;9;C:\Users\utilisateur\Desktop\projet perso code\nothing-explorer\[31m
+[?25h]133;D;0\]133;A\]9;9;C:\Users\invit\Desktop\projet perso code\nothing-explorer\[31m
  [34m///nothing-explorer [33mon  main ≢ [31m ?9 ~4[33m
 13:51:30 [32m❯ ]133;B\[m[?9001l[?1004l

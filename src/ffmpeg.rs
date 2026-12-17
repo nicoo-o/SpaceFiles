@@ -395,14 +395,14 @@ pub fn en_cours() -> bool {
 pub fn fermeture_deja_refusee() -> bool {
     let deja = FERMETURE_REFUSEE.swap(true, Ordering::SeqCst);
     if !deja {
-        REFUS_MS.store(crate::mouvement::maintenant_ms() as u64, Ordering::SeqCst);
+        REFUS_MS.store(crate::mouvement::maintenant_ms(), Ordering::SeqCst);
     }
     deja
 }
 
 /// La question « fermez encore » est à l'écran : un pourcentage ne doit pas l'effacer aussitôt
 pub fn question_de_fermeture_affichee() -> bool {
-    FERMETURE_REFUSEE.load(Ordering::SeqCst) && (crate::mouvement::maintenant_ms() as u64).saturating_sub(REFUS_MS.load(Ordering::SeqCst)) < DUREE_QUESTION_MS
+    FERMETURE_REFUSEE.load(Ordering::SeqCst) && crate::mouvement::maintenant_ms().saturating_sub(REFUS_MS.load(Ordering::SeqCst)) < DUREE_QUESTION_MS
 }
 
 /// Demande l'arrêt du téléchargement (rien de partiel ne reste) ; `false` s'il n'y en a pas

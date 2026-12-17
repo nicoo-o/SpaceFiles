@@ -744,7 +744,7 @@ pub(crate) unsafe fn regler_declencheurs(hwnd: HWND) {
     if voulu {
         // SetTimer sur un id existant le remplace : on ne ré-arme que si besoin
         if !DECLENCHEURS_ARMES.load(Ordering::Relaxed) {
-            DECLENCHEURS_ARMES.store(armer_minuterie(hwnd, MINUTERIE_DECLENCHEURS, PERIODE_MS as u32), Ordering::Relaxed);
+            DECLENCHEURS_ARMES.store(armer_minuterie(hwnd, MINUTERIE_DECLENCHEURS, PERIODE_MS), Ordering::Relaxed);
         }
     } else if DECLENCHEURS_ARMES.swap(false, Ordering::Relaxed) {
         let _ = KillTimer(hwnd, MINUTERIE_DECLENCHEURS);

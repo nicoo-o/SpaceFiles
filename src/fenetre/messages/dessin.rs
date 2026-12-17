@@ -138,7 +138,7 @@ pub(crate) unsafe fn bras_paint(hwnd: HWND, _msg: u32, _wparam: WPARAM, _lparam:
             apercu: f.apercu.as_ref(),
             apercu_depuis: f.apercu_demande_le.map(|t| t.elapsed()),
             apercu_numero: f.apercu_numero,
-            terminal: f.terminaux.get(f.terminal_actif).filter(|_| !f.app.emplacement.est_page()).map(|p| rendu::VueTerminal { panneau: &**p, focus: f.terminal_focus, onglets: dossiers_terminal, actif: f.terminal_actif, journal: f.terminal_journal.then_some(&f.terminal_operations[..]), ligne: if f.terminal_journal { None } else { p.vue_ligne(&f.historique_terminal) } }),
+            terminal: f.terminaux.get(f.terminal_actif).filter(|_| !f.app.emplacement.est_page()).map(|p| rendu::VueTerminal { panneau: p, focus: f.terminal_focus, onglets: dossiers_terminal, actif: f.terminal_actif, journal: f.terminal_journal.then_some(&f.terminal_operations[..]), ligne: if f.terminal_journal { None } else { p.vue_ligne(&f.historique_terminal) } }),
             page: (f.app.emplacement == Emplacement::Reglages).then_some(VuePage { lignes: &lignes, page: &f.page, focus_clavier: f.focus_clavier }),
             espace: (f.app.emplacement == Emplacement::Espace).then_some(rendu::VueEspace {
                 etat: &f.espace,

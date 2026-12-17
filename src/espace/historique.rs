@@ -154,7 +154,8 @@ fn decoder_corps(mut o: &[u8]) -> Option<Historique> {
         // Les octets sont pris avant toute allocation : un nombre mensonger n'en provoque aucune
         let corps = prendre(&mut o, k * 8)?;
         let mut releves = Vec::with_capacity(k);
-        for mut bloc in corps.chunks_exact(8) {
+        for bloc in corps.as_chunks::<8>().0 {
+            let mut bloc: &[u8] = bloc;
             let r = Releve { t: u32_de(&mut bloc)?, libre: u32_de(&mut bloc)? };
             if r.libre > total || releves.last().is_some_and(|p: &Releve| p.t >= r.t) {
                 return None;
@@ -291,7 +292,7 @@ pub fn relever(chemin: &Path, mesures: &[Mesure], maintenant: u32, espacement: u
     }
     let Some(mut h) = lu else { return HEURE_S };
     if enregistrer(&mut h, mesures, maintenant, espacement) {
-        let _ = crate::atomique::ecrire_journalise(chemin, &encoder(&h), "historique");
+        crate::atomique::ecrire_journalise(chemin, &encoder(&h), "historique");
     }
     echeance(&h, mesures, maintenant)
 }
@@ -404,7 +405,8 @@ pub fn prevision(r: &[Releve], maintenant: u32) -> Option<u32> {
         sxx += dx * dx;
     }
     let pente = sxy / sxx;
-    if !(pente < 0.0) {
+    // `is_nan` à part : une pente incalculable ne doit pas donner de prévision
+    if pente.is_nan() || pente >= 0.0 {
         return None;
     }
     let reste = d.libre as f64 / -pente;

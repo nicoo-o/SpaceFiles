@@ -1252,7 +1252,7 @@ pub fn noter_visite(r: &mut Reglages, dossier: &str) {
 pub fn frequents_visibles(liste: &[String], existe: impl Fn(&str) -> bool, n: usize) -> Vec<String> {
     let mut v: Vec<(u32, &str)> = liste.iter().filter_map(|x| frequent_lu(x)).collect();
     // Tri stable : l'ordre de la liste (le plus récent d'abord) départage les égalités
-    v.sort_by(|a, b| b.0.cmp(&a.0));
+    v.sort_by_key(|x| std::cmp::Reverse(x.0));
     v.into_iter().map(|x| x.1).filter(|d| existe(d)).take(n).map(str::to_string).collect()
 }
 
@@ -1282,7 +1282,7 @@ fn enregistrer_dans(c: &std::path::Path, r: &Reglages, illisible: bool) {
     }
     // Un fichier écrit par une version plus récente n'est jamais écrasé : il contient peut-être des clés que cette
     // version ne sait pas relire, donc les réécrire les ferait disparaître
-    let existant = std::fs::read_to_string(&c).ok();
+    let existant = std::fs::read_to_string(c).ok();
     match existant.as_deref().map(format_du_texte) {
         Some(Some(v)) if v > FORMAT => {
             crate::journal::ecrire(crate::journal::Niveau::Erreur, "reglages", &format!("format {v} plus récent que {FORMAT} : réglages non enregistrés, mettre SpaceFiles à jour"));
@@ -1292,14 +1292,14 @@ fn enregistrer_dans(c: &std::path::Path, r: &Reglages, illisible: bool) {
         Some(None) if existant.as_deref().is_some_and(|t| !t.trim().is_empty()) => {
             let copie = c.with_file_name("reglages.avant-format.toml");
             if !copie.exists() {
-                let _ = std::fs::copy(&c, copie);
+                let _ = std::fs::copy(c, copie);
             }
         }
         _ => {}
     }
     // Écriture atomique commune (temporaire unique, sync_all, renommage vérifié) : après une coupure de courant,
     // le fichier est l'ancien ou le nouveau, jamais un fichier vide ; un échec est journalisé
-    crate::atomique::ecrire_journalise(&c, ecrire(r).as_bytes(), "reglages");
+    crate::atomique::ecrire_journalise(c, ecrire(r).as_bytes(), "reglages");
 }
 
 /// Version du format du fichier de réglages. À monter quand une clé change de sens ou disparaît (pas quand on en ajoute :
@@ -1495,9 +1495,8 @@ fn lire(texte: &str) -> Reglages {
     // Un fichier retouché dans le Bloc-notes ou PowerShell 5.1 porte un BOM (U+FEFF) que `trim` ne retire pas : la
     // première clé (ou un `[[stockage]]` en tête) était ignorée et revenait à sa valeur par défaut
     let texte = texte.strip_prefix('\u{FEFF}').unwrap_or(texte);
-    let mut r = Reglages::default();
     // Un fichier qui existe est celui d'un utilisateur déjà là : pas de visite, sauf si le fichier dit le contraire
-    r.visite_vue = true;
+    let mut r = Reglages { visite_vue: true, ..Default::default() };
     let mut stockage: Option<Stockage> = None;
     let mut cle_experimental = false;
     for ligne in texte.lines() {

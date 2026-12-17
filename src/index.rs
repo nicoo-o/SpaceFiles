@@ -977,7 +977,7 @@ fn texte_utf16(octets: &[u8]) -> Option<String> {
         [0xFE, 0xFF, r @ ..] => (r, false),
         _ => return None,
     };
-    let u: Vec<u16> = reste.chunks_exact(2).map(|p| if petit { u16::from_le_bytes([p[0], p[1]]) } else { u16::from_be_bytes([p[0], p[1]]) }).collect();
+    let u: Vec<u16> = reste.as_chunks::<2>().0.iter().map(|p| if petit { u16::from_le_bytes([p[0], p[1]]) } else { u16::from_be_bytes([p[0], p[1]]) }).collect();
     Some(String::from_utf16_lossy(&u))
 }
 

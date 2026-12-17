@@ -1128,7 +1128,7 @@ pub(crate) fn heure_creation_processus(pid: u32) -> Option<u64> {
         let (mut creation, mut sortie, mut noyau, mut utilisateur) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
         let ok = GetProcessTimes(h, &mut creation, &mut sortie, &mut noyau, &mut utilisateur).is_ok();
         let _ = CloseHandle(h);
-        ok.then(|| ((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64)
+        ok.then_some(((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64)
     }
 }
 
@@ -1146,7 +1146,7 @@ pub(crate) fn creation_notee(contenu: &str) -> Option<u64> {
 /// Le propriétaire d'un marqueur tourne-t-il encore ? Pid vivant ET, si l'heure de création est notée, même heure : un autre
 /// processus qui a repris le pid n'est pas le propriétaire. Heure inconnue d'un côté ou de l'autre : on se fie au pid seul.
 pub(crate) fn proprietaire_vivant(pid: u32, creation_notee: Option<u64>) -> bool {
-    processus_vivant(pid) && creation_notee.map_or(true, |c| heure_creation_processus(pid).map_or(true, |actuelle| actuelle == c))
+    processus_vivant(pid) && creation_notee.is_none_or(|c| heure_creation_processus(pid).is_none_or(|actuelle| actuelle == c))
 }
 
 /// Le fichier est-il plus vieux que `AGE_ORPHELIN_MAX` ? (date de dernière écriture ; inconnue = non)

@@ -1,5 +1,7 @@
 // SpaceFiles : fenêtre principale (Win32 natif, sans bordure, fond noir opaque)
 #![windows_subsystem = "windows"]
+// clippy 1.99 réclame `const` sur des `thread_local!` qui le portent déjà (faux positif sous Windows)
+#![allow(clippy::missing_const_for_thread_local)]
 // Choix assumés (audit du 14/11, phase 5) : les fonctions de dessin Direct2D reçoivent le contexte, la
 // géométrie et les couleurs en paramètres séparés plutôt qu'en structure à construire à chaque image ; les types
 // de retour des API Win32 sont longs ; les variantes d'énumérations reprennent le vocabulaire de l'interface.

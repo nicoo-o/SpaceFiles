@@ -849,6 +849,10 @@ mod tests {
             std::fs::write(&chemin, &doc).expect("écriture de codecs-audio-detectes.md");
             return;
         }
+        // Version publiée sur GitHub : docs/ui n'en fait pas partie, il n'y a rien à comparer
+        if !chemin.parent().is_some_and(|d| d.exists()) {
+            return;
+        }
         let lu = std::fs::read_to_string(&chemin).expect("docs/ui/codecs-audio-detectes.md absent : `$env:SPACEFILES_REGENERER_CODECS=1; cargo test --release codecs_audio_detectes`");
         assert!(lu.contains("WAV"), "le document ne liste pas WAV");
         detecter();

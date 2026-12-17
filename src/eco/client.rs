@@ -540,7 +540,7 @@ fn se_connecter(nom_tube: &str, attendu: &ExeAttendu, fin: Instant) -> Result<Tu
 /// suivant sans attendre. Un serveur non fiable sur un nom (imposteur) est refusé SANS rien lui envoyer, et l'autre nom est
 /// encore essayé (le vrai serveur n'a peut-être pu prendre que celui-là). Un délai épuisé met fin à la recherche. Si aucun nom
 /// ne répond : `NonFiable` si l'un l'était, sinon `Absent`. Rend aussi le nom qui a répondu.
-fn se_connecter_a_un_nom<'a>(cible: &'a Cible, fin: Instant) -> Result<(Tube, &'a str), Issue> {
+fn se_connecter_a_un_nom(cible: &Cible, fin: Instant) -> Result<(Tube, &str), Issue> {
     let mut refus = Issue::Absent;
     for nom in cible.noms() {
         match se_connecter(nom, &cible.attendu, fin) {

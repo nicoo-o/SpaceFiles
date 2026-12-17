@@ -529,7 +529,7 @@ fn surveiller_eleve_encore_vivant(processus: windows::Win32::Foundation::HANDLE)
 /// `hwnd` : fenêtre propriétaire de l'invite UAC (0 = aucune).
 pub fn lancer_eleve(a: Admin, hwnd: isize) -> Issue {
     use std::os::windows::io::AsRawHandle;
-    use windows::core::{Error, HRESULT, HSTRING};
+    use windows::core::{HRESULT, HSTRING};
     use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
     use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
@@ -593,7 +593,7 @@ pub fn lancer_eleve(a: Admin, hwnd: isize) -> Issue {
     }
     if let Err(e) = lance {
         finir_lecteur(lecteur);
-        return if e.code() == HRESULT::from_win32(1223) { Issue::Refuse } else { Issue::Echec(Error::from(e).message()) };
+        return if e.code() == HRESULT::from_win32(1223) { Issue::Refuse } else { Issue::Echec(e.message()) };
     }
     if info.hProcess.is_invalid() {
         finir_lecteur(lecteur);

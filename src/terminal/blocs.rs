@@ -46,7 +46,7 @@ impl Bloc {
 
     /// Une commande a été lancée dans ce bloc (une invite restée vide n'en est pas une)
     pub fn lance(&self) -> bool {
-        self.depart.is_some() && self.commande.as_deref().map_or(true, |c| !c.trim().is_empty())
+        self.depart.is_some() && self.commande.as_deref().is_none_or(|c| !c.trim().is_empty())
     }
 
     /// Lignes de sortie (sous la ligne de la saisie) : `None` tant que le bloc est ouvert
@@ -166,7 +166,7 @@ impl Blocs {
         let texte = vt.texte_ligne(lig);
         if est_invite(&texte) && col >= texte.chars().count() {
             let ligne = vt.lignes_ecoulees() + vt.historique_len() as u64 + lig as u64;
-            if self.liste.back().map_or(true, |b| b.debut != ligne) {
+            if self.liste.back().is_none_or(|b| b.debut != ligne) {
                 return self.invite(ligne, maintenant);
             }
         }

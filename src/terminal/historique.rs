@@ -36,12 +36,12 @@ fn identifiants_dans_adresse(bas: &str) -> bool {
 
 /// Un mot qui finit par `_pat` (`GITHUB_PAT`) : jeton d'accès personnel ; `_path` ne doit pas être écarté
 fn variable_pat(bas: &str) -> bool {
-    bas.match_indices("_pat").any(|(i, m)| bas[i + m.len()..].chars().next().map_or(true, |c| !c.is_alphanumeric()))
+    bas.match_indices("_pat").any(|(i, m)| bas[i + m.len()..].chars().next().is_none_or(|c| !c.is_alphanumeric()))
 }
 
 fn jeton_connu(bas: &str) -> bool {
     PREFIXES_JETONS.iter().any(|p| {
-        bas.match_indices(p).any(|(i, _)| bas[..i].chars().next_back().map_or(true, |c| !c.is_alphanumeric()))
+        bas.match_indices(p).any(|(i, _)| bas[..i].chars().next_back().is_none_or(|c| !c.is_alphanumeric()))
     })
 }
 

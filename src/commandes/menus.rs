@@ -654,7 +654,7 @@ fn sous_menu_chemin(unc: bool) -> Choix {
 fn sous_menu_ouvrir_ici() -> Option<Choix> {
     let profil = crate::profil::actuel();
     let v: Vec<Choix> = crate::idees::programmes_presents().into_iter().map(Commande::OuvrirIci).filter(|c| crate::profil::commande_visible(profil, *c)).map(|c| Choix::Commande(c, false)).collect();
-    (!v.is_empty()).then(|| Choix::Sous("OUVRIR ICI DANS", v))
+    (!v.is_empty()).then_some(Choix::Sous("OUVRIR ICI DANS", v))
 }
 
 /// Clic droit, Maj+F10, touche Menu : menu Nothing sur la liste ; menu de Windows ailleurs ou avec Maj.

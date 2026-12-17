@@ -122,10 +122,10 @@ fn disques_wsl() -> Vec<Poste> {
 pub fn mesurer_postes(admin: Option<&Mesures>) -> Vec<Poste> {
     let lecteur = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
     let mut v = Vec::new();
-    let hiber = admin.and_then(|m| m.hibernation).or_else(|| taille_fichier(&format!("{lecteur}\\hiberfil.sys")));
+    let hiber = admin.and_then(|m| m.hibernation).or_else(|| taille_fichier(format!("{lecteur}\\hiberfil.sys")));
     v.push(Poste { libelle: "Hibernation (hiberfil.sys)".into(), octets: hiber, conseil: "Réductible ou supprimable par `powercfg /h /type reduced` ou `/h off` (perd le démarrage rapide ou l'hibernation) : à décider" });
-    v.push(Poste { libelle: "Fichier d'échange (pagefile.sys)".into(), octets: taille_fichier(&format!("{lecteur}\\pagefile.sys")), conseil: "Géré par Windows ; à ne réduire que par les réglages système" });
-    v.push(Poste { libelle: "Fichier d'échange des applis (swapfile.sys)".into(), octets: taille_fichier(&format!("{lecteur}\\swapfile.sys")), conseil: "Géré par Windows" });
+    v.push(Poste { libelle: "Fichier d'échange (pagefile.sys)".into(), octets: taille_fichier(format!("{lecteur}\\pagefile.sys")), conseil: "Géré par Windows ; à ne réduire que par les réglages système" });
+    v.push(Poste { libelle: "Fichier d'échange des applis (swapfile.sys)".into(), octets: taille_fichier(format!("{lecteur}\\swapfile.sys")), conseil: "Géré par Windows" });
     v.push(Poste { libelle: "Points de restauration".into(), octets: admin.and_then(|m| m.restauration), conseil: "Réductible dans Protection du système ; non mesuré sans l'administrateur (touche M)" });
     v.push(Poste { libelle: "Magasin de composants Windows (WinSxS)".into(), octets: admin.and_then(|m| m.composants), conseil: "`DISM /Online /Cleanup-Image /StartComponentCleanup` le réduit sans casser Windows ; jamais de suppression à la main" });
     for (l, var, sous) in CACHES_DEV {

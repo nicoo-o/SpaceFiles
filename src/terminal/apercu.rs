@@ -252,7 +252,7 @@ pub fn analyser(ligne: &str, dossier: &str) -> Apercu {
     let premier = t.split_whitespace().next().unwrap_or("");
     let enchaine = enchaine(t);
     if !est_commande_suppression(premier) {
-        if enchaine && t.split(['&', '|', ';', '\n', '\r']).any(|seg| est_commande_suppression(seg.trim_start().split_whitespace().next().unwrap_or(""))) {
+        if enchaine && t.split(['&', '|', ';', '\n', '\r']).any(|seg| est_commande_suppression(seg.split_whitespace().next().unwrap_or(""))) {
             return Apercu::Impossible("la ligne enchaîne plusieurs commandes dont une supprime".into());
         }
         return Apercu::Aucun;

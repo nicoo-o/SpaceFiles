@@ -1248,7 +1248,7 @@ pub const DELAI_GRACE_APERCU: std::time::Duration = std::time::Duration::from_mi
 
 /// L'aperçu à dessiner : celui de la demande en cours, ou l'ancien pendant le délai de grâce (ou avant le départ de la demande).
 /// Sans cela, après un premier aperçu le volet gardait l'élément précédent sans jamais afficher « … » ni l'indisponibilité.
-pub(crate) fn apercu_a_montrer<'a>(apercu: Option<&'a Apercu>, numero_voulu: u64, depuis: Option<std::time::Duration>) -> Option<&'a Apercu> {
+pub(crate) fn apercu_a_montrer(apercu: Option<&Apercu>, numero_voulu: u64, depuis: Option<std::time::Duration>) -> Option<&Apercu> {
     apercu.filter(|a| a.numero == numero_voulu || depuis.is_none_or(|d| d < DELAI_GRACE_APERCU))
 }
 

@@ -93,7 +93,7 @@ impl Filtre {
                 return false;
             }
         }
-        self.regex.as_ref().map_or(true, |r| r.is_match(fi.nom))
+        self.regex.as_ref().is_none_or(|r| r.is_match(fi.nom))
     }
 }
 

@@ -154,7 +154,7 @@ pub fn decider(c: &Config, m: &Mesure) -> Option<Declencheur> {
     if !c.actif() || m.plein_ecran || m.occupe || m.pret_present || m.preparation_en_cours {
         return None;
     }
-    let calme = m.depuis_derniere_auto_s.map_or(true, |s| s >= INTERVALLE_AUTO_S);
+    let calme = m.depuis_derniere_auto_s.is_none_or(|s| s >= INTERVALLE_AUTO_S);
     if c.seuil && calme && m.pct_disque.is_some_and(|p| crate::eco::disque::doit_alerter(p, c.seuil_pct)) {
         return Some(Declencheur::Seuil);
     }

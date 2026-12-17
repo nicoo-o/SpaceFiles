@@ -460,6 +460,8 @@ pub(crate) struct Fenetre {
     /// Panneau terminal intégré (bouton `>_` du chemin ou Ctrl+Alt+T) : un panneau par onglet (T4a), chacun avec son shell ;
     /// vide = panneau fermé. Fermer un onglet détruit son panneau (et tue sa session), aucun shell ne tourne tant que le
     /// panneau est fermé
+    // En boîte : un panneau est gros, ouvrir ou fermer un onglet ne doit pas déplacer les autres
+    #[allow(clippy::vec_box)]
     pub(crate) terminaux: Vec<Box<crate::terminal::panneau::Panneau>>,
     /// Rang de l'onglet affiché dans `terminaux` (toujours valide quand la liste n'est pas vide)
     pub(crate) terminal_actif: usize,

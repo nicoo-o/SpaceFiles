@@ -222,7 +222,7 @@ pub(crate) unsafe fn basculer_terminal(hwnd: HWND, f: &mut Fenetre) {
 fn annoncer_onglets_ecartes(f: &mut Fenetre) {
     if f.terminal_ecartes > 0 {
         let n = f.terminal_ecartes;
-        f.app.annoncer(&format!("{n} ONGLET{} RÉSEAU NON ROUVERT{} (SESSION CONSERVÉE)", if n > 1 { "S" } else { "" }, if n > 1 { "S" } else { "" }), true);
+        f.app.annoncer(format!("{n} ONGLET{} RÉSEAU NON ROUVERT{} (SESSION CONSERVÉE)", if n > 1 { "S" } else { "" }, if n > 1 { "S" } else { "" }), true);
     }
 }
 

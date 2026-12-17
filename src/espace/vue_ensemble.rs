@@ -168,7 +168,7 @@ impl VueEnsemble {
         let Some(s) = self.sante.as_mut() else { return };
         s.echantillonner();
         self.secondes = self.secondes.wrapping_add(1);
-        if self.secondes % PERIODE_LECTURE == 0 {
+        if self.secondes.is_multiple_of(PERIODE_LECTURE) {
             self.rafraichir_lecture();
         }
     }
@@ -407,8 +407,8 @@ pub fn ligne_texte(t: Tuile, s: &Echantillonneur) -> String {
         },
         Tuile::Memoire => match s.memoire_courante {
             Some(m) => format!(
-                "Mémoire {} %, utilisée {} sur {}, cache {}, libre {}",
-                format!("{:.0}", m.pourcent_utilisee()),
+                "Mémoire {:.0} %, utilisée {} sur {}, cache {}, libre {}",
+                m.pourcent_utilisee(),
                 octets(m.utilisee),
                 octets(m.total),
                 octets(m.cache),

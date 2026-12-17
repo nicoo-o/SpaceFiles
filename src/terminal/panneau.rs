@@ -460,11 +460,10 @@ impl Panneau {
                 return false;
             }
         }
-        if matches!(e, Evenement::Mouvement(_)) {
-            if self.derniere_case_souris == Some((col, rangee)) {
+        if matches!(e, Evenement::Mouvement(_))
+            && self.derniere_case_souris == Some((col, rangee)) {
                 return false;
             }
-        }
         let Some(octets) = souris::encoder(&self.vt.modes(), e, col, rangee, ctrl, alt) else { return false };
         // Même case mémorisée pour un appui : le glissement qui suit ne renvoie pas la case de l'appui
         self.derniere_case_souris = Some((col, rangee));

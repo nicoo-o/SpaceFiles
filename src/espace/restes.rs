@@ -27,7 +27,7 @@ fn nom_interdit(n: &str) -> bool {
 
 /// Racines sous lesquelles un dossier peut être proposé (profil de l'utilisateur, Program Files, ProgramData)
 fn racines() -> Vec<PathBuf> {
-    ["LOCALAPPDATA", "APPDATA", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"].iter().filter_map(|v| std::env::var_os(v)).map(PathBuf::from).collect()
+    ["LOCALAPPDATA", "APPDATA", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"].iter().filter_map(std::env::var_os).map(PathBuf::from).collect()
 }
 
 /// Garde : le dossier est un **enfant direct** d'une racine permise, sans `..`, d'un nom permis

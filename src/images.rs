@@ -372,7 +372,7 @@ unsafe fn sur_fond_blanc(usine: &IWICImagingFactory, source: &IWICBitmapSource, 
     let mut tampon = tampon_zero(l as usize * h as usize * 4)?;
     conv.CopyPixels(std::ptr::null(), l * 4, &mut tampon)?;
     let mut transparent = false;
-    for px in tampon.chunks_exact_mut(4) {
+    for px in tampon.as_chunks_mut::<4>().0 {
         let a = px[3] as u32;
         if a < 255 {
             transparent = true;
@@ -747,6 +747,10 @@ mod tests {
             std::fs::write(&chemin, &doc).expect("écriture de codecs-detectes.md");
             return;
         }
+        // Version publiée sur GitHub : docs/ui n'en fait pas partie, il n'y a rien à comparer
+        if !chemin.parent().is_some_and(|d| d.exists()) {
+            return;
+        }
         let lu = std::fs::read_to_string(&chemin).expect("docs/ui/codecs-detectes.md absent : `$env:SPACEFILES_REGENERER_CODECS=1; cargo test --release codecs_detectes`");
         assert!(lu.contains("png") && lu.contains("jpg"), "le document ne liste ni PNG ni JPEG");
     }
@@ -866,6 +870,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// Les machines de GitHub (Windows Server) déclarent l'encodeur HEIF sans avoir le moteur HEVC : l'encodage y échoue.
+    /// Toléré là seulement ; sur un PC ordinaire l'échec reste une faute.
+    fn heif_sans_moteur(t: Traitement) -> bool {
+        std::env::var_os("GITHUB_ACTIONS").is_some() && matches!(t, Traitement::Vers(k) if CANDIDATS[k].nom == "HEIF")
+    }
+
     fn dossier_d_essai(nom: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("ne-{nom}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -887,7 +897,14 @@ mod tests {
         let mut tous = rangs.iter().map(|&k| (Traitement::Vers(k), CANDIDATS[k].ext_sortie)).collect::<Vec<_>>();
         tous.push((Traitement::Jpg, "jpg"));
         for (t, ext) in tous {
-            let ImageTraitee { cree: sortie, fond_blanc: fond, .. } = traiter_detail(&chemin, t, None).unwrap_or_else(|e| panic!("{t:?} : {e}"));
+            let ImageTraitee { cree: sortie, fond_blanc: fond, .. } = match traiter_detail(&chemin, t, None) {
+                Ok(r) => r,
+                Err(e) if heif_sans_moteur(t) => {
+                    eprintln!("HEIF non vérifié sur cette machine : {e}");
+                    continue;
+                }
+                Err(e) => panic!("{t:?} : {e}"),
+            };
             assert!(sortie.ends_with(&format!("test.{ext}")), "{sortie}");
             assert_ne!(sortie, chemin);
             assert!(std::fs::metadata(&sortie).unwrap().len() > 0, "{t:?} : fichier vide");
@@ -970,7 +987,11 @@ mod tests {
         assert!(basse < haute, "qualité 40 : {basse} o, qualité 95 : {haute} o");
         // HEIF et JXR acceptent la même option quand ce PC les écrit
         for k in rangs_proposes().into_iter().filter(|&k| matches!(CANDIDATS[k].nom, "HEIF" | "JXR")) {
-            traiter_detail(png.to_str().unwrap(), Traitement::Vers(k), Some(40)).unwrap_or_else(|e| panic!("{} : {e}", CANDIDATS[k].nom));
+            match traiter_detail(png.to_str().unwrap(), Traitement::Vers(k), Some(40)) {
+                Ok(_) => {}
+                Err(e) if heif_sans_moteur(Traitement::Vers(k)) => eprintln!("HEIF non vérifié sur cette machine : {e}"),
+                Err(e) => panic!("{} : {e}", CANDIDATS[k].nom),
+            }
         }
         let _ = std::fs::remove_dir_all(&d);
     }

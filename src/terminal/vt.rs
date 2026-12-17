@@ -617,7 +617,7 @@ impl Etat {
         if let Some(ligne) = self.ecran.get_mut(l) {
             let n = n.min(cols.saturating_sub(k));
             if k <= ligne.len() {
-                ligne.splice(k..k, std::iter::repeat(Cellule::vide(bg)).take(n));
+                ligne.splice(k..k, std::iter::repeat_n(Cellule::vide(bg), n));
             }
             ligne.truncate(cols);
         }
@@ -649,7 +649,7 @@ impl Etat {
         let Some(ligne) = self.ecran.get_mut(l) else { return };
         for i in 0..ligne.len() {
             let orpheline = match ligne[i].largeur {
-                2 => ligne.get(i + 1).map_or(true, |s| s.largeur != 0),
+                2 => ligne.get(i + 1).is_none_or(|s| s.largeur != 0),
                 0 => i == 0 || ligne[i - 1].largeur != 2,
                 _ => false,
             };

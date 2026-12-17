@@ -133,7 +133,7 @@ impl Echantillonneur {
         self.reseau_emis.pousser(debit.map(|d| d.1));
 
         // Espace des lecteurs : le choisi à chaque relevé, la synthèse de tous de temps en temps.
-        if self.ticks % PERIODE_SYNTHESE == 0 {
+        if self.ticks.is_multiple_of(PERIODE_SYNTHESE) {
             self.actualiser_lecteurs();
         }
         self.ticks = self.ticks.wrapping_add(1);

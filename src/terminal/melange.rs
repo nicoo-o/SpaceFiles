@@ -239,7 +239,7 @@ fn sans_chaines(t: &str) -> String {
         let c = car[i];
         if c == '"' || c == '\'' {
             if let Some(fin) = (i + 1..car.len()).find(|&j| car[j] == c) {
-                sortie.extend(std::iter::repeat(' ').take(fin - i + 1));
+                sortie.extend(std::iter::repeat_n(' ', fin - i + 1));
                 i = fin + 1;
                 continue;
             }

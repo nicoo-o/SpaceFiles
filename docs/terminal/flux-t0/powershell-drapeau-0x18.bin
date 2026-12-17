@@ -1,5 +1,5 @@
-[?9001h[?1004h[?25l[2J[m[H]0;Administrateur : C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe[?25hPS C:\Users\utilisateur\Desktop\projet perso code\nothing-explorer> [?25l[93mf[?25h[m[92mfunction [37mprompt { [36m"[37m$([char][97m27[37m)[36m]133;A[37m$([char][97m27[37m)[36m\[37m$([char][97m27[37m)[36m]9;9;[37m$([92m$PWD[37m.[97mPath[37m)$([char][97m27[37m)[36m\PS [37m$([92m$PWD[37m.[97mPath[37m)[36m> " [37m}
-[m]133;A\]9;9;C:\Users\utilisateur\Desktop\projet perso code\nothing-explorer\PS C:\Users\utilisateur\Desktop\projet perso code\nothing-explorer> [93mcd [37m\
+[?9001h[?1004h[?25l[2J[m[H]0;Administrateur : C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe[?25hPS C:\Users\invit\Desktop\projet perso code\nothing-explorer> [?25l[93mf[?25h[m[92mfunction [37mprompt { [36m"[37m$([char][97m27[37m)[36m]133;A[37m$([char][97m27[37m)[36m\[37m$([char][97m27[37m)[36m]9;9;[37m$([92m$PWD[37m.[97mPath[37m)$([char][97m27[37m)[36m\PS [37m$([92m$PWD[37m.[97mPath[37m)[36m> " [37m}
+[m]133;A\]9;9;C:\Users\invit\Desktop\projet perso code\nothing-explorer\PS C:\Users\invit\Desktop\projet perso code\nothing-explorer> [93mcd [37m\
 >> 
 [m]133;A\]9;9;C:\\PS C:\> [93mWrite-Host [36m'bonjour' [90m-ForegroundColor [37mGreen
 >> 

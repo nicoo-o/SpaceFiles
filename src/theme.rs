@@ -1412,6 +1412,10 @@ pub(crate) mod tests {
             std::fs::write(&chemin, &attendu).expect("écriture du tableau de contraste");
             return;
         }
+        // Version publiée sur GitHub : docs/ui n'en fait pas partie, il n'y a rien à comparer
+        if !chemin.parent().is_some_and(|d| d.exists()) {
+            return;
+        }
         let lu = std::fs::read_to_string(&chemin).unwrap_or_default().replace("\r\n", "\n");
         assert!(lu == attendu, "docs/ui/contraste.md ne correspond plus au code : le régénérer avec `$env:SPACEFILES_REGENERER_CONTRASTE=1; cargo test --release tableau_de_contraste`");
     }
