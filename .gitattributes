@@ -1,1 +1,3 @@
 graphify-out/graph.json merge=graphify
+# Flux de terminal enregistrés, rejoués octet par octet par les tests : git ne doit pas toucher à leurs fins de ligne
+docs/terminal/**/*.bin -text
