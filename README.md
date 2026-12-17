@@ -1,65 +1,110 @@
 <p align="right"><b>English</b> · <a href="README.fr.md">Français</a></p>
 
+<img src="docs/readme/v3/titre-en.svg" alt="SpaceFiles. The file explorer Windows should have had." width="100%">
+
 <p align="center">
-  <img src="docs/readme/v2-banniere-en.png" alt="SpaceFiles. Fast. Dark. Precise. The app window, on a demo folder." width="100%">
+  <a href="https://github.com/nicoo-o/SpaceFiles/releases/latest/download/SpaceFiles-Setup.exe"><img src="docs/readme/v3/bouton-en.svg" alt="Download SpaceFiles for Windows 11, free" width="420"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/nicoo-o/SpaceFiles/releases/latest/download/SpaceFiles-Setup.exe"><img src="docs/readme/v2-bouton-en.png" alt="Download SpaceFiles for Windows 11" width="460"></a>
+  <sub>Windows 11 · 4 MB · open source · no account · no ads · interface in French for now · <a href="https://github.com/nicoo-o/SpaceFiles/releases/latest">portable version</a></sub>
 </p>
+
+<img src="docs/readme/v3/film-en.webp" alt="SpaceFiles in action: photo quick look, search, dual pane, disk map" width="100%">
+
+<br><br>
+
+<img src="docs/readme/v3/section-double-en.svg" alt="F6. Two folders, side by side." width="100%">
+
+<img src="docs/readme/v3/double-panneau-en.webp" alt="F6 opens a second pane, four photos go from one folder to the other with F5" width="100%">
+
+<br><br>
+
+<img src="docs/readme/v3/section-recherche-en.svg" alt="Ctrl+K. Type a few letters, it's found." width="100%">
+
+<img src="docs/readme/v3/recherche-en.webp" alt="Ctrl+K, type a folder name, Enter: the folder is open" width="100%">
+
+<br><br>
+
+<img src="docs/readme/v3/section-apercu-en.svg" alt="Space. Look without opening." width="100%">
+
+<img src="docs/readme/v3/apercu-en.webp" alt="Space shows a photo full size, the arrow keys move to the next one" width="100%">
+
+<p align="center">And when you need a terminal, it opens in the right folder already: <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>T</kbd></p>
+
+<img src="docs/readme/v3/terminal-en.webp" alt="Ctrl+Alt+T opens a terminal under the file list, in the current folder" width="100%">
+
+<br><br>
+
+<img src="docs/readme/v3/section-place-en.svg" alt="What is filling up my PC?" width="100%">
+
+<img src="docs/readme/v3/carte-du-disque-en.webp" alt="The disk map: go into Videos, then see file types and the biggest files" width="100%">
+
+<br><br>
+
+<img src="docs/readme/v3/grille-en.svg" alt="Also: Ctrl+Z, tabs, a 4 MB installer, dark or light theme, no ads, account or tracking, duplicate finder, batch rename." width="100%">
+
+<br><br>
+
+<img src="docs/readme/v3/etapes-en.svg" alt="Ready in 30 seconds: download, double-click, it's yours." width="100%">
 
 <p align="center">
-  <sub>Free · open source · no telemetry · interface in French · <a href="https://github.com/nicoo-o/SpaceFiles/releases/latest">portable version</a></sub>
+  <a href="https://github.com/nicoo-o/SpaceFiles/releases/latest/download/SpaceFiles-Setup.exe"><img src="docs/readme/v3/bouton-en.svg" alt="Download SpaceFiles for Windows 11, free" width="420"></a>
 </p>
 
 <br>
 
-<img src="docs/readme/v2-titre-en-01.png" alt="01 Dual pane (F6)" width="100%">
-
-Two folders side by side in one window. <kbd>F6</kbd> to open, <kbd>Tab</kbd> to switch between them.
-
-<img src="docs/readme/v2-double.png" alt="Dual pane: Projets on the left, Voyage-Islande on the right" width="100%">
-
-<br>
-
-<img src="docs/readme/v2-titre-en-02.png" alt="02 Command palette (Ctrl+K)" width="100%">
-
-A file, a folder or a command: <kbd>Ctrl</kbd>+<kbd>K</kbd>, type, <kbd>Enter</kbd>.
-
-<img src="docs/readme/v2-palette.png" alt="The command palette open over the Projets folder" width="100%">
-
-<br>
-
-<img src="docs/readme/v2-titre-en-03.png" alt="03 Where did my space go" width="100%">
-
-Your whole disk as a map: the biggest rectangle is what weighs the most. Cleanup is right next to it, and nothing goes without asking you.
-
-<img src="docs/readme/v2-place.png" alt="The disk map in PC Health, on demo data" width="100%">
-
-<br>
-
-<img src="docs/readme/v2-titre-en-04.png" alt="04 Quick look (Space) and terminal" width="100%">
-
-<kbd>Space</kbd> shows a file without opening it. <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>T</kbd> opens a terminal in the folder you are looking at.
-
-<img src="docs/readme/v2-coup-oeil-terminal.png" alt="Quick look on an image, and the built-in terminal open under the file list" width="100%">
-
-<br>
-
-<img src="docs/readme/v2-titre-en-05.png" alt="05 Everything else" width="100%">
+### You might be wondering
 
 <details>
-<summary><b>What else it does</b></summary>
+<summary><b>Windows shows a warning, is that normal?</b></summary>
 <br>
 
-- Undo a copy, a move or a delete to the bin: <kbd>Ctrl</kbd>+<kbd>Z</kbd>
+Yes: the app is not signed. Click **More info**, then **Run anyway**. (If Smart App Control is on, Windows may refuse the file.)
+
+The files in each release are compiled by GitHub from this code, by [this workflow](.github/workflows/release.yml), and their hashes are in `SHA256SUMS.txt`.
+
+</details>
+
+<details>
+<summary><b>Does it touch my files?</b></summary>
+<br>
+
+Only when you ask it to. Copies, moves and deletes go through Windows' own engine, with the Recycle Bin and <kbd>Ctrl</kbd>+<kbd>Z</kbd>.
+
+</details>
+
+<details>
+<summary><b>What about my data?</b></summary>
+<br>
+
+It stays on your PC. No account, no telemetry. Settings and caches live in `%APPDATA%\SpaceFiles` and `%LOCALAPPDATA%\SpaceFiles`. The installed version asks GitHub once a day whether an update exists (one button turns that off).
+
+</details>
+
+<details>
+<summary><b>And if I want to uninstall it?</b></summary>
+<br>
+
+Windows Settings → Apps → SpaceFiles → Uninstall. Your data is kept unless you ask otherwise. Details: [`docs/installation.md`](docs/installation.md).
+
+</details>
+
+<br>
+
+### For the curious
+
+<details>
+<summary><b>Everything else it does</b></summary>
+<br>
+
 - Operation queue with pause and resume
-- List, grid or Miller columns; dark, light or automatic theme
+- List, grid or Miller columns
 - Tabs (<kbd>Ctrl</kbd>+<kbd>T</kbd>), type a path (<kbd>Ctrl</kbd>+<kbd>L</kbd>), open with <kbd>Win</kbd>+<kbd>E</kbd>
 - Search with filters: `ext:` `taille>` `modif:` `contenu:`
 - Folder comparison and sync
-- Batch rename, duplicates, archives, SHA-256, tags
-- Installed programs, startup apps, memory
+- Archives, SHA-256, tags
+- Cleanup, installed programs, startup apps, memory
 - Works with [SpaceNotch](https://github.com/nicoo-o/SpaceNotch) and [SpaceHub](https://github.com/nicoo-o/SpaceHub)
 
 </details>
@@ -95,39 +140,5 @@ Tour of the code: [`AGENTS.md`](AGENTS.md). History: [`CHANGELOG.md`](CHANGELOG.
 </details>
 
 <br>
-
-<img src="docs/readme/v2-titre-en-06.png" alt="06 Questions" width="100%">
-
-<details>
-<summary><b>Windows shows a warning?</b></summary>
-<br>
-
-That is expected: the app is not signed. Click **More info**, then **Run anyway**. (If Smart App Control is on, Windows may refuse the file.)
-
-The files in each release are compiled by GitHub from this code, by [this workflow](.github/workflows/release.yml), and their hashes are in `SHA256SUMS.txt`.
-
-</details>
-
-<details>
-<summary><b>What about my data?</b></summary>
-<br>
-
-It stays on your PC. No account, no telemetry. Settings and caches live in `%APPDATA%\SpaceFiles` and `%LOCALAPPDATA%\SpaceFiles`. The installed version asks GitHub once a day whether an update exists (one button turns that off).
-
-</details>
-
-<details>
-<summary><b>How do I uninstall it?</b></summary>
-<br>
-
-Windows Settings → Apps → SpaceFiles → Uninstall. Your data is kept unless you ask otherwise. Details: [`docs/installation.md`](docs/installation.md).
-
-</details>
-
-<br>
-
-<p align="center">
-  <a href="https://github.com/nicoo-o/SpaceFiles/releases/latest/download/SpaceFiles-Setup.exe"><img src="docs/readme/v2-bouton-en.png" alt="Download SpaceFiles for Windows 11" width="460"></a>
-</p>
 
 <p align="center"><sub><a href="LICENSE">MIT</a> · Rust · Space suite: SpaceFiles · <a href="https://github.com/nicoo-o/SpaceNotch">SpaceNotch</a> · <a href="https://github.com/nicoo-o/SpaceHub">SpaceHub</a></sub></p>

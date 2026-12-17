@@ -1,65 +1,110 @@
 <p align="right"><a href="README.md">English</a> · <b>Français</b></p>
 
+<img src="docs/readme/v3/titre-fr.svg" alt="SpaceFiles. L'explorateur de fichiers que Windows aurait dû avoir." width="100%">
+
 <p align="center">
-  <img src="docs/readme/v2-banniere-fr.png" alt="SpaceFiles. Rapide, noir, précis. La fenêtre de l'application, sur un dossier de démonstration." width="100%">
+  <a href="https://github.com/nicoo-o/SpaceFiles/releases/latest/download/SpaceFiles-Setup.exe"><img src="docs/readme/v3/bouton-fr.svg" alt="Télécharger SpaceFiles pour Windows 11, gratuit" width="420"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/nicoo-o/SpaceFiles/releases/latest/download/SpaceFiles-Setup.exe"><img src="docs/readme/v2-bouton-fr.png" alt="Télécharger SpaceFiles pour Windows 11" width="460"></a>
+  <sub>Windows 11 · 4 Mo · open source · sans compte · sans pub · <a href="https://github.com/nicoo-o/SpaceFiles/releases/latest">version portable</a></sub>
 </p>
+
+<img src="docs/readme/v3/film-fr.webp" alt="SpaceFiles en action : aperçu d'une photo, recherche, double panneau, carte du disque" width="100%">
+
+<br><br>
+
+<img src="docs/readme/v3/section-double-fr.svg" alt="F6. Deux dossiers côte à côte." width="100%">
+
+<img src="docs/readme/v3/double-panneau-fr.webp" alt="F6 ouvre un second panneau, quatre photos passent d'un dossier à l'autre avec F5" width="100%">
+
+<br><br>
+
+<img src="docs/readme/v3/section-recherche-fr.svg" alt="Ctrl+K. Tape quelques lettres, c'est trouvé." width="100%">
+
+<img src="docs/readme/v3/recherche-fr.webp" alt="Ctrl+K, on tape « vacances », Entrée : le dossier est ouvert" width="100%">
+
+<br><br>
+
+<img src="docs/readme/v3/section-apercu-fr.svg" alt="Espace. Regarde sans ouvrir." width="100%">
+
+<img src="docs/readme/v3/apercu-fr.webp" alt="Espace affiche une photo en grand, les flèches passent à la suivante" width="100%">
+
+<p align="center">Et quand il te faut un terminal, il s'ouvre déjà dans le bon dossier : <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>T</kbd></p>
+
+<img src="docs/readme/v3/terminal-fr.webp" alt="Ctrl+Alt+T ouvre un terminal sous la liste des fichiers, dans le dossier affiché" width="100%">
+
+<br><br>
+
+<img src="docs/readme/v3/section-place-fr.svg" alt="Mais qu'est-ce qui remplit mon PC ?" width="100%">
+
+<img src="docs/readme/v3/carte-du-disque-fr.webp" alt="La carte du disque : on entre dans Vidéos, puis on voit les types de fichiers et les plus gros" width="100%">
+
+<br><br>
+
+<img src="docs/readme/v3/grille-fr.svg" alt="Et aussi : Ctrl+Z, des onglets, un installeur de 4 Mo, thème sombre ou clair, ni pub ni compte ni pistage, recherche de doublons, renommage en lot." width="100%">
+
+<br><br>
+
+<img src="docs/readme/v3/etapes-fr.svg" alt="Prêt en 30 secondes : télécharge, double-clique, c'est à toi." width="100%">
 
 <p align="center">
-  <sub>Gratuit · open source · aucune télémétrie · <a href="https://github.com/nicoo-o/SpaceFiles/releases/latest">version portable</a></sub>
+  <a href="https://github.com/nicoo-o/SpaceFiles/releases/latest/download/SpaceFiles-Setup.exe"><img src="docs/readme/v3/bouton-fr.svg" alt="Télécharger SpaceFiles pour Windows 11, gratuit" width="420"></a>
 </p>
 
 <br>
 
-<img src="docs/readme/v2-titre-fr-01.png" alt="01 Double panneau (F6)" width="100%">
-
-Deux dossiers côte à côte dans la même fenêtre. <kbd>F6</kbd> pour ouvrir, <kbd>Tab</kbd> pour passer de l'un à l'autre.
-
-<img src="docs/readme/v2-double.png" alt="Le double panneau : Projets à gauche, Voyage-Islande à droite" width="100%">
-
-<br>
-
-<img src="docs/readme/v2-titre-fr-02.png" alt="02 Palette de commandes (Ctrl+K)" width="100%">
-
-Un fichier, un dossier ou une commande : <kbd>Ctrl</kbd>+<kbd>K</kbd>, tapez, <kbd>Entrée</kbd>.
-
-<img src="docs/readme/v2-palette.png" alt="La palette de commandes ouverte sur le dossier Projets" width="100%">
-
-<br>
-
-<img src="docs/readme/v2-titre-fr-03.png" alt="03 Où est passée ma place" width="100%">
-
-Tout le disque sur une carte : le plus gros rectangle est ce qui pèse le plus. Le nettoyage est juste à côté, et rien ne part sans vous demander.
-
-<img src="docs/readme/v2-place.png" alt="La carte du disque dans Santé du PC, sur des données de démonstration" width="100%">
-
-<br>
-
-<img src="docs/readme/v2-titre-fr-04.png" alt="04 Coup d'œil (Espace) et terminal" width="100%">
-
-<kbd>Espace</kbd> montre un fichier sans l'ouvrir. <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>T</kbd> ouvre un terminal dans le dossier que vous regardez.
-
-<img src="docs/readme/v2-coup-oeil-terminal.png" alt="Coup d'œil sur une image, et le terminal intégré ouvert sous la liste" width="100%">
-
-<br>
-
-<img src="docs/readme/v2-titre-fr-05.png" alt="05 Le reste" width="100%">
+### Tu te demandes peut-être
 
 <details>
-<summary><b>Ce qu'il sait faire d'autre</b></summary>
+<summary><b>Windows affiche un avertissement, c'est normal ?</b></summary>
 <br>
 
-- Annuler une copie, un déplacement ou une mise à la corbeille : <kbd>Ctrl</kbd>+<kbd>Z</kbd>
+Oui : l'appli n'est pas signée. Clique sur **Informations complémentaires**, puis **Exécuter quand même**. (Si Smart App Control est actif, Windows peut refuser le fichier.)
+
+Les fichiers de chaque version sont compilés par GitHub depuis ce code, avec [ce workflow](.github/workflows/release.yml), et leurs empreintes sont dans `SHA256SUMS.txt`.
+
+</details>
+
+<details>
+<summary><b>Est-ce que ça touche à mes fichiers ?</b></summary>
+<br>
+
+Seulement quand tu le demandes. Copies, déplacements et suppressions passent par le moteur de Windows, avec la corbeille et <kbd>Ctrl</kbd>+<kbd>Z</kbd>.
+
+</details>
+
+<details>
+<summary><b>Et mes données ?</b></summary>
+<br>
+
+Elles restent sur ton PC. Pas de compte, pas de télémétrie. Réglages et caches sont dans `%APPDATA%\SpaceFiles` et `%LOCALAPPDATA%\SpaceFiles`. La version installée demande à GitHub une fois par jour si une mise à jour existe (ça se coupe d'un bouton).
+
+</details>
+
+<details>
+<summary><b>Et si je veux le désinstaller ?</b></summary>
+<br>
+
+Paramètres de Windows → Applications → SpaceFiles → Désinstaller. Tes données sont gardées sauf demande contraire. Détails : [`docs/installation.md`](docs/installation.md).
+
+</details>
+
+<br>
+
+### Pour les curieux
+
+<details>
+<summary><b>Tout ce qu'il sait faire d'autre</b></summary>
+<br>
+
 - File d'opérations avec pause et reprise
-- Liste, grille ou colonnes Miller ; thème sombre, clair ou automatique
+- Liste, grille ou colonnes Miller
 - Onglets (<kbd>Ctrl</kbd>+<kbd>T</kbd>), chemin au clavier (<kbd>Ctrl</kbd>+<kbd>L</kbd>), ouverture par <kbd>Win</kbd>+<kbd>E</kbd>
 - Recherche avec filtres : `ext:` `taille>` `modif:` `contenu:`
 - Comparaison et synchronisation de dossiers
-- Renommage en lot, doublons, archives, SHA-256, étiquettes
-- Programmes installés, applis au démarrage, mémoire
+- Archives, SHA-256, étiquettes
+- Nettoyage, programmes installés, applis au démarrage, mémoire
 - Fonctionne avec [SpaceNotch](https://github.com/nicoo-o/SpaceNotch) et [SpaceHub](https://github.com/nicoo-o/SpaceHub)
 
 </details>
@@ -95,39 +140,5 @@ Visite du code : [`AGENTS.md`](AGENTS.md). Historique : [`CHANGELOG.md`](CHANGEL
 </details>
 
 <br>
-
-<img src="docs/readme/v2-titre-fr-06.png" alt="06 Questions" width="100%">
-
-<details>
-<summary><b>Windows affiche une alerte ?</b></summary>
-<br>
-
-C'est normal : l'appli n'est pas signée. Cliquez sur **Informations complémentaires**, puis **Exécuter quand même**. (Si Smart App Control est actif, Windows peut refuser le fichier.)
-
-Les fichiers de chaque release sont compilés par GitHub depuis ce code, avec [ce workflow](.github/workflows/release.yml), et leurs empreintes sont dans `SHA256SUMS.txt`.
-
-</details>
-
-<details>
-<summary><b>Et mes données ?</b></summary>
-<br>
-
-Elles restent sur votre PC. Pas de compte, pas de télémétrie. Réglages et caches sont dans `%APPDATA%\SpaceFiles` et `%LOCALAPPDATA%\SpaceFiles`. La version installée demande à GitHub une fois par jour si une mise à jour existe (ça se coupe d'un bouton).
-
-</details>
-
-<details>
-<summary><b>Comment le désinstaller ?</b></summary>
-<br>
-
-Paramètres de Windows → Applications → SpaceFiles → Désinstaller. Vos données sont gardées sauf demande contraire. Détails : [`docs/installation.md`](docs/installation.md).
-
-</details>
-
-<br>
-
-<p align="center">
-  <a href="https://github.com/nicoo-o/SpaceFiles/releases/latest/download/SpaceFiles-Setup.exe"><img src="docs/readme/v2-bouton-fr.png" alt="Télécharger SpaceFiles pour Windows 11" width="460"></a>
-</p>
 
 <p align="center"><sub><a href="LICENSE">MIT</a> · Rust · Suite Space : SpaceFiles · <a href="https://github.com/nicoo-o/SpaceNotch">SpaceNotch</a> · <a href="https://github.com/nicoo-o/SpaceHub">SpaceHub</a></sub></p>
